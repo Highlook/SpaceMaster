@@ -1,0 +1,1654 @@
+using System.Collections.ObjectModel;
+using System.Diagnostics;
+using System.IO;
+using System.Reflection;
+using System.Text;
+using System.Windows;
+using SpaceSnifferCleaner.Core.Analyzers;
+using SpaceSnifferCleaner.Core.Execution;
+using SpaceSnifferCleaner.Core.Models;
+using SpaceSnifferCleaner.Core.Rules;
+using SpaceSnifferCleaner.Core.Safety;
+using SpaceSnifferCleaner.Core.SpaceSniffer;
+
+namespace SpaceSnifferCleaner.App.ViewModels;
+
+public sealed class MainViewModel : ObservableObject
+{
+    private const int PageSize = 100;
+
+    private readonly ISpaceSnifferRunner _spaceSnifferRunner;
+    private readonly LocalScanCoordinator _scanCoordinator;
+    private readonly CleanupExecutor _cleanupExecutor;
+    private readonly IVolumeIdentityProvider _volumeProvider;
+    private readonly CleanupPlanBuilder _planBuilder;
+    private readonly UnifiedSelectionStore _selectionStore = new();
+    private readonly string? _initialDriveArg;
+
+    private CancellationTokenSource? _operationCts;
+    private long _activeScanRequestSeq;
+    private ScanEnvironmentContext? _lastScanEnvironment;
+    private ScanReport? _lastScanReport;
+    private CleanupAuditReport? _lastAuditReport;
+    private CleanupPlan? _lastReadOnlyPlan;
+    private bool _suppressSelectionRecalc;
+
+    private DriveOption? _selectedDrive;
+    private string _spaceSnifferFilter = string.Empty;
+    private string _searchQuery = string.Empty;
+    private bool _isExhaustiveMode;
+    private bool _showAdvancedSettings;
+    private bool _showDiagnosticsDrawer;
+    private bool _includeSpaceSniffer = true;
+    private bool _includeDuplicates = true;
+    private bool _includeDeadFiles = true;
+    private bool _includeDism;
+    private bool _allowPersonalContentHashing;
+    private int _largeFileThresholdMiB = 128;
+    private int _duplicateMinKiB = 2048;
+    private int _deadFileAgeDays = 180;
+
+    private int _currentPage = 1;
+    private int _totalPages = 1;
+    private string _pagingSummaryText = string.Empty;
+
+    private bool _isBusy;
+    private bool _isProgressIndeterminate;
+    private int _progressPercent;
+    private string _statusMessage = "选择目标盘符后点击「快速扫描」或「深度分析」（扫描不会删除任何文件）。";
+    private string _spaceSnifferAvailabilityText = string.Empty;
+    private string _spaceSnifferSummaryText = "尚未运行空间分布导出。";
+    private string _spaceCoverageSummaryText = string.Empty;
+    private string _dismSummaryText = "尚未检测系统组件存储。";
+    private string _dismRawOutput = string.Empty;
+    private string _warningsText = string.Empty;
+    private string _selectedSummaryText = "已选 0 项 · 待核实 0 · 拟回收 0 B · 预计立即释放 0 B";
+    private string _hiddenSelectedHint = string.Empty;
+    private string _auditSummaryText = string.Empty;
+    private string _auditFilterStatus = "全部";
+    private int _selectedTabIndex;
+    private CandidateRowViewModel? _selectedDetailCandidate;
+    private string _detailExplanationText = string.Empty;
+    private string _sessionBannerText = string.Empty;
+    private bool _hasUnfinishedSpaceAnalysis;
+    private bool _hasActiveScanMismatch;
+
+    // Backing full lists for filtering/pagination
+    private readonly List<CandidateRowViewModel> _allRecommendedRows = [];
+    private readonly List<CandidateRowViewModel> _allReviewRows = [];
+    private readonly List<CandidateRowViewModel> _allLargeAndIndexedCandidates = [];
+    private readonly List<IndexedEntryRow> _allIndexedEntryRows = [];
+
+    public MainViewModel(
+        string? initialDriveArg = null,
+        ISpaceSnifferRunner? spaceSnifferRunner = null,
+        LocalScanCoordinator? scanCoordinator = null,
+        CleanupExecutor? cleanupExecutor = null,
+        IVolumeIdentityProvider? volumeProvider = null,
+        bool autoRefreshDrives = true)
+    {
+        _initialDriveArg = initialDriveArg;
+        _spaceSnifferRunner = spaceSnifferRunner ?? new SpaceSnifferRunner();
+        _volumeProvider = volumeProvider ?? new WindowsVolumeIdentityProvider();
+        _scanCoordinator = scanCoordinator ?? new LocalScanCoordinator(_spaceSnifferRunner, volumeIdentityProvider: _volumeProvider);
+        _cleanupExecutor = cleanupExecutor ?? new CleanupExecutor();
+        _planBuilder = new CleanupPlanBuilder(new PathGuard());
+
+        IsElevated = ElevationHelper.IsProcessElevated();
+        string rawVer = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.0.0";
+        AppVersion = $"v{rawVer}";
+        WindowTitle = $"SpaceSniffer Cleaner {AppVersion} — 技师级磁盘深度诊断与安全清理";
+
+        RefreshDrivesCommand = new RelayCommand(RefreshDrives, () => !IsBusy);
+        QuickScanCommand = new RelayCommand(() => _ = StartScanAsync(ScanProfileKind.Quick), () => !IsBusy && SelectedDrive != null);
+        DeepScanCommand = new RelayCommand(() => _ = StartScanAsync(IsExhaustiveMode ? ScanProfileKind.Exhaustive : ScanProfileKind.Deep), () => !IsBusy && SelectedDrive != null);
+        StartScanCommand = new RelayCommand(() => _ = StartScanAsync(IsExhaustiveMode ? ScanProfileKind.Exhaustive : ScanProfileKind.Deep), () => !IsBusy && SelectedDrive != null);
+        RetrySpaceAnalysisCommand = new RelayCommand(() => _ = RetrySpaceAnalysisOnlyAsync(), () => !IsBusy && _lastScanReport != null && _lastScanEnvironment != null);
+        CancelOperationCommand = new RelayCommand(CancelCurrentOperation, () => IsBusy);
+        CancelAndUnlockDriveCommand = new RelayCommand(CancelCurrentOperation, () => IsBusy);
+
+        SelectRecommendedOnlyCommand = new RelayCommand(SelectRecommendedOnly, () => !IsBusy && HasValidReport && _allRecommendedRows.Count > 0);
+        AppendRecommendedCommand = new RelayCommand(AppendRecommended, () => !IsBusy && HasValidReport && _allRecommendedRows.Count > 0);
+        SelectAllL1Command = new RelayCommand(SelectRecommendedOnly, () => !IsBusy && HasValidReport && _allRecommendedRows.Count > 0);
+        DeselectAllCommand = new RelayCommand(DeselectAll, () => !IsBusy && HasAnySelected);
+
+        ReviewPlanCommand = new RelayCommand(() => _ = OpenReadOnlyPlanReviewAsync(), () => CanSubmitPlan);
+        DryRunPreviewCommand = new RelayCommand(() => _ = OpenReadOnlyPlanReviewAsync(), () => CanSubmitPlan);
+        ExecuteCleanupCommand = new RelayCommand(() => _ = ExecuteAfterConfirmationAsync(), () => CanSubmitPlan);
+
+        ExcludeItemCommand = new RelayCommand(p => ExcludePath((p as CandidateRowViewModel)?.Item.TargetPath ?? (p as string)));
+        ExcludeParentDirCommand = new RelayCommand(p => ExcludeParentDirectory((p as CandidateRowViewModel)?.Item.TargetPath ?? (p as string)));
+        RemoveExclusionCommand = new RelayCommand(p => RemoveExclusion(p as string));
+        CopyPathCommand = new RelayCommand(p => CopyPathToClipboard(p as string));
+
+        PrevPageCommand = new RelayCommand(() => ChangePage(-1), () => _currentPage > 1);
+        NextPageCommand = new RelayCommand(() => ChangePage(1), () => _currentPage < _totalPages);
+        ToggleAdvancedSettingsCommand = new RelayCommand(() => ShowAdvancedSettings = !ShowAdvancedSettings);
+        ToggleDiagnosticsDrawerCommand = new RelayCommand(() => ShowDiagnosticsDrawer = !ShowDiagnosticsDrawer);
+
+        LaunchSpaceSnifferCommand = new RelayCommand(LaunchInteractiveSpaceSniffer, () => SelectedDrive != null && IsSpaceSnifferAvailable);
+        OpenFolderCommand = new RelayCommand(p => OpenContainingFolder(p as string));
+        LaunchExternalToolCommand = new RelayCommand(p => LaunchExternalTool(p as ExternalToolRowViewModel));
+        RelaunchAsAdminCommand = new RelayCommand(RelaunchAsAdmin, () => !IsElevated && !IsBusy);
+        OpenRecycleBinCommand = new RelayCommand(OpenRecycleBin);
+        OpenAuditLogCommand = new RelayCommand(OpenLatestAuditLog, () => HasAuditLogFile);
+        OpenLogFolderCommand = new RelayCommand(OpenLogFolder);
+        ShowSelectedTabCommand = new RelayCommand(() => SelectedTabIndex = 5);
+        SelectDriveCommand = new RelayCommand(p => { if (p is DriveOption opt && !IsBusy) SelectedDrive = opt; });
+        ExportClientReportCommand = new RelayCommand(ExportClientReport, () => _lastScanReport != null);
+
+        RefreshSpaceSnifferAvailability();
+        if (autoRefreshDrives)
+        {
+            RefreshDrives();
+        }
+    }
+
+    public Func<ConfirmationDialogModel, ConfirmationDialogModel?>? ConfirmCleanupCallback { get; set; }
+    public Action<string, string>? NotifyInfoCallback { get; set; }
+    public Action<string, string>? NotifyErrorCallback { get; set; }
+    public Action<string>? CopyTextCallback { get; set; }
+    public Action? RequestShutdownCallback { get; set; }
+
+    public UnifiedSelectionStore SelectionStore => _selectionStore;
+    public ScanReport? CurrentReport => _lastScanReport;
+    public CleanupPlan? LastReadOnlyPlan => _lastReadOnlyPlan;
+    public CleanupAuditReport? LastAuditReport => _lastAuditReport;
+
+    public ObservableCollection<DriveOption> Drives { get; } = [];
+    public ObservableCollection<CandidateRowViewModel> CleanupCandidates { get; } = [];
+    public ObservableCollection<CandidateRowViewModel> RecommendedRows { get; } = [];
+    public ObservableCollection<CandidateRowViewModel> ReviewRows { get; } = [];
+    public ObservableCollection<CandidateRowViewModel> SelectedRows { get; } = [];
+    public ObservableCollection<CandidateRowViewModel> LargeSuspiciousItems { get; } = [];
+    public ObservableCollection<CandidateRowViewModel> UnknownPlugins { get; } = [];
+    public ObservableCollection<IndexedEntryRow> PagedIndexedEntries { get; } = [];
+    public ObservableCollection<SpaceSnifferEntryRow> SpaceSnifferEntries { get; } = [];
+    public ObservableCollection<SmallFileCluster> SmallFileClusters { get; } = [];
+    public ObservableCollection<AppSpaceBreakdown> AppBreakdowns { get; } = [];
+    public ObservableCollection<DuplicateRowViewModel> DuplicateEntries { get; } = [];
+    public ObservableCollection<DeadFileRowViewModel> DeadFileEntries { get; } = [];
+    public ObservableCollection<StageStatusInfo> StageStatuses { get; } = [];
+    public ObservableCollection<RankingItemViewModel> ImmediateRanking { get; } = [];
+    public ObservableCollection<RankingItemViewModel> ReviewLargestRanking { get; } = [];
+    public ObservableCollection<RankingItemViewModel> GrowthOrSmallFileRanking { get; } = [];
+    public ObservableCollection<InstalledSoftwareEntry> InstalledSoftware { get; } = [];
+    public ObservableCollection<string> ProtectedPathsSummary { get; } = [];
+    public ObservableCollection<string> ExcludedPathsList { get; } = [];
+    public ObservableCollection<ExternalToolRowViewModel> ExternalTools { get; } = [];
+    public ObservableCollection<CleanupExecutionItemResult> AuditItemResults { get; } = [];
+    public ObservableCollection<AuditHistoryEntry> AuditHistory { get; } = [];
+
+    public string AppVersion { get; }
+    public string WindowTitle { get; }
+    public bool IsElevated { get; }
+    public string ElevationBadgeText => IsElevated ? "管理员权限" : "标准用户";
+    public string ElevationBadgeBackground => IsElevated ? "#DCFCE7" : "#FEF3C7";
+    public string ElevationBadgeForeground => IsElevated ? "#166534" : "#92400E";
+
+    public bool IsSpaceSnifferAvailable { get; private set; }
+    public string SpaceSnifferAvailabilityText
+    {
+        get => _spaceSnifferAvailabilityText;
+        private set => SetProperty(ref _spaceSnifferAvailabilityText, value);
+    }
+
+    public DriveOption? SelectedDrive
+    {
+        get => _selectedDrive;
+        set
+        {
+            if (IsBusy)
+            {
+                // Lock target drive while scanning
+                return;
+            }
+
+            string? prevRoot = _selectedDrive?.DriveRoot;
+            string? prevVol = _selectedDrive?.VolumeId;
+
+            if (SetProperty(ref _selectedDrive, value))
+            {
+                bool changedTarget = !string.Equals(prevRoot, value?.DriveRoot, StringComparison.OrdinalIgnoreCase) ||
+                                     (!string.IsNullOrEmpty(prevVol) && !string.Equals(prevVol, value?.VolumeId, StringComparison.OrdinalIgnoreCase));
+                if (changedTarget && _lastScanReport != null)
+                {
+                    InvalidateCurrentReportAndSelection("已切换目标盘符，旧扫描结果和勾选已失效，请重新扫描。");
+                }
+
+                RaiseCommandStates();
+            }
+        }
+    }
+
+    public bool IsExhaustiveMode
+    {
+        get => _isExhaustiveMode;
+        set
+        {
+            if (SetProperty(ref _isExhaustiveMode, value))
+            {
+                if (value)
+                {
+                    LargeFileThresholdMiB = 32;
+                    DuplicateMinKiB = 256;
+                }
+                else
+                {
+                    LargeFileThresholdMiB = 128;
+                    DuplicateMinKiB = 2048;
+                }
+            }
+        }
+    }
+
+    public bool ShowAdvancedSettings
+    {
+        get => _showAdvancedSettings;
+        set => SetProperty(ref _showAdvancedSettings, value);
+    }
+
+    public bool ShowDiagnosticsDrawer
+    {
+        get => _showDiagnosticsDrawer;
+        set => SetProperty(ref _showDiagnosticsDrawer, value);
+    }
+
+    public string SpaceSnifferFilter
+    {
+        get => _spaceSnifferFilter;
+        set => SetProperty(ref _spaceSnifferFilter, value);
+    }
+
+    public string SearchQuery
+    {
+        get => _searchQuery;
+        set
+        {
+            if (SetProperty(ref _searchQuery, value))
+            {
+                _currentPage = 1;
+                ApplyFiltersAndPagination();
+            }
+        }
+    }
+
+    public int LargeFileThresholdMiB
+    {
+        get => _largeFileThresholdMiB;
+        set => SetProperty(ref _largeFileThresholdMiB, Math.Max(8, value));
+    }
+
+    public int DuplicateMinKiB
+    {
+        get => _duplicateMinKiB;
+        set => SetProperty(ref _duplicateMinKiB, Math.Max(64, value));
+    }
+
+    public int DeadFileAgeDays
+    {
+        get => _deadFileAgeDays;
+        set => SetProperty(ref _deadFileAgeDays, Math.Max(7, value));
+    }
+
+    public bool IncludeSpaceSniffer
+    {
+        get => _includeSpaceSniffer;
+        set => SetProperty(ref _includeSpaceSniffer, value);
+    }
+
+    public bool IncludeDuplicates
+    {
+        get => _includeDuplicates;
+        set => SetProperty(ref _includeDuplicates, value);
+    }
+
+    public bool IncludeDeadFiles
+    {
+        get => _includeDeadFiles;
+        set => SetProperty(ref _includeDeadFiles, value);
+    }
+
+    public bool IncludeDism
+    {
+        get => _includeDism;
+        set => SetProperty(ref _includeDism, value);
+    }
+
+    public bool AllowPersonalContentHashing
+    {
+        get => _allowPersonalContentHashing;
+        set => SetProperty(ref _allowPersonalContentHashing, value);
+    }
+
+    public bool IsBusy
+    {
+        get => _isBusy;
+        private set
+        {
+            if (SetProperty(ref _isBusy, value))
+            {
+                OnPropertyChanged(nameof(CanChangeDrive));
+                RaiseCommandStates();
+            }
+        }
+    }
+
+    public bool CanChangeDrive => !IsBusy;
+
+    public bool IsProgressIndeterminate
+    {
+        get => _isProgressIndeterminate;
+        private set => SetProperty(ref _isProgressIndeterminate, value);
+    }
+
+    public int ProgressPercent
+    {
+        get => _progressPercent;
+        private set => SetProperty(ref _progressPercent, value);
+    }
+
+    public string StatusMessage
+    {
+        get => _statusMessage;
+        private set => SetProperty(ref _statusMessage, value);
+    }
+
+    public bool HasReport => _lastScanReport != null && !_hasActiveScanMismatch;
+    public bool HasValidReport => HasReport && !IsBusy;
+    public bool ShowEmptyHome => !HasReport && !IsBusy;
+    public bool HasAuditReport => _lastAuditReport != null;
+    public bool HasAuditLogFile => !string.IsNullOrEmpty(_lastAuditReport?.MarkdownReportPath) || !string.IsNullOrEmpty(_lastAuditReport?.JsonReportPath);
+    public bool HasUnfinishedSpaceAnalysis
+    {
+        get => _hasUnfinishedSpaceAnalysis;
+        private set => SetProperty(ref _hasUnfinishedSpaceAnalysis, value);
+    }
+
+    public bool HasAnySelected => GetUniqueSelectedCandidates().Count > 0;
+    public bool CanSubmitPlan => !IsBusy && HasValidReport && HasAnySelected;
+
+    public int SelectedTabIndex
+    {
+        get => _selectedTabIndex;
+        set => SetProperty(ref _selectedTabIndex, value);
+    }
+
+    public CandidateRowViewModel? SelectedDetailCandidate
+    {
+        get => _selectedDetailCandidate;
+        set
+        {
+            if (SetProperty(ref _selectedDetailCandidate, value))
+            {
+                DetailExplanationText = BuildFourSentenceExplanation(value?.Item);
+            }
+        }
+    }
+
+    public string DetailExplanationText
+    {
+        get => _detailExplanationText;
+        private set => SetProperty(ref _detailExplanationText, value);
+    }
+
+    public string SessionBannerText
+    {
+        get => _sessionBannerText;
+        private set => SetProperty(ref _sessionBannerText, value);
+    }
+
+    public string SpaceSnifferSummaryText
+    {
+        get => _spaceSnifferSummaryText;
+        private set => SetProperty(ref _spaceSnifferSummaryText, value);
+    }
+
+    public string SpaceCoverageSummaryText
+    {
+        get => _spaceCoverageSummaryText;
+        private set => SetProperty(ref _spaceCoverageSummaryText, value);
+    }
+
+    public string DismSummaryText
+    {
+        get => _dismSummaryText;
+        private set => SetProperty(ref _dismSummaryText, value);
+    }
+
+    public string DismRawOutput
+    {
+        get => _dismRawOutput;
+        private set => SetProperty(ref _dismRawOutput, value);
+    }
+
+    public string WarningsText
+    {
+        get => _warningsText;
+        private set => SetProperty(ref _warningsText, value);
+    }
+
+    public string SelectedSummaryText
+    {
+        get => _selectedSummaryText;
+        private set => SetProperty(ref _selectedSummaryText, value);
+    }
+
+    public string HiddenSelectedHint
+    {
+        get => _hiddenSelectedHint;
+        private set => SetProperty(ref _hiddenSelectedHint, value);
+    }
+
+    public string PagingSummaryText
+    {
+        get => _pagingSummaryText;
+        private set => SetProperty(ref _pagingSummaryText, value);
+    }
+
+    public string AuditSummaryText
+    {
+        get => _auditSummaryText;
+        private set => SetProperty(ref _auditSummaryText, value);
+    }
+
+    public string AuditFilterStatus
+    {
+        get => _auditFilterStatus;
+        set
+        {
+            if (SetProperty(ref _auditFilterStatus, value))
+            {
+                ApplyAuditFilter();
+            }
+        }
+    }
+
+    public string SelectedTabHeader => $"已选 ({GetUniqueSelectedCandidates().Count})";
+
+    public RelayCommand RefreshDrivesCommand { get; }
+    public RelayCommand QuickScanCommand { get; }
+    public RelayCommand DeepScanCommand { get; }
+    public RelayCommand StartScanCommand { get; }
+    public RelayCommand RetrySpaceAnalysisCommand { get; }
+    public RelayCommand CancelOperationCommand { get; }
+    public RelayCommand CancelAndUnlockDriveCommand { get; }
+    public RelayCommand SelectRecommendedOnlyCommand { get; }
+    public RelayCommand AppendRecommendedCommand { get; }
+    public RelayCommand SelectAllL1Command { get; }
+    public RelayCommand DeselectAllCommand { get; }
+    public RelayCommand ReviewPlanCommand { get; }
+    public RelayCommand DryRunPreviewCommand { get; }
+    public RelayCommand ExecuteCleanupCommand { get; }
+    public RelayCommand ExcludeItemCommand { get; }
+    public RelayCommand ExcludeParentDirCommand { get; }
+    public RelayCommand RemoveExclusionCommand { get; }
+    public RelayCommand CopyPathCommand { get; }
+    public RelayCommand PrevPageCommand { get; }
+    public RelayCommand NextPageCommand { get; }
+    public RelayCommand ToggleAdvancedSettingsCommand { get; }
+    public RelayCommand ToggleDiagnosticsDrawerCommand { get; }
+    public RelayCommand LaunchSpaceSnifferCommand { get; }
+    public RelayCommand OpenFolderCommand { get; }
+    public RelayCommand LaunchExternalToolCommand { get; }
+    public RelayCommand RelaunchAsAdminCommand { get; }
+    public RelayCommand OpenRecycleBinCommand { get; }
+    public RelayCommand OpenAuditLogCommand { get; }
+    public RelayCommand OpenLogFolderCommand { get; }
+    public RelayCommand ShowSelectedTabCommand { get; }
+    public RelayCommand SelectDriveCommand { get; }
+    public RelayCommand ExportClientReportCommand { get; }
+
+    public void RefreshSpaceSnifferAvailability()
+    {
+        string? exe = _spaceSnifferRunner.ResolveExecutablePath();
+        IsSpaceSnifferAvailable = !string.IsNullOrEmpty(exe) && File.Exists(exe);
+        SpaceSnifferAvailabilityText = IsSpaceSnifferAvailable
+            ? $"SpaceSniffer 就绪: {exe}"
+            : "未检测到外部 SpaceSniffer.exe（深度分析将由内置引擎独立完成）";
+        LaunchSpaceSnifferCommand.RaiseCanExecuteChanged();
+    }
+
+    public void RefreshDrives()
+    {
+        string? prevRoot = SelectedDrive?.DriveRoot;
+        string? prevVolId = SelectedDrive?.VolumeId;
+        string sysDriveRoot = ProtectedPathCatalog.GetDriveRoot(Environment.GetFolderPath(Environment.SpecialFolder.Windows));
+
+        Drives.Clear();
+        foreach (DriveInfo di in DriveInfo.GetDrives())
+        {
+            if (di.DriveType is not (DriveType.Fixed or DriveType.Removable) || !di.IsReady)
+            {
+                continue;
+            }
+
+            try
+            {
+                string root = ProtectedPathCatalog.CanonicalizePath(di.RootDirectory.FullName);
+                string letter = root.Length >= 1 ? root[..1].ToUpperInvariant() : "C";
+                VolumeIdentity vol = _volumeProvider.GetVolumeIdentity(root);
+                Drives.Add(new DriveOption
+                {
+                    DriveRoot = root,
+                    DriveLetter = letter,
+                    VolumeLabel = di.VolumeLabel,
+                    DriveTypeName = di.DriveType == DriveType.Removable ? "可移动磁盘" : "本地磁盘",
+                    TotalBytes = di.TotalSize,
+                    FreeBytes = di.AvailableFreeSpace,
+                    VolumeId = vol.CompositeId,
+                    IsSystemDrive = string.Equals(root, sysDriveRoot, StringComparison.OrdinalIgnoreCase)
+                });
+            }
+            catch { }
+        }
+
+        string? desired = !string.IsNullOrWhiteSpace(prevRoot) ? prevRoot : _initialDriveArg;
+        DriveOption? matched = null;
+        if (!string.IsNullOrWhiteSpace(desired))
+        {
+            string normDesired = desired.Trim().TrimEnd('\\', ':').ToUpperInvariant();
+            matched = Drives.FirstOrDefault(d => string.Equals(d.DriveLetter, normDesired, StringComparison.OrdinalIgnoreCase));
+        }
+
+        DriveOption? next = matched
+            ?? Drives.FirstOrDefault(d => d.IsSystemDrive)
+            ?? Drives.FirstOrDefault();
+
+        // Detect same-drive-letter volume swap (P0-01)
+        if (!string.IsNullOrEmpty(prevVolId) && next != null &&
+            string.Equals(prevRoot, next.DriveRoot, StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(prevVolId, next.VolumeId, StringComparison.OrdinalIgnoreCase))
+        {
+            InvalidateCurrentReportAndSelection("检测到同盘符更换了移动磁盘，旧扫描结果和勾选已失效。");
+        }
+
+        _selectedDrive = next;
+        OnPropertyChanged(nameof(SelectedDrive));
+        RaiseCommandStates();
+    }
+
+    public void LoadReportForTest(ScanReport report, ScanEnvironmentContext env)
+    {
+        _lastScanEnvironment = env;
+        _lastScanReport = report;
+        _hasActiveScanMismatch = false;
+        PopulateFromScanReport(report);
+        NotifyReportStateChanged();
+    }
+
+    public void InvalidateCurrentReportAndSelection(string reason)
+    {
+        _selectionStore.Invalidate(reason);
+        _lastScanReport = null;
+        _lastScanEnvironment = null;
+        _lastReadOnlyPlan = null;
+        _hasActiveScanMismatch = true;
+        ClearAllResultCollections();
+        SessionBannerText = reason;
+        StatusMessage = reason;
+        NotifyReportStateChanged();
+    }
+
+    public async Task StartScanAsync(ScanProfileKind profileKind = ScanProfileKind.Deep)
+    {
+        if (IsBusy || SelectedDrive == null)
+        {
+            return;
+        }
+
+        ArchiveCurrentAuditReportToHistory();
+        long requestSeq = Interlocked.Increment(ref _activeScanRequestSeq);
+
+        _operationCts?.Dispose();
+        _operationCts = new CancellationTokenSource();
+        CancellationToken ct = _operationCts.Token;
+
+        IsBusy = true;
+        IsProgressIndeterminate = true;
+        ProgressPercent = 0;
+        HasUnfinishedSpaceAnalysis = false;
+        _hasActiveScanMismatch = false;
+
+        ScanProfile profile = BuildEffectiveProfile(profileKind);
+        string targetDriveRoot = SelectedDrive.DriveRoot;
+        string? filter = string.IsNullOrWhiteSpace(SpaceSnifferFilter) ? null : SpaceSnifferFilter.Trim();
+        StatusMessage = $"正在准备 {targetDriveRoot} ({profile.DisplayName})...";
+
+        try
+        {
+            ScanEnvironmentContext env = await Task.Run(() =>
+                ScanEnvironmentContextFactory.CreateForDrive(
+                    targetDriveRoot: targetDriveRoot,
+                    isElevated: IsElevated,
+                    includeSpaceSniffer: profileKind == ScanProfileKind.Quick ? false : IncludeSpaceSniffer,
+                    includeDuplicates: profileKind == ScanProfileKind.Quick ? false : IncludeDuplicates,
+                    includeDeadFiles: profileKind == ScanProfileKind.Quick ? false : IncludeDeadFiles,
+                    includeDism: profileKind == ScanProfileKind.Quick ? false : IncludeDism,
+                    duplicateMinBytes: profile.DuplicateMinBytes,
+                    deadFileMinAgeDays: DeadFileAgeDays,
+                    spaceSnifferFilter: filter) with
+                {
+                    Profile = profile,
+                    VolumeId = SelectedDrive.VolumeId,
+                    AllowPersonalContentHashing = AllowPersonalContentHashing,
+                    ExcludedPaths = _selectionStore.ExcludedPaths.ToArray()
+                }, ct);
+
+            var progress = new Progress<ScanProgressUpdate>(u =>
+            {
+                if (requestSeq != Volatile.Read(ref _activeScanRequestSeq)) return;
+                IsProgressIndeterminate = false;
+                ProgressPercent = u.Percent;
+                StatusMessage = MapFriendlyStageStatus(u.Stage, u.Message);
+            });
+
+            ScanReport report = await Task.Run(() => _scanCoordinator.ScanAsync(env, progress, ct), ct);
+
+            // Prevent late task from overwriting newer scan or switched drive (P0-01)
+            if (requestSeq != Volatile.Read(ref _activeScanRequestSeq) ||
+                SelectedDrive == null ||
+                !string.Equals(SelectedDrive.DriveRoot, report.TargetDriveRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            _lastScanEnvironment = env;
+            _lastScanReport = report;
+            _lastReadOnlyPlan = null;
+            PopulateFromScanReport(report);
+
+            IsProgressIndeterminate = false;
+            ProgressPercent = 100;
+            StatusMessage = $"扫描完成 ({report.TargetDriveRoot} · {profile.DisplayName})：发现 {report.CleanupCandidates.Count} 个可检查项、{report.SmallFileClusters?.Count ?? 0} 组小文件堆积。";
+            NotifyReportStateChanged();
+        }
+        catch (OperationCanceledException)
+        {
+            InvalidateCurrentReportAndSelection("扫描已取消，目标盘已解锁，可重新选择盘符。");
+            IsProgressIndeterminate = false;
+            ProgressPercent = 0;
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = $"扫描失败：{ex.Message}";
+            IsProgressIndeterminate = false;
+            ProgressPercent = 0;
+            NotifyErrorCallback?.Invoke("扫描错误", ex.Message);
+        }
+        finally
+        {
+            IsBusy = false;
+            IsProgressIndeterminate = false;
+            RaiseCommandStates();
+        }
+    }
+
+    public async Task RetrySpaceAnalysisOnlyAsync()
+    {
+        if (IsBusy || _lastScanReport == null || _lastScanEnvironment == null) return;
+
+        _operationCts?.Dispose();
+        _operationCts = new CancellationTokenSource();
+        IsBusy = true;
+        IsProgressIndeterminate = true;
+        StatusMessage = "正在单独重试空间分布分析...";
+
+        try
+        {
+            ScanReport updated = await Task.Run(() =>
+                _scanCoordinator.RetrySpaceSnifferOnlyAsync(_lastScanReport, _lastScanEnvironment, null, _operationCts.Token));
+            _lastScanReport = updated;
+            PopulateFromScanReport(updated);
+            StatusMessage = "空间分布分析重试结束。";
+        }
+        catch (OperationCanceledException)
+        {
+            StatusMessage = "已取消空间分析重试（现有内置扫描结果已保留）。";
+        }
+        catch (Exception ex)
+        {
+            NotifyErrorCallback?.Invoke("重试失败", ex.Message);
+        }
+        finally
+        {
+            IsBusy = false;
+            IsProgressIndeterminate = false;
+            RaiseCommandStates();
+        }
+    }
+
+    private ScanProfile BuildEffectiveProfile(ScanProfileKind kind)
+    {
+        ScanProfile baseProfile = ScanProfile.FromKind(kind);
+        if (kind == ScanProfileKind.Quick) return baseProfile;
+        return baseProfile with
+        {
+            LargeFileMinBytes = Math.Max(ScanProfile.MinAdjustableLargeFileBytes, LargeFileThresholdMiB * 1024L * 1024L),
+            DuplicateMinBytes = Math.Max(64L * 1024L, DuplicateMinKiB * 1024L)
+        };
+    }
+
+    private void PopulateFromScanReport(ScanReport report)
+    {
+        _suppressSelectionRecalc = true;
+        try
+        {
+            ClearAllResultCollections();
+
+            ScanSessionInfo session = report.Session ?? new ScanSessionInfo(
+                Guid.NewGuid().ToString("N"), 1,
+                _volumeProvider.GetVolumeIdentity(report.TargetDriveRoot),
+                report.TargetDriveRoot, "Deep", 1, "2.0", report.TimestampUtc, report.IsElevated);
+
+            var allCandidates = report.CleanupCandidates
+                .Concat(report.LargeSuspiciousItems)
+                .Concat(report.UnknownPlugins)
+                .ToArray();
+
+            _selectionStore.BindSession(session, allCandidates, report.DuplicateGroups);
+
+            foreach (ScanCandidateItem item in report.CleanupCandidates)
+            {
+                bool selected = _selectionStore.IsSelected(item);
+                bool excluded = _selectionStore.IsExcluded(item.TargetPath);
+                var row = new CandidateRowViewModel(item, OnCandidateSelectionRequested, selected, excluded);
+                CleanupCandidates.Add(row);
+
+                if (item.Tier == RiskTier.L1_SafeCleanup && !item.RequiresExplicitSelection)
+                    _allRecommendedRows.Add(row);
+                else
+                    _allReviewRows.Add(row);
+            }
+
+            foreach (ScanCandidateItem item in report.LargeSuspiciousItems)
+            {
+                var row = new CandidateRowViewModel(item, OnCandidateSelectionRequested,
+                    _selectionStore.IsSelected(item), _selectionStore.IsExcluded(item.TargetPath));
+                LargeSuspiciousItems.Add(row);
+                _allLargeAndIndexedCandidates.Add(row);
+            }
+
+            foreach (ScanCandidateItem item in report.UnknownPlugins)
+            {
+                var row = new CandidateRowViewModel(item, OnCandidateSelectionRequested,
+                    _selectionStore.IsSelected(item), _selectionStore.IsExcluded(item.TargetPath));
+                UnknownPlugins.Add(row);
+                _allReviewRows.Add(row);
+            }
+
+            foreach (IndexedVolumeEntry idx in (report.IndexedEntries ?? []).OrderByDescending(e => e.LogicalBytes))
+            {
+                _allIndexedEntryRows.Add(new IndexedEntryRow(idx));
+            }
+
+            foreach (SpaceSnifferEntry entry in report.SpaceSnifferEntries.OrderByDescending(e => e.DiskSizeBytes))
+            {
+                SpaceSnifferEntries.Add(new SpaceSnifferEntryRow(entry));
+            }
+
+            foreach (SmallFileCluster cluster in report.SmallFileClusters ?? [])
+            {
+                SmallFileClusters.Add(cluster);
+            }
+
+            foreach (AppSpaceBreakdown bd in report.AppBreakdowns ?? [])
+            {
+                AppBreakdowns.Add(bd);
+            }
+
+            foreach (DuplicateGroup grp in report.DuplicateGroups)
+            {
+                string shortHash = grp.Sha256[..Math.Min(12, grp.Sha256.Length)];
+                for (int i = 0; i < grp.Files.Count; i++)
+                {
+                    DuplicateFileEntry file = grp.Files[i];
+                    bool isPrimary = i == 0;
+                    DuplicateEntries.Add(new DuplicateRowViewModel(
+                        shortHash, grp.Sha256, grp.FileSizeBytes, grp.WastedBytes, file, isPrimary,
+                        OnEntitySelectionRequestedByPath));
+                }
+            }
+
+            foreach (DeadFileCandidate dead in report.DeadFileCandidates)
+            {
+                DeadFileEntries.Add(new DeadFileRowViewModel(dead, OnEntitySelectionRequestedByPath));
+            }
+
+            foreach (StageStatusInfo stage in report.StageStatuses ?? [])
+            {
+                StageStatuses.Add(stage);
+            }
+
+            HasUnfinishedSpaceAnalysis = (report.StageStatuses ?? []).Any(s =>
+                s.StageId == "SpaceSniffer" && s.State is ScanStageState.TimedOut or ScanStageState.Failed or ScanStageState.PartialCompleted);
+
+            foreach (InstalledSoftwareEntry app in report.InstalledSoftware.OrderBy(a => a.DisplayName, StringComparer.OrdinalIgnoreCase))
+            {
+                InstalledSoftware.Add(app);
+            }
+
+            foreach (string path in report.ProtectedPathsSummary)
+            {
+                ProtectedPathsSummary.Add(path);
+            }
+
+            foreach (ExternalToolInfo tool in report.ExternalTools)
+            {
+                ExternalTools.Add(new ExternalToolRowViewModel(tool));
+            }
+
+            RefreshExclusionsObservable();
+            BuildTopRankings(report);
+
+            SessionBannerText = $"{report.TargetDriveRoot} · {session.ProfileName} · 扫描时间 {report.TimestampUtc.ToLocalTime():HH:mm:ss}" +
+                                (report.SpaceAccounting != null
+                                    ? $" · 已覆盖 {report.SpaceAccounting.CoveragePercent:F1}%（未解释 {AuditReportWriter.FormatBytes(report.SpaceAccounting.UnexplainedBytes)}）"
+                                    : string.Empty);
+
+            if (report.SpaceAccounting != null)
+            {
+                var sa = report.SpaceAccounting;
+                SpaceCoverageSummaryText = sa.HasAccountingConflict
+                    ? sa.ConflictNote ?? "存在统计冲突"
+                    : $"已解释唯一分配 {AuditReportWriter.FormatBytes(sa.ExplainedUniqueAllocatedBytes)} · 稀疏节省 {AuditReportWriter.FormatBytes(sa.SparseSavingsBytes)} · 硬链接去重 {AuditReportWriter.FormatBytes(sa.HardLinkDeduplicatedBytes)} · 跳过区域 {sa.SkippedRegionCount} 处";
+            }
+            else
+            {
+                SpaceCoverageSummaryText = string.Empty;
+            }
+
+            SpaceSnifferSummaryText = report.SpaceSnifferSummary != null
+                ? $"外部空间分布: 合计 {AuditReportWriter.FormatBytes(report.SpaceSnifferSummary.TotalSizeBytes)} | 目录 {report.SpaceSnifferSummary.FolderCount:N0} | 文件 {report.SpaceSnifferSummary.FileCount:N0}"
+                : report.SpaceSnifferFallbackUsed
+                    ? "空间分布未完成（内置索引结果仍可正常查看，点击「仅重试空间分析」）。"
+                    : "当前未启用外部空间分布导出（使用内置引擎独立分析）。";
+
+            BuildDismSummary(report);
+
+            WarningsText = report.Warnings.Count > 0
+                ? string.Join(Environment.NewLine, report.Warnings.Select(w => $"• {w}"))
+                : "无警告。";
+
+            _currentPage = 1;
+            ApplyFiltersAndPagination();
+        }
+        finally
+        {
+            _suppressSelectionRecalc = false;
+            SyncAllViewsAndRecalculate();
+        }
+    }
+
+    private void BuildTopRankings(ScanReport report)
+    {
+        ImmediateRanking.Clear();
+        ReviewLargestRanking.Clear();
+        GrowthOrSmallFileRanking.Clear();
+
+        foreach (ScanCandidateItem item in report.CleanupCandidates
+                     .Where(c => c.IsDeletable && c.Tier == RiskTier.L1_SafeCleanup && !c.RequiresExplicitSelection)
+                     .OrderByDescending(c => c.EstimatedBytes)
+                     .Take(5))
+        {
+            ImmediateRanking.Add(new RankingItemViewModel
+            {
+                Title = item.DisplayName,
+                Subtitle = item.OwnerApp ?? item.Category,
+                ValueText = AuditReportWriter.FormatBytes(item.EstimatedBytes),
+                Badge = "推荐核对"
+            });
+        }
+
+        foreach (ScanCandidateItem item in report.LargeSuspiciousItems
+                     .OrderByDescending(c => c.EstimatedBytes)
+                     .Take(5))
+        {
+            ReviewLargestRanking.Add(new RankingItemViewModel
+            {
+                Title = item.DisplayName,
+                Subtitle = item.OwnerApp ?? "来源未确认",
+                ValueText = AuditReportWriter.FormatBytes(item.EstimatedBytes),
+                Badge = item.IsDeletable ? "需核实" : "仅查看"
+            });
+        }
+
+        if (report.SnapshotDiff is { IsComparable: true, Entries.Count: > 0 })
+        {
+            foreach (SnapshotDiffEntry d in report.SnapshotDiff.Entries
+                         .Where(e => e.DeltaBytes > 0)
+                         .OrderByDescending(e => e.DeltaBytes)
+                         .Take(5))
+            {
+                GrowthOrSmallFileRanking.Add(new RankingItemViewModel
+                {
+                    Title = Path.GetFileName(d.Path),
+                    Subtitle = d.OwnerApp,
+                    ValueText = $"+{AuditReportWriter.FormatBytes(d.DeltaBytes)}",
+                    Badge = "近期增长"
+                });
+            }
+        }
+        else
+        {
+            foreach (SmallFileCluster cluster in (report.SmallFileClusters ?? []).Take(5))
+            {
+                GrowthOrSmallFileRanking.Add(new RankingItemViewModel
+                {
+                    Title = cluster.DisplayName,
+                    Subtitle = cluster.OwnerApp,
+                    ValueText = AuditReportWriter.FormatBytes(cluster.LogicalBytes),
+                    Badge = "小文件堆积"
+                });
+            }
+        }
+    }
+
+    private void BuildDismSummary(ScanReport report)
+    {
+        if (report.DismStatus == null)
+        {
+            DismSummaryText = "本次扫描未启用系统组件存储检查。";
+            DismRawOutput = string.Empty;
+        }
+        else if (!report.DismStatus.SupportedOnTargetDrive)
+        {
+            DismSummaryText = $"目标盘 {report.TargetDriveRoot} 不是系统盘，已跳过组件分析。";
+            DismRawOutput = report.DismStatus.RawOutput;
+        }
+        else if (report.DismStatus.ElevationRequired)
+        {
+            DismSummaryText = "需要管理员权限才能运行组件存储分析。";
+            DismRawOutput = report.DismStatus.RawOutput;
+        }
+        else if (report.DismStatus.Succeeded)
+        {
+            string rec = report.DismStatus.CleanupRecommended ? "建议安全维护" : "暂无需处理";
+            DismSummaryText = $"实际大小: {FormatNullableBytes(report.DismStatus.ActualSizeBytes)} | 备份与禁用功能: {FormatNullableBytes(report.DismStatus.BackupsAndDisabledFeaturesBytes)} | 状态: {rec}";
+            DismRawOutput = report.DismStatus.RawOutput;
+        }
+        else
+        {
+            DismSummaryText = "组件分析未返回有效结果。";
+            DismRawOutput = report.DismStatus.RawOutput;
+        }
+    }
+
+    private bool OnCandidateSelectionRequested(CandidateRowViewModel row, bool selected)
+    {
+        if (_suppressSelectionRecalc) return true;
+        bool ok = _selectionStore.TrySetSelected(row.Item, selected, out string? reason);
+        if (!ok && reason != null)
+        {
+            StatusMessage = reason switch
+            {
+                "RetainedDuplicateCopy" or "MustRetainAtLeastOneCopy" => "重复组至少必须保留一份可用副本，无法全部勾选。",
+                "ExcludedByUser" => "该项在排除列表中，请先撤销排除。",
+                "HardLinkAlias" => "该项是硬链接别名，不计为独立副本。",
+                _ => "该项为只读或受保护项，无法勾选。"
+            };
+        }
+
+        SyncAllViewsAndRecalculate();
+        return ok;
+    }
+
+    private bool OnEntitySelectionRequestedByPath(string path, bool selected)
+    {
+        if (_suppressSelectionRecalc) return true;
+        bool ok = _selectionStore.TrySetEntitySelectedByPath(path, selected, out string? reason);
+        if (!ok && reason != null)
+        {
+            StatusMessage = reason switch
+            {
+                "RetainedDuplicateCopy" or "MustRetainAtLeastOneCopy" => "重复组至少必须保留一份可用副本。",
+                "ExcludedByUser" => "该项已被排除。",
+                _ => "无法选中此项。"
+            };
+        }
+
+        SyncAllViewsAndRecalculate();
+        return ok;
+    }
+
+    private void SyncAllViewsAndRecalculate()
+    {
+        if (_suppressSelectionRecalc) return;
+        _suppressSelectionRecalc = true;
+        try
+        {
+            foreach (CandidateRowViewModel row in CleanupCandidates.Concat(LargeSuspiciousItems).Concat(UnknownPlugins))
+            {
+                row.IsExcluded = _selectionStore.IsExcluded(row.Item.TargetPath);
+                row.SetSelectedDirect(_selectionStore.IsSelected(row.Item));
+            }
+
+            foreach (DuplicateRowViewModel dup in DuplicateEntries)
+            {
+                string key = UnifiedSelectionStore.ResolveEntityKey(dup.Entry.FullPath, dup.Entry.PhysicalFileId);
+                dup.SetSelectedWithoutSync(_selectionStore.IsEntitySelected(key));
+            }
+
+            foreach (DeadFileRowViewModel dead in DeadFileEntries)
+            {
+                string key = UnifiedSelectionStore.ResolveEntityKey(dead.Candidate.FullPath, null);
+                dead.SetSelectedWithoutSync(_selectionStore.IsEntitySelected(key));
+            }
+
+            SelectedRows.Clear();
+            var allItems = GetAllKnownCandidateRows();
+            var seenEntities = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (CandidateRowViewModel row in allItems)
+            {
+                if (!row.IsSelected) continue;
+                string key = _selectionStore.GetEntityKey(row.Item);
+                if (seenEntities.Add(key))
+                {
+                    SelectedRows.Add(row);
+                }
+            }
+        }
+        finally
+        {
+            _suppressSelectionRecalc = false;
+        }
+
+        RecalculateSelectedSummary();
+        RaiseCommandStates();
+    }
+
+    private void RecalculateSelectedSummary()
+    {
+        IReadOnlyList<ScanCandidateItem> uniqueSelected = GetUniqueSelectedCandidates();
+        long uniqueBytes = _selectionStore.ComputeSummary(GetAllKnownCandidateItems()).UniqueLogicalBytes;
+        int confirmCount = uniqueSelected.Count(c => c.RequiresExplicitSelection);
+        long recycleEst = uniqueSelected.Where(c => c.SpecialHandler == SpecialHandlerKind.None).Sum(c => Math.Max(0L, c.EstimatedBytes));
+        // Default mode is MoveToRecycleBin so immediate release estimate is 0 until user explicitly opts into permanent delete
+        long immediateEst = 0L;
+
+        SelectedSummaryText =
+            $"{SelectedDrive?.DriveLetter ?? "-"}: 已选 {uniqueSelected.Count} 项（唯一量 {AuditReportWriter.FormatBytes(uniqueBytes)}）· 待确认 {confirmCount} · 拟回收 {AuditReportWriter.FormatBytes(recycleEst)} · 预计立即释放 {AuditReportWriter.FormatBytes(immediateEst)}";
+
+        int visibleSelected = RecommendedRows.Concat(ReviewRows).Count(r => r.IsSelected);
+        int hidden = Math.Max(0, uniqueSelected.Count - visibleSelected);
+        HiddenSelectedHint = !string.IsNullOrWhiteSpace(SearchQuery) && hidden > 0
+            ? $"（筛选外隐藏 {hidden} 项已选）"
+            : string.Empty;
+
+        OnPropertyChanged(nameof(HasAnySelected));
+        OnPropertyChanged(nameof(CanSubmitPlan));
+        OnPropertyChanged(nameof(SelectedTabHeader));
+    }
+
+    public void SelectRecommendedOnly()
+    {
+        _selectionStore.SelectRecommendedOnly(GetAllKnownCandidateItems());
+        SyncAllViewsAndRecalculate();
+        StatusMessage = "已切换为「仅选推荐」（已移除旧的手动/需确认勾选）。";
+    }
+
+    public void AppendRecommended()
+    {
+        _selectionStore.AppendRecommended(GetAllKnownCandidateItems());
+        SyncAllViewsAndRecalculate();
+        StatusMessage = "已追加推荐项。";
+    }
+
+    public void SelectAllL1Safe() => SelectRecommendedOnly();
+
+    public void DeselectAll()
+    {
+        _selectionStore.DeselectAll();
+        SyncAllViewsAndRecalculate();
+        StatusMessage = "已全局取消所有勾选。";
+    }
+
+    public void ExcludePath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return;
+        _selectionStore.AddExclusion(path);
+        RefreshExclusionsObservable();
+        SyncAllViewsAndRecalculate();
+        StatusMessage = $"已排除路径：{path}";
+    }
+
+    public void ExcludeParentDirectory(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return;
+        string? parent = Path.GetDirectoryName(ProtectedPathCatalog.CanonicalizePath(path));
+        if (!string.IsNullOrEmpty(parent))
+        {
+            ExcludePath(parent);
+        }
+    }
+
+    public void RemoveExclusion(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return;
+        _selectionStore.RemoveExclusion(path);
+        RefreshExclusionsObservable();
+        SyncAllViewsAndRecalculate();
+        StatusMessage = $"已撤销排除：{path}";
+    }
+
+    private void RefreshExclusionsObservable()
+    {
+        ExcludedPathsList.Clear();
+        foreach (string ex in _selectionStore.ExcludedPaths.OrderBy(p => p, StringComparer.OrdinalIgnoreCase))
+        {
+            ExcludedPathsList.Add(ex);
+        }
+    }
+
+    private void ApplyFiltersAndPagination()
+    {
+        string q = SearchQuery?.Trim() ?? string.Empty;
+        bool Matches(string text) => string.IsNullOrEmpty(q) || text.Contains(q, StringComparison.OrdinalIgnoreCase);
+
+        RecommendedRows.Clear();
+        foreach (CandidateRowViewModel r in _allRecommendedRows)
+        {
+            if (Matches(r.Item.DisplayName) || Matches(r.Item.TargetPath) || Matches(r.OwnerLabel))
+                RecommendedRows.Add(r);
+        }
+
+        ReviewRows.Clear();
+        foreach (CandidateRowViewModel r in _allReviewRows)
+        {
+            if (Matches(r.Item.DisplayName) || Matches(r.Item.TargetPath) || Matches(r.OwnerLabel))
+                ReviewRows.Add(r);
+        }
+
+        var filteredIdx = _allIndexedEntryRows
+            .Where(r => Matches(r.Entry.Name) || Matches(r.Entry.CanonicalPath) || Matches(r.Entry.OwnerApp ?? string.Empty))
+            .ToList();
+
+        _totalPages = Math.Max(1, (int)Math.Ceiling(filteredIdx.Count / (double)PageSize));
+        _currentPage = Math.Clamp(_currentPage, 1, _totalPages);
+        int start = (_currentPage - 1) * PageSize;
+
+        PagedIndexedEntries.Clear();
+        foreach (IndexedEntryRow row in filteredIdx.Skip(start).Take(PageSize))
+        {
+            PagedIndexedEntries.Add(row);
+        }
+
+        PagingSummaryText = filteredIdx.Count == 0
+            ? "共 0 项"
+            : $"第 {start + 1}-{Math.Min(start + PageSize, filteredIdx.Count)} / 共 {filteredIdx.Count:N0} 项（第 {_currentPage}/{_totalPages} 页）";
+
+        PrevPageCommand.RaiseCanExecuteChanged();
+        NextPageCommand.RaiseCanExecuteChanged();
+        RecalculateSelectedSummary();
+    }
+
+    private void ChangePage(int delta)
+    {
+        _currentPage = Math.Clamp(_currentPage + delta, 1, _totalPages);
+        ApplyFiltersAndPagination();
+    }
+
+    public async Task OpenReadOnlyPlanReviewAsync()
+    {
+        if (!CanSubmitPlan || _lastScanEnvironment == null || _lastScanReport == null || SelectedDrive == null)
+        {
+            return;
+        }
+
+        IReadOnlyList<ScanCandidateItem> selected = GetUniqueSelectedCandidates();
+        CleanupPlan plan = await Task.Run(() => _planBuilder.BuildPlan(
+            env: _lastScanEnvironment,
+            selectedItems: selected,
+            installedApps: _lastScanReport.InstalledSoftware,
+            l1DeletionMode: DeletionMode.MoveToRecycleBin,
+            l2DeletionMode: DeletionMode.MoveToRecycleBin,
+            explicitHighRiskConfirmed: false,
+            session: _lastScanReport.Session,
+            activeTargetDriveRoot: SelectedDrive.DriveRoot,
+            activeVolumeId: SelectedDrive.VolumeId,
+            duplicateGroups: _lastScanReport.DuplicateGroups));
+
+        _lastReadOnlyPlan = plan;
+
+        if (!plan.IsValid)
+        {
+            NotifyErrorCallback?.Invoke("计划已被安全拦截", plan.RejectionMessage ?? "无法生成有效清理计划。");
+            StatusMessage = plan.RejectionMessage ?? "计划无效。";
+            return;
+        }
+
+        // P1-05: Strict read-only preview model (cannot toggle into live delete inside preview!)
+        var reviewModel = new ConfirmationDialogModel
+        {
+            TargetDriveRoot = plan.TargetDriveRoot,
+            VolumeLabel = SelectedDrive.VolumeLabel,
+            ScanTimestampUtc = _lastScanReport.TimestampUtc,
+            SelectedCount = selected.Count,
+            EstimatedReclaimBytes = plan.ExecutableUniqueBytes,
+            HighRiskItems = selected.Where(c => c.RequiresExplicitSelection).ToArray(),
+            ElevationRequiredItems = selected.Where(c => c.RequiresElevation).ToArray(),
+            IsProcessElevated = IsElevated,
+            IsReadOnlyReview = true,
+            IsDryRun = true,
+            Plan = plan,
+            L1DeletionMode = DeletionMode.MoveToRecycleBin,
+            L2DeletionMode = DeletionMode.MoveToRecycleBin
+        };
+
+        ConfirmationDialogModel? res = ConfirmCleanupCallback?.Invoke(reviewModel);
+        if (res?.ProceedsToExecution == true)
+        {
+            await ExecuteAfterConfirmationAsync();
+        }
+        else
+        {
+            StatusMessage = $"只读核对完成：可执行 {AuditReportWriter.FormatBytes(plan.ExecutableUniqueBytes)}，待确认 {plan.PendingConfirmationCount} 项，拦截 {plan.BlockedCount} 项。";
+        }
+    }
+
+    public async Task ExecuteAfterConfirmationAsync()
+    {
+        if (!CanSubmitPlan || _lastScanEnvironment == null || _lastScanReport == null || SelectedDrive == null)
+        {
+            return;
+        }
+
+        IReadOnlyList<ScanCandidateItem> selected = GetUniqueSelectedCandidates();
+        CleanupPlan previewPlan = _planBuilder.BuildPlan(
+            env: _lastScanEnvironment,
+            selectedItems: selected,
+            installedApps: _lastScanReport.InstalledSoftware,
+            l1DeletionMode: DeletionMode.MoveToRecycleBin,
+            l2DeletionMode: DeletionMode.MoveToRecycleBin,
+            explicitHighRiskConfirmed: false,
+            session: _lastScanReport.Session,
+            activeTargetDriveRoot: SelectedDrive.DriveRoot,
+            activeVolumeId: SelectedDrive.VolumeId,
+            duplicateGroups: _lastScanReport.DuplicateGroups);
+
+        if (!previewPlan.IsValid)
+        {
+            NotifyErrorCallback?.Invoke("执行被拒绝", previewPlan.RejectionMessage ?? "计划无效。");
+            return;
+        }
+
+        var dialogModel = new ConfirmationDialogModel
+        {
+            TargetDriveRoot = previewPlan.TargetDriveRoot,
+            VolumeLabel = SelectedDrive.VolumeLabel,
+            ScanTimestampUtc = _lastScanReport.TimestampUtc,
+            SelectedCount = selected.Count,
+            EstimatedReclaimBytes = previewPlan.ExecutableUniqueBytes,
+            HighRiskItems = selected.Where(c => c.RequiresExplicitSelection).ToArray(),
+            ElevationRequiredItems = selected.Where(c => c.RequiresElevation).ToArray(),
+            IsProcessElevated = IsElevated,
+            IsReadOnlyReview = false,
+            IsDryRun = false,
+            Plan = previewPlan,
+            L1DeletionMode = DeletionMode.MoveToRecycleBin,
+            L2DeletionMode = DeletionMode.MoveToRecycleBin,
+            AllowPermanentFallbackForLongPaths = false,
+            ExplicitHighRiskConfirmed = false
+        };
+
+        if (ConfirmCleanupCallback == null) return;
+        ConfirmationDialogModel? confirmed = ConfirmCleanupCallback(dialogModel);
+        if (confirmed == null)
+        {
+            StatusMessage = "已取消执行确认。";
+            return;
+        }
+
+        DeletionMode effectiveL1 = confirmed.ExplicitPermanentVerifiedCacheConfirmed
+            ? DeletionMode.PermanentDelete
+            : confirmed.L1DeletionMode;
+        DeletionMode effectiveL2 = confirmed.L2DeletionMode;
+
+        _operationCts?.Dispose();
+        _operationCts = new CancellationTokenSource();
+        CancellationToken ct = _operationCts.Token;
+
+        IsBusy = true;
+        IsProgressIndeterminate = false;
+        ProgressPercent = 5;
+        StatusMessage = confirmed.IsDryRun ? "正在执行只读模拟..." : "正在安全执行清理...";
+
+        try
+        {
+            var execRequest = new CleanupExecutionRequest(
+                Environment: _lastScanEnvironment,
+                SelectedItems: selected,
+                InstalledSoftware: _lastScanReport.InstalledSoftware,
+                L1DeletionMode: effectiveL1,
+                L2DeletionMode: effectiveL2,
+                AllowPermanentFallbackForLongPaths: confirmed.AllowPermanentFallbackForLongPaths,
+                ExplicitHighRiskConfirmed: confirmed.ExplicitHighRiskConfirmed,
+                IsDryRun: confirmed.IsDryRun,
+                Session: _lastScanReport.Session,
+                ActiveTargetDriveRoot: SelectedDrive.DriveRoot,
+                ActiveVolumeId: SelectedDrive.VolumeId,
+                DuplicateGroups: _lastScanReport.DuplicateGroups);
+
+            var progress = new Progress<CleanupProgressUpdate>(p =>
+            {
+                int total = Math.Max(1, p.TotalItems);
+                ProgressPercent = Math.Clamp((int)(p.CompletedItems * 100.0 / total), 5, 99);
+                StatusMessage = $"正在处理 ({p.CompletedItems}/{p.TotalItems}): {p.CurrentItemName}";
+            });
+
+            CleanupAuditReport audit = await Task.Run(() => _cleanupExecutor.ExecuteAsync(execRequest, progress, ct), ct);
+            ApplyAuditReport(audit);
+            RefreshDrives();
+            ProgressPercent = 100;
+            StatusMessage = audit.IsDryRun ? "只读模拟完成（未对磁盘做任何修改）。" : "清理完成，已生成完整报告。";
+            SelectedTabIndex = 6; // Jump to dedicated report view
+        }
+        catch (OperationCanceledException)
+        {
+            if (_cleanupExecutor.LastAuditReport != null)
+            {
+                ApplyAuditReport(_cleanupExecutor.LastAuditReport);
+            }
+            StatusMessage = "任务已取消，已生成部分审计报告（未处理项已记录）。";
+            ProgressPercent = 0;
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = $"执行异常：{ex.Message}";
+            ProgressPercent = 0;
+            NotifyErrorCallback?.Invoke("执行错误", ex.Message);
+        }
+        finally
+        {
+            IsBusy = false;
+            RaiseCommandStates();
+        }
+    }
+
+    private void ApplyAuditReport(CleanupAuditReport audit)
+    {
+        _lastAuditReport = audit;
+        ApplyAuditFilter();
+        AuditSummaryText =
+            $"{(audit.IsDryRun ? "[只读预览]" : "[执行报告]")}{(audit.WasCancelled ? " [已取消]" : string.Empty)} {audit.TargetDriveRoot} | " +
+            $"移入回收站 {AuditReportWriter.FormatBytes(audit.ActualRecycledBytes)} | 永久删除 {AuditReportWriter.FormatBytes(audit.ActualPermanentDeletedBytes)} | " +
+            $"盘可用净变化 {(audit.ActualDriveDeltaBytes < 0 ? "-" : "+")}{AuditReportWriter.FormatBytes(Math.Abs(audit.ActualDriveDeltaBytes))} | " +
+            $"已处理 {audit.TotalDeletedFiles} | 跳过 {audit.TotalSkippedItems} | 拦截 {audit.TotalBlockedItems} | 未开始 {audit.TotalNotStartedItems}";
+        OnPropertyChanged(nameof(HasAuditReport));
+        OnPropertyChanged(nameof(HasAuditLogFile));
+    }
+
+    private void ApplyAuditFilter()
+    {
+        AuditItemResults.Clear();
+        if (_lastAuditReport == null) return;
+        foreach (CleanupExecutionItemResult r in _lastAuditReport.Items)
+        {
+            bool include = AuditFilterStatus switch
+            {
+                "已处理" => r.Status is "Cleaned" or "Recycled" or "PartialCleaned" or "GuidedExternalLaunch",
+                "跳过/锁定" => r.Status.StartsWith("Skipped", StringComparison.OrdinalIgnoreCase) || r.Status.Contains("Failed", StringComparison.OrdinalIgnoreCase),
+                "安全拦截" => r.Status.StartsWith("Blocked", StringComparison.OrdinalIgnoreCase),
+                "未开始" => r.Status == "NotStarted",
+                _ => true
+            };
+            if (include) AuditItemResults.Add(r);
+        }
+    }
+
+    private void ArchiveCurrentAuditReportToHistory()
+    {
+        if (_lastAuditReport == null) return;
+        AuditHistory.Insert(0, new AuditHistoryEntry
+        {
+            TimestampUtc = _lastAuditReport.TimestampUtc,
+            TargetDriveRoot = _lastAuditReport.TargetDriveRoot,
+            IsDryRun = _lastAuditReport.IsDryRun,
+            WasCancelled = _lastAuditReport.WasCancelled,
+            SummaryText = AuditSummaryText,
+            MarkdownReportPath = _lastAuditReport.MarkdownReportPath
+        });
+        _lastAuditReport = null;
+        AuditItemResults.Clear();
+        AuditSummaryText = string.Empty;
+        OnPropertyChanged(nameof(HasAuditReport));
+        OnPropertyChanged(nameof(HasAuditLogFile));
+    }
+
+    public Task PrepareAndRunCleanupAsync(bool defaultDryRun) =>
+        defaultDryRun ? OpenReadOnlyPlanReviewAsync() : ExecuteAfterConfirmationAsync();
+
+    public void CancelCurrentOperation()
+    {
+        if (!IsBusy) return;
+        StatusMessage = "正在取消当前操作...";
+        _operationCts?.Cancel();
+    }
+
+    private IReadOnlyList<ScanCandidateItem> GetAllKnownCandidateItems() =>
+        CleanupCandidates.Concat(LargeSuspiciousItems).Concat(UnknownPlugins).Select(r => r.Item).ToArray();
+
+    private IReadOnlyList<CandidateRowViewModel> GetAllKnownCandidateRows() =>
+        CleanupCandidates.Concat(LargeSuspiciousItems).Concat(UnknownPlugins).ToArray();
+
+    private IReadOnlyList<ScanCandidateItem> GetUniqueSelectedCandidates() =>
+        _selectionStore.GetUniqueSelectedCandidates(GetAllKnownCandidateItems());
+
+    private void ClearAllResultCollections()
+    {
+        CleanupCandidates.Clear();
+        RecommendedRows.Clear();
+        ReviewRows.Clear();
+        SelectedRows.Clear();
+        LargeSuspiciousItems.Clear();
+        UnknownPlugins.Clear();
+        PagedIndexedEntries.Clear();
+        SpaceSnifferEntries.Clear();
+        SmallFileClusters.Clear();
+        AppBreakdowns.Clear();
+        DuplicateEntries.Clear();
+        DeadFileEntries.Clear();
+        StageStatuses.Clear();
+        ImmediateRanking.Clear();
+        ReviewLargestRanking.Clear();
+        GrowthOrSmallFileRanking.Clear();
+        InstalledSoftware.Clear();
+        ProtectedPathsSummary.Clear();
+        ExternalTools.Clear();
+        _allRecommendedRows.Clear();
+        _allReviewRows.Clear();
+        _allLargeAndIndexedCandidates.Clear();
+        _allIndexedEntryRows.Clear();
+        SelectedDetailCandidate = null;
+        PagingSummaryText = string.Empty;
+        HasUnfinishedSpaceAnalysis = false;
+    }
+
+    private void NotifyReportStateChanged()
+    {
+        OnPropertyChanged(nameof(HasReport));
+        OnPropertyChanged(nameof(HasValidReport));
+        OnPropertyChanged(nameof(ShowEmptyHome));
+        OnPropertyChanged(nameof(HasAnySelected));
+        OnPropertyChanged(nameof(CanSubmitPlan));
+        RaiseCommandStates();
+    }
+
+    private void RaiseCommandStates()
+    {
+        RefreshDrivesCommand.RaiseCanExecuteChanged();
+        QuickScanCommand.RaiseCanExecuteChanged();
+        DeepScanCommand.RaiseCanExecuteChanged();
+        StartScanCommand.RaiseCanExecuteChanged();
+        RetrySpaceAnalysisCommand.RaiseCanExecuteChanged();
+        CancelOperationCommand.RaiseCanExecuteChanged();
+        CancelAndUnlockDriveCommand.RaiseCanExecuteChanged();
+        SelectRecommendedOnlyCommand.RaiseCanExecuteChanged();
+        AppendRecommendedCommand.RaiseCanExecuteChanged();
+        SelectAllL1Command.RaiseCanExecuteChanged();
+        DeselectAllCommand.RaiseCanExecuteChanged();
+        ReviewPlanCommand.RaiseCanExecuteChanged();
+        DryRunPreviewCommand.RaiseCanExecuteChanged();
+        ExecuteCleanupCommand.RaiseCanExecuteChanged();
+        LaunchSpaceSnifferCommand.RaiseCanExecuteChanged();
+        RelaunchAsAdminCommand.RaiseCanExecuteChanged();
+        OpenAuditLogCommand.RaiseCanExecuteChanged();
+        ExportClientReportCommand.RaiseCanExecuteChanged();
+        OnPropertyChanged(nameof(CanSubmitPlan));
+        OnPropertyChanged(nameof(HasValidReport));
+        OnPropertyChanged(nameof(ShowEmptyHome));
+    }
+
+    private static string MapFriendlyStageStatus(string stage, string fallback) => stage switch
+    {
+        "Inventory" => "正在读取已安装软件与受保护目录...",
+        "ExternalTools" => "正在检测辅助诊断工具...",
+        "VolumeIndex" => "正在统计目录占用与小文件堆积...",
+        "SpaceSniffer" => "正在生成空间分布图...",
+        "DISM" => "正在检查系统组件存储...",
+        "Rules" => "正在核对已知应用缓存规则...",
+        "Heuristics" => "正在查找重复内容与长期未修改文件...",
+        "LargeItems" => "正在汇总大文件与大目录...",
+        _ => fallback
+    };
+
+    private static string BuildFourSentenceExplanation(ScanCandidateItem? item)
+    {
+        if (item == null) return string.Empty;
+        if (item.Explanation != null)
+        {
+            return $"归谁：{item.Explanation.WhoOwnsIt}\n为何发现：{item.Explanation.WhyFlagged}\n处理影响：{item.Explanation.Impact}\n建议动作：{item.Explanation.SuggestedAction}";
+        }
+
+        string who = !string.IsNullOrWhiteSpace(item.OwnerApp) ? item.OwnerApp! : "来源未确认";
+        string why = string.IsNullOrWhiteSpace(item.Evidence) ? item.StatusNote : item.Evidence;
+        string impact = !string.IsNullOrWhiteSpace(item.ImpactSummary)
+            ? item.ImpactSummary!
+            : item.IsRebuildable ? "属于可重建缓存，清理后首次打开应用可能略慢。" : "不确定是否可重建，请先核实用途。";
+        string action = !string.IsNullOrWhiteSpace(item.SuggestedAction)
+            ? item.SuggestedAction!
+            : item.IsDeletable ? "默认移至回收站，可随时还原。" : "仅定位查看，不进入清理计划。";
+        return $"归谁：{who}\n为何发现：{why}\n处理影响：{impact}\n建议动作：{action}";
+    }
+
+    private void CopyPathToClipboard(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return;
+        try
+        {
+            if (CopyTextCallback != null)
+                CopyTextCallback(path);
+            else
+                Clipboard.SetText(path);
+            StatusMessage = $"已复制路径：{path}";
+        }
+        catch { }
+    }
+
+    private void LaunchInteractiveSpaceSniffer()
+    {
+        if (SelectedDrive == null) return;
+        string? filter = string.IsNullOrWhiteSpace(SpaceSnifferFilter) ? null : SpaceSnifferFilter.Trim();
+        if (!_spaceSnifferRunner.LaunchInteractive(SelectedDrive.DriveRoot, filter))
+        {
+            NotifyErrorCallback?.Invoke("无法启动 SpaceSniffer", "未找到 SpaceSniffer.exe 或启动进程失败。");
+        }
+    }
+
+    private void OpenContainingFolder(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return;
+        try
+        {
+            string norm = ProtectedPathCatalog.CanonicalizePath(path);
+            string longPath = ProtectedPathCatalog.ToLongIoPath(norm);
+            if (File.Exists(longPath))
+            {
+                Process.Start(new ProcessStartInfo { FileName = "explorer.exe", Arguments = $"/select,\"{norm}\"", UseShellExecute = true });
+                return;
+            }
+            string? dir = Directory.Exists(longPath) ? norm : Path.GetDirectoryName(norm);
+            while (!string.IsNullOrEmpty(dir) && !Directory.Exists(ProtectedPathCatalog.ToLongIoPath(dir)))
+                dir = Path.GetDirectoryName(dir);
+            if (!string.IsNullOrEmpty(dir))
+                Process.Start(new ProcessStartInfo { FileName = "explorer.exe", Arguments = $"\"{dir}\"", UseShellExecute = true });
+        }
+        catch (Exception ex) { NotifyErrorCallback?.Invoke("打开目录失败", ex.Message); }
+    }
+
+    private void LaunchExternalTool(ExternalToolRowViewModel? row)
+    {
+        if (row == null || !row.CanLaunch || string.IsNullOrWhiteSpace(row.Tool.LaunchUriOrCommand)) return;
+        string cmd = row.Tool.LaunchUriOrCommand.Trim();
+        try
+        {
+            if (cmd.StartsWith("explorer.exe ", StringComparison.OrdinalIgnoreCase))
+                Process.Start(new ProcessStartInfo { FileName = "explorer.exe", Arguments = cmd.Substring("explorer.exe ".Length).Trim(), UseShellExecute = true });
+            else
+                Process.Start(new ProcessStartInfo { FileName = cmd, UseShellExecute = true });
+        }
+        catch (Exception ex) { NotifyErrorCallback?.Invoke("启动外部工具失败", $"{row.Tool.Name}: {ex.Message}"); }
+    }
+
+    private void RelaunchAsAdmin()
+    {
+        if (IsElevated) return;
+        if (ElevationHelper.RestartElevated(SelectedDrive?.DriveRoot))
+            RequestShutdownCallback?.Invoke();
+        else
+            StatusMessage = "未获得管理员权限（UAC 已取消或启动失败）。";
+    }
+
+    private void OpenRecycleBin()
+    {
+        try { Process.Start(new ProcessStartInfo { FileName = "explorer.exe", Arguments = "shell:RecycleBinFolder", UseShellExecute = true }); }
+        catch (Exception ex) { NotifyErrorCallback?.Invoke("打开回收站失败", ex.Message); }
+    }
+
+    private void OpenLatestAuditLog()
+    {
+        string? target = _lastAuditReport?.MarkdownReportPath ?? _lastAuditReport?.JsonReportPath;
+        if (string.IsNullOrWhiteSpace(target) || !File.Exists(target))
+        {
+            NotifyInfoCallback?.Invoke("审计日志不存在", "请先执行预览或清理以生成报告。");
+            return;
+        }
+        try { Process.Start(new ProcessStartInfo { FileName = target, UseShellExecute = true }); }
+        catch (Exception ex) { NotifyErrorCallback?.Invoke("打开审计日志失败", ex.Message); }
+    }
+
+    private void ExportClientReport()
+    {
+        if (_lastScanReport == null) return;
+        try
+        {
+            string logDir = AuditReportWriter.GetDefaultLogDirectory();
+            Directory.CreateDirectory(logDir);
+            string file = Path.Combine(logDir, $"client_report_{DateTime.Now:yyyyMMdd_HHmmss}.md");
+            string md = DiagnosticReportExporter.ExportClientMarkdown(_lastScanReport, _lastAuditReport, redactPersonalInfo: true);
+            File.WriteAllText(file, md, new UTF8Encoding(false));
+            StatusMessage = $"已导出脱敏客户版报告：{file}";
+            Process.Start(new ProcessStartInfo { FileName = file, UseShellExecute = true });
+        }
+        catch (Exception ex)
+        {
+            NotifyErrorCallback?.Invoke("导出客户版报告失败", ex.Message);
+        }
+    }
+
+    private void OpenLogFolder()
+    {
+        try
+        {
+            string logDir = !string.IsNullOrWhiteSpace(_lastAuditReport?.MarkdownReportPath)
+                ? Path.GetDirectoryName(_lastAuditReport.MarkdownReportPath)!
+                : AuditReportWriter.GetDefaultLogDirectory();
+            Directory.CreateDirectory(logDir);
+            Process.Start(new ProcessStartInfo { FileName = "explorer.exe", Arguments = $"\"{logDir}\"", UseShellExecute = true });
+        }
+        catch (Exception ex) { NotifyErrorCallback?.Invoke("打开日志目录失败", ex.Message); }
+    }
+
+    private static string FormatNullableBytes(long? bytes) =>
+        bytes.HasValue ? AuditReportWriter.FormatBytes(bytes.Value) : "未知";
+}

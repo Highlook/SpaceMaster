@@ -1,0 +1,22 @@
+# Build outputs
+bin/
+obj/
+dist/
+TestResults/
+*.pdb
+*.log
+
+# Visual Studio / IDE files
+.vs/
+*.user
+*.suo
+*.sln.docstates
+.vscode/
+
+# Packaged single-file executable at repo root (keep repo clean & under GitHub 100MB limit)
+/SpaceSnifferCleaner.exe
+
+# OS generated files
+Thumbs.db
+Desktop.ini
+.DS_Store
