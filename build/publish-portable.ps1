@@ -82,34 +82,53 @@ Get-ChildItem -Path $OutputDir -Filter "*.pdb" -Recurse -ErrorAction SilentlyCon
 
 Write-Host "`n[4/4] Writing PORTABLE_README.txt and verifying outputs..." -ForegroundColor Yellow
 $portableReadme = @"
-SpaceMaster (SpaceSniffer Cleaner) v2.0.0 — 便携式技师工具包 (win-x64)
-====================================================================
+SpaceMaster (SpaceSniffer Cleaner) v2.0.0 — 便携式技师工具包 / Portable Technician Toolkit (win-x64)
+====================================================================================================
 
+[中文]
 目录内容：
 - SpaceSnifferCleaner.exe      : 便携式 WPF 桌面端（自包含 .NET 8 WindowsDesktop，免安装运行环境）
 - SpaceSnifferCleaner.Cli.exe  : 只读命令行诊断与模拟审计工具
 - tools\SpaceSniffer.exe       : 可选集成的 SpaceSniffer 矩形树图与导出引擎
 
-快速上手（技师工作流）：
+快速上手：
 1. 将本文件夹拷贝至 U 盘或目标 Windows 10/11 (x64) 电脑。
 2. 双击 SpaceSnifferCleaner.exe 启动（无需提前安装 .NET 运行库）。
-3. 选择目标磁盘卡片（系统盘或数据盘），点击「快速扫描」或「深度分析」（可展开「技师穷举模式」）。
-4. 如需执行系统组件分析（DISM WinSxS）、Windows 更新缓存或卷影副本检查，可在「诊断信息」中点击「以管理员身份重启」。
-5. 查看推荐清理、需核实、占用分析、小文件堆积、重复组与旧文件后，点击「核对计划」进行只读预览。
-6. 确认无误后进入独立执行确认（默认移至回收站，可随时还原；永久删除需单独勾选）。
+3. 选择目标磁盘卡片，点击「快速扫描」或「深度分析」（可开启「技师穷举模式」）。
+4. 完成后点击「核对计划」查看只读统计，再进入独立执行确认（默认移至回收站）。
 
 命令行只读示例：
   SpaceSnifferCleaner.Cli.exe --scan --drive C --profile deep --dry-run --report C:\Users\Public\ss_dryrun.json --client-report C:\Users\Public\client.md
 
-审计日志位置：
-  %LocalAppData%\SpaceSnifferCleaner\Logs\
+审计日志：%LocalAppData%\SpaceSnifferCleaner\Logs\
 
-安全边界：
-- 严禁删除 System32、WinSxS（直接修改）、Windows\Installer、ProgramData\Package Cache、
-  pagefile/hiberfil/swapfile、已注册 InstallLocation 或符号链接/联接点。
-- 严禁删除个人目录（Desktop、Documents、Downloads、Pictures、Videos、Music、OneDrive、
-  WeChat Files、xwechat_files、Tencent Files）、浏览器凭据/扩展与 pnpm\store。
-- 严禁修改 Windows 注册表、卸载常规软件、向 DISM 传递 /ResetBase 或向 vssadmin 传递 /all。
+安全边界：严禁删除 System32、WinSxS、Windows\Installer、Package Cache、pagefile/hiberfil/swapfile、
+已注册 InstallLocation、个人目录（Desktop/Documents/Downloads/WeChat Files/xwechat_files/Tencent Files）、
+浏览器凭据/扩展、pnpm\store 或符号链接/联接点；严禁 /ResetBase、vssadmin /all 及注册表修改。
+
+----------------------------------------------------------------------------------------------------
+
+[English]
+Contents:
+- SpaceSnifferCleaner.exe      : Portable WPF Desktop GUI (self-contained .NET 8 WindowsDesktop)
+- SpaceSnifferCleaner.Cli.exe  : Read-only diagnostic & dry-run audit CLI
+- tools\SpaceSniffer.exe       : Optional SpaceSniffer treemap & export engine
+
+Quick Start:
+1. Copy this folder to a USB drive or target Windows 10/11 (x64) PC.
+2. Double-click SpaceSnifferCleaner.exe (no .NET runtime pre-installation required).
+3. Select a drive card and run Quick Scan or Deep Analysis (optionally enabling Exhaustive Mode).
+4. Click Review Plan for the read-only summary, then confirm execution separately (defaults to Recycle Bin).
+
+CLI Read-Only Example:
+  SpaceSnifferCleaner.Cli.exe --scan --drive C --profile deep --dry-run --report C:\Users\Public\ss_dryrun.json --client-report C:\Users\Public\client.md
+
+Audit Logs: %LocalAppData%\SpaceSnifferCleaner\Logs\
+
+Safety Boundaries: Never deletes System32, WinSxS, Windows\Installer, Package Cache,
+pagefile/hiberfil/swapfile, registered InstallLocation paths, personal folders (Desktop/Documents/
+Downloads/WeChat Files/xwechat_files/Tencent Files), browser credentials/extensions, pnpm\store,
+or symlinks/junctions; never runs DISM /ResetBase, vssadmin /all, or registry edits.
 "@
 
 $readmePath = Join-Path $OutputDir "PORTABLE_README.txt"
