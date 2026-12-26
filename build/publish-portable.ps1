@@ -82,36 +82,34 @@ Get-ChildItem -Path $OutputDir -Filter "*.pdb" -Recurse -ErrorAction SilentlyCon
 
 Write-Host "`n[4/4] Writing PORTABLE_README.txt and verifying outputs..." -ForegroundColor Yellow
 $portableReadme = @"
-SpaceSniffer Cleaner — Portable Technician Toolkit (win-x64)
-============================================================
+SpaceMaster (SpaceSniffer Cleaner) v2.0.0 — 便携式技师工具包 (win-x64)
+====================================================================
 
-Contents:
-- SpaceSnifferCleaner.exe      : Portable WPF Desktop GUI (self-contained .NET 8 WindowsDesktop)
-- SpaceSnifferCleaner.Cli.exe  : Headless diagnostic & dry-run audit CLI
-- tools\SpaceSniffer.exe       : Integrated SpaceSniffer treemap & export engine
+目录内容：
+- SpaceSnifferCleaner.exe      : 便携式 WPF 桌面端（自包含 .NET 8 WindowsDesktop，免安装运行环境）
+- SpaceSnifferCleaner.Cli.exe  : 只读命令行诊断与模拟审计工具
+- tools\SpaceSniffer.exe       : 可选集成的 SpaceSniffer 矩形树图与导出引擎
 
-Quick Start (Technician Workflow):
-1. Copy this entire folder to a USB drive or target Windows 10/11 (x64) PC.
-2. Double-click SpaceSnifferCleaner.exe (no .NET runtime pre-installation required).
-3. Select the target drive letter (e.g., C:\ or D:\) and click "开始全面扫描".
-4. Optional: Click "以管理员身份重启" if you need DISM WinSxS analysis, Windows Update cache
-   cleanup, or VSS shadow-copy management.
-5. Review L1/L2 candidates, SpaceSniffer large items, duplicates, and dead files.
-6. Run "Dry-Run 模拟预览" first or click "执行安全清理..." to open the confirmation dialog.
+快速上手（技师工作流）：
+1. 将本文件夹拷贝至 U 盘或目标 Windows 10/11 (x64) 电脑。
+2. 双击 SpaceSnifferCleaner.exe 启动（无需提前安装 .NET 运行库）。
+3. 选择目标磁盘卡片（系统盘或数据盘），点击「快速扫描」或「深度分析」（可展开「技师穷举模式」）。
+4. 如需执行系统组件分析（DISM WinSxS）、Windows 更新缓存或卷影副本检查，可在「诊断信息」中点击「以管理员身份重启」。
+5. 查看推荐清理、需核实、占用分析、小文件堆积、重复组与旧文件后，点击「核对计划」进行只读预览。
+6. 确认无误后进入独立执行确认（默认移至回收站，可随时还原；永久删除需单独勾选）。
 
-CLI Dry-Run Verification Example:
-  SpaceSnifferCleaner.Cli.exe --scan --drive C --dry-run --report C:\Users\Public\ss_dryrun.json
+命令行只读示例：
+  SpaceSnifferCleaner.Cli.exe --scan --drive C --profile deep --dry-run --report C:\Users\Public\ss_dryrun.json --client-report C:\Users\Public\client.md
 
-Audit Logs:
-  Saved automatically to: %LocalAppData%\SpaceSnifferCleaner\Logs\
+审计日志位置：
+  %LocalAppData%\SpaceSnifferCleaner\Logs\
 
-Safety Boundaries:
-- Never deletes System32, WinSxS (direct files), Windows\Installer, ProgramData\Package Cache,
-  pagefile/hiberfil/swapfile, registry-referenced InstallLocation paths, or symlinks/reparse points.
-- Never deletes personal folders (Desktop, Documents, Downloads, Pictures, Videos, Music, OneDrive,
-  WeChat Files, xwechat_files, Tencent Files), browser credentials/extensions, or pnpm\store.
-- Never modifies the Windows registry or uninstalls normal software.
-- Never passes /ResetBase to DISM or /all to vssadmin.
+安全边界：
+- 严禁删除 System32、WinSxS（直接修改）、Windows\Installer、ProgramData\Package Cache、
+  pagefile/hiberfil/swapfile、已注册 InstallLocation 或符号链接/联接点。
+- 严禁删除个人目录（Desktop、Documents、Downloads、Pictures、Videos、Music、OneDrive、
+  WeChat Files、xwechat_files、Tencent Files）、浏览器凭据/扩展与 pnpm\store。
+- 严禁修改 Windows 注册表、卸载常规软件、向 DISM 传递 /ResetBase 或向 vssadmin 传递 /all。
 "@
 
 $readmePath = Join-Path $OutputDir "PORTABLE_README.txt"
