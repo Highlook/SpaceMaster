@@ -54,8 +54,10 @@ public sealed class RelayCommand : ICommand
     public void RaiseCanExecuteChanged() => CanExecuteChanged?.Invoke(this, EventArgs.Empty);
 }
 
-public sealed class DriveOption
+public sealed class DriveOption : ObservableObject
 {
+    private bool _isSelected;
+
     public required string DriveRoot { get; init; }
     public required string DriveLetter { get; init; }
     public required string VolumeLabel { get; init; }
@@ -64,6 +66,24 @@ public sealed class DriveOption
     public required long FreeBytes { get; init; }
     public string VolumeId { get; init; } = string.Empty;
     public bool IsSystemDrive { get; init; }
+
+    public bool IsSelected
+    {
+        get => _isSelected;
+        set
+        {
+            if (SetProperty(ref _isSelected, value))
+            {
+                OnPropertyChanged(nameof(CardBorderBrush));
+                OnPropertyChanged(nameof(CardBackground));
+                OnPropertyChanged(nameof(SelectionBadgeText));
+            }
+        }
+    }
+
+    public string CardBorderBrush => IsSelected ? "#0284C7" : "#CBD5E1";
+    public string CardBackground => IsSelected ? "#E0F2FE" : "#F8FAFC";
+    public string SelectionBadgeText => IsSelected ? "当前目标" : RoleBadge;
 
     public long UsedBytes => Math.Max(0L, TotalBytes - FreeBytes);
     public double UsedPercent => TotalBytes > 0 ? Math.Clamp(UsedBytes * 100.0 / TotalBytes, 0, 100) : 0;
@@ -236,6 +256,7 @@ public sealed class DuplicateRowViewModel : ObservableObject
 {
     private readonly Func<string, bool, bool> _syncByPath;
     private bool _isSelected;
+    private bool _isRetained;
 
     public DuplicateRowViewModel(
         string groupHashShort,
@@ -251,7 +272,7 @@ public sealed class DuplicateRowViewModel : ObservableObject
         FileSizeBytes = fileSizeBytes;
         GroupWastedBytes = groupWastedBytes;
         Entry = entry;
-        IsPrimaryRetainedCopy = isPrimaryRetainedCopy;
+        _isRetained = isPrimaryRetainedCopy;
         _syncByPath = syncByPath;
     }
 
@@ -261,9 +282,22 @@ public sealed class DuplicateRowViewModel : ObservableObject
     public long SortBytes => Math.Max(0L, FileSizeBytes);
     public long GroupWastedBytes { get; }
     public DuplicateFileEntry Entry { get; }
-    public bool IsPrimaryRetainedCopy { get; }
+    public bool IsPrimaryRetainedCopy => _isRetained;
+    public bool CanMarkRetained => !_isRetained;
 
-    public bool CanSelect => !Entry.IsInProtectedPersonalPath && !IsPrimaryRetainedCopy;
+    public void SetRetained(bool retained)
+    {
+        if (SetProperty(ref _isRetained, retained, nameof(IsPrimaryRetainedCopy)))
+        {
+            OnPropertyChanged(nameof(CanSelect));
+            OnPropertyChanged(nameof(CanMarkRetained));
+            OnPropertyChanged(nameof(StatusBadge));
+            OnPropertyChanged(nameof(StatusBackground));
+            OnPropertyChanged(nameof(StatusForeground));
+        }
+    }
+
+    public bool CanSelect => !Entry.IsInProtectedPersonalPath && !_isRetained;
 
     public bool IsSelected
     {

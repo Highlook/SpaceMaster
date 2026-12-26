@@ -10,6 +10,7 @@
     <AssemblyName>SpaceSnifferCleaner</AssemblyName>
     <RootNamespace>SpaceSnifferCleaner.App</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <Version>2.1.0</Version>
   </PropertyGroup>
 
   <ItemGroup>

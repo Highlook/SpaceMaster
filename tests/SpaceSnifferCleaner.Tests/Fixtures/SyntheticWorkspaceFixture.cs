@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.IO;
 using System.Security.Cryptography;
 using SpaceSnifferCleaner.Core.Models;
 using SpaceSnifferCleaner.Core.Safety;

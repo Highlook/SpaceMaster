@@ -302,6 +302,10 @@ public sealed class VolumeInventoryEngine
                         currentAcc.DirectSmallFileCount++;
                         currentAcc.DirectSmallFileLogicalBytes += logical;
                         currentAcc.DirectSmallFileAllocatedBytes += allocated;
+                        if (!meta.IsAllocatedKnown)
+                        {
+                            currentAcc.HasUnknownAllocated = true;
+                        }
                         currentAcc.DirectSmallExtensions[ext] = currentAcc.DirectSmallExtensions.GetValueOrDefault(ext) + 1;
                         currentAcc.DirectSmallAgeBuckets[bucketLabel] = currentAcc.DirectSmallAgeBuckets.GetValueOrDefault(bucketLabel) + 1;
                         if (currentAcc.DirectSmallSamples.Count < 5)
@@ -400,6 +404,10 @@ public sealed class VolumeInventoryEngine
                     acc.TotalSmallFileCount += kidAcc.TotalSmallFileCount;
                     acc.TotalSmallLogicalBytes += kidAcc.TotalSmallLogicalBytes;
                     acc.TotalSmallAllocatedBytes += kidAcc.TotalSmallAllocatedBytes;
+                    if (kidAcc.HasUnknownAllocated)
+                    {
+                        acc.HasUnknownAllocated = true;
+                    }
                     if (kidAcc.LastWriteUtc > acc.LastWriteUtc)
                     {
                         acc.LastWriteUtc = kidAcc.LastWriteUtc;
@@ -474,6 +482,17 @@ public sealed class VolumeInventoryEngine
             coverage = 0.0;
         }
 
+        long systemReservedBytes = 0L;
+        foreach (string sysFile in new[] { "pagefile.sys", "hiberfil.sys", "swapfile.sys" })
+        {
+            string sysPath = Path.Combine(targetRoot, sysFile);
+            FileMetadataSnapshot? sysMeta = _metadataProvider.GetFileMetadata(sysPath, isDirectory: false);
+            if (sysMeta != null && !sysMeta.IsDirectory)
+            {
+                systemReservedBytes += sysMeta.IsAllocatedKnown ? Math.Max(0L, sysMeta.AllocatedBytes) : Math.Max(0L, sysMeta.LogicalBytes);
+            }
+        }
+
         var spaceAccounting = new SpaceAccountingReport(
             DriveTotalBytes: driveTotalBytes,
             DriveFreeBytes: driveFreeBytes,
@@ -484,7 +503,7 @@ public sealed class VolumeInventoryEngine
             HardLinkDeduplicatedBytes: hardLinkDedupBytes,
             CloudPlaceholderLogicalBytes: cloudPlaceholderLogicalBytes,
             KnownRecycleBinBytes: knownRecycleBinBytes,
-            KnownSystemReservedHintBytes: 0L,
+            KnownSystemReservedHintBytes: systemReservedBytes,
             UnexplainedBytes: unexplained,
             CoveragePercent: Math.Round(coverage, 1),
             HasAccountingConflict: hasConflict,
@@ -580,7 +599,7 @@ public sealed class VolumeInventoryEngine
                 FileCount: acc.TotalSmallFileCount,
                 LogicalBytes: acc.TotalSmallLogicalBytes,
                 AllocatedBytes: acc.TotalSmallAllocatedBytes,
-                IsAllocatedKnown: true,
+                IsAllocatedKnown: !acc.HasUnknownAllocated,
                 TopExtensions: topExts,
                 SamplePaths: samples,
                 AgeBucketCounts: ageCounts,
@@ -722,5 +741,6 @@ public sealed class VolumeInventoryEngine
         public int TotalSmallFileCount { get; set; }
         public long TotalSmallLogicalBytes { get; set; }
         public long TotalSmallAllocatedBytes { get; set; }
+        public bool HasUnknownAllocated { get; set; }
     }
 }

@@ -23,4 +23,8 @@
     <ProjectReference Include="..\..\src\SpaceSnifferCleaner.Core\SpaceSnifferCleaner.Core.csproj" />
   </ItemGroup>
 
+  <ItemGroup>
+    <Compile Include="..\SpaceSnifferCleaner.Tests\Fixtures\SyntheticWorkspaceFixture.cs" Link="Fixtures\SyntheticWorkspaceFixture.cs" />
+  </ItemGroup>
+
 </Project>

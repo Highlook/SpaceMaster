@@ -96,9 +96,12 @@ public sealed class ExtendedRulesAndDetectorsTests : IDisposable
 
         string a1 = _fx.CreateFile(Path.Combine(dirA, "one.bin"), 1024);
         string a2 = _fx.CreateFile(Path.Combine(dirA, "two.bin"), 1024);
-        string b1 = _fx.CreateFile(Path.Combine(dirB, "one.bin"), 1024);
-        string b2 = _fx.CreateFile(Path.Combine(dirB, "two.bin"), 1024);
-        string c1 = _fx.CreateFile(Path.Combine(dirC, "one.bin"), 1024);
+        string b1 = Path.Combine(dirB, "one.bin");
+        string b2 = Path.Combine(dirB, "two.bin");
+        string c1 = Path.Combine(dirC, "one.bin");
+        File.Copy(a1, b1, overwrite: true);
+        File.Copy(a2, b2, overwrite: true);
+        File.Copy(a1, c1, overwrite: true);
         _fx.CreateFile(Path.Combine(dirC, "extra.bin"), 1024);
 
         var groups = new[]

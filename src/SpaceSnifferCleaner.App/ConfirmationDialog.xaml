@@ -85,12 +85,14 @@
                            Visibility="Collapsed"
                            FontSize="11.5"
                            Foreground="#991B1B"
-                           Margin="22,0,0,8"
+                           Margin="22,0,0,4"
                            TextWrapping="Wrap" />
-
-                <CheckBox x:Name="LongPathFallbackCheck"
-                          Margin="0,2,0,0"
-                          Content="超长路径（>259字符）无法移入回收站时允许改用直接删除（默认跳过）" />
+                <TextBlock x:Name="LongPathSafetyNote"
+                           FontSize="11.5"
+                           Foreground="#64748B"
+                           Text="超过 259 字符无法移入回收站的文件将默认跳过，不会静默改为永久删除。"
+                           TextWrapping="Wrap"
+                           Margin="0,4,0,0" />
             </StackPanel>
         </Border>
 

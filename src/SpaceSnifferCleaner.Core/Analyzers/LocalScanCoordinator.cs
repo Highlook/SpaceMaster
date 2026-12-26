@@ -305,6 +305,12 @@ public sealed class LocalScanCoordinator
                     continue;
                 }
 
+                // B04: Read-only assets (VHDX, AI models, partial downloads) are never surfaced as deletable duplicate candidates
+                if (ReadOnlyAssetPolicy.IsProtectedReadOnlyAssetFile(entry.FullPath, entry.SizeBytes))
+                {
+                    continue;
+                }
+
                 PathGuardResult dupGuard = _pathGuard.EvaluateTarget(
                     new PathGuardRequest(entry.FullPath, TargetOrigin.ManualHeuristicCandidate, null, ExplicitUserConfirmed: true),
                     installedApps,
@@ -342,7 +348,8 @@ public sealed class LocalScanCoordinator
         // Surface non-personal dead files
         foreach (DeadFileCandidate dead in dupAndDead.DeadFileCandidates)
         {
-            if (!dead.IsDeletable || ProtectedPathCatalog.IsPersonalPath(dead.FullPath, env))
+            if (!dead.IsDeletable || ProtectedPathCatalog.IsPersonalPath(dead.FullPath, env) ||
+                ReadOnlyAssetPolicy.IsProtectedReadOnlyAssetFile(dead.FullPath, dead.SizeBytes))
             {
                 continue;
             }
@@ -363,7 +370,7 @@ public sealed class LocalScanCoordinator
                 SpecialHandler: SpecialHandlerKind.None,
                 Tier: RiskTier.L2_SystemOrConfirm,
                 Category: "DeadFile",
-                DisplayName: $"疑似僵尸/陈旧文件 ({Path.GetFileName(dead.FullPath)})",
+                DisplayName: $"长期未修改文件 ({Path.GetFileName(dead.FullPath)})",
                 TargetPath: dead.FullPath,
                 FilePattern: null,
                 EstimatedBytes: dead.SizeBytes,
@@ -399,16 +406,20 @@ public sealed class LocalScanCoordinator
             ? new DuplicateDirectoryAnalyzer().DetectDuplicateDirectories(dupAndDead.DuplicateGroups)
             : [];
 
-        // Virtualization / WSL2 / Local AI model weights (read-only)
+        // Virtualization / WSL2 / Local AI model weights (read-only) — enforce strictest policy when merging!
         var specialAssets = profile.IncludeVirtualizationAndAi && inventoryResult != null
             ? new VirtualizationAndAiDetector().DetectFromInventory(inventoryResult.IndexedEntries)
             : [];
 
         var mergedLarge = largeSuspiciousItems.ToList();
-        var mergedLargePaths = mergedLarge.Select(m => ProtectedPathCatalog.CanonicalizePath(m.TargetPath)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var mergedLargeIndexByPath = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < mergedLarge.Count; i++)
+        {
+            mergedLargeIndexByPath[ProtectedPathCatalog.CanonicalizePath(mergedLarge[i].TargetPath)] = i;
+        }
+
         foreach (SpecialAssetFinding asset in specialAssets)
         {
-            if (mergedLargePaths.Contains(asset.CanonicalPath)) continue;
             var assetCand = new ScanCandidateItem(
                 Id: $"asset:{asset.CanonicalPath.ToLowerInvariant()}",
                 Origin: TargetOrigin.ManualHeuristicCandidate,
@@ -432,7 +443,19 @@ public sealed class LocalScanCoordinator
                 SuggestedAction: "仅定位，交给对应应用或官方命令管理",
                 DataSource: "BuiltInInventory",
                 AllocatedBytes: asset.IsAllocatedKnown ? asset.AllocatedBytes : null);
-            mergedLarge.Add(assetCand with { Explanation = FindingExplanationBuilder.Build(assetCand) });
+            var explained = assetCand with { Explanation = FindingExplanationBuilder.Build(assetCand) };
+
+            string normAsset = ProtectedPathCatalog.CanonicalizePath(asset.CanonicalPath);
+            if (mergedLargeIndexByPath.TryGetValue(normAsset, out int existingIdx))
+            {
+                // B04: Strictest policy ALWAYS wins — override any looser generic LargeSuspiciousItem!
+                mergedLarge[existingIdx] = explained;
+            }
+            else
+            {
+                mergedLargeIndexByPath[normAsset] = mergedLarge.Count;
+                mergedLarge.Add(explained);
+            }
         }
 
         IReadOnlyList<string> protectedSummary = BuildProtectedPathsSummary(env, installedApps);
@@ -925,11 +948,15 @@ public sealed class LocalScanCoordinator
                 env);
             if (guard.Decision != PathGuardDecision.Allowed) return;
 
-            // P0-02: Unclassified large DIRECTORIES and sparse files are strictly read-only (locate/drill-down only)
-            bool readOnlyLocate = isDir || isSparse;
+            // P0-02 & B04: Unclassified large DIRECTORIES, virtual disks, AI models, partial downloads, and sparse files are strictly read-only!
+            ReadOnlyAssetClassification roClass = ReadOnlyAssetPolicy.Classify(norm, logicalBytes, isDir, isSparse);
+            bool readOnlyLocate = roClass.IsReadOnly;
             string extraSparse = isSparse && allocatedBytes.HasValue
                 ? $"（逻辑 {Execution.AuditReportWriter.FormatBytes(logicalBytes)} / 实际分配 {Execution.AuditReportWriter.FormatBytes(allocatedBytes.Value)}）"
                 : string.Empty;
+            string itemCategory = roClass.IsReadOnly && !isDir && !isSparse ? roClass.Category : "LargeSuspiciousItem";
+            string effectiveOwner = !string.IsNullOrWhiteSpace(ownerApp) ? ownerApp!
+                : roClass.IsReadOnly && !string.IsNullOrWhiteSpace(roClass.OwnerApp) ? roClass.OwnerApp : ownerApp ?? string.Empty;
 
             items.Add(new ScanCandidateItem(
                 Id: $"large:{norm.ToLowerInvariant()}",
@@ -937,7 +964,7 @@ public sealed class LocalScanCoordinator
                 Kind: isDir ? TargetKind.DirectoryContents : TargetKind.SingleFile,
                 SpecialHandler: SpecialHandlerKind.None,
                 Tier: readOnlyLocate ? RiskTier.L0_ReadOnly : RiskTier.L2_SystemOrConfirm,
-                Category: "LargeSuspiciousItem",
+                Category: itemCategory,
                 DisplayName: $"{(isDir ? "大体积目录" : "大体积文件")} ({Path.GetFileName(norm)}){extraSparse}",
                 TargetPath: norm,
                 FilePattern: null,
@@ -951,9 +978,9 @@ public sealed class LocalScanCoordinator
                     ? evidenceNote!
                     : $"{source} 发现 >= {Execution.AuditReportWriter.FormatBytes(threshold)}，未归入已知规则",
                 StatusNote: readOnlyLocate
-                    ? "仅只读定位/下钻查看（禁止直接整目录清理）"
+                    ? (!string.IsNullOrWhiteSpace(roClass.ManagementHint) ? roClass.ManagementHint : "仅只读定位/下钻查看（禁止直接清理）")
                     : "需人工核实用途（默认不勾选，建议移至回收站）",
-                OwnerApp: ownerApp,
+                OwnerApp: string.IsNullOrWhiteSpace(effectiveOwner) ? null : effectiveOwner,
                 DataSource: source,
                 AllocatedBytes: allocatedBytes));
         }

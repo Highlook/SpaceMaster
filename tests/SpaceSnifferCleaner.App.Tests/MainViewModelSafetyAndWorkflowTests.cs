@@ -258,4 +258,45 @@ public sealed class MainViewModelSafetyAndWorkflowTests : IDisposable
         t.Join();
         Assert.Null(threadEx);
     }
+
+    [Fact]
+    public void ConfirmationDialog_SpecialMaintenance_DoesNotClaimMoveToRecycleBin_AndHidesOrdinaryOptions()
+    {
+        Exception? threadEx = null;
+        var t = new Thread(() =>
+        {
+            try
+            {
+                var rbItem = new ScanCandidateItem("rb", TargetOrigin.CatalogRule, TargetKind.SpecialHandler,
+                    SpecialHandlerKind.RecycleBin, RiskTier.L2_SystemOrConfirm, "RecycleBin", "清空回收站",
+                    Path.Combine(_driveD, "$RECYCLE.BIN"), null, 851L * 1024 * 1024, false, true, true, false, false, "rb", "Confirm", CleanupRuleCatalog.RecycleBinRuleId);
+                var model = new ConfirmationDialogModel
+                {
+                    TargetDriveRoot = _driveD,
+                    SelectedCount = 1,
+                    EstimatedReclaimBytes = 851L * 1024 * 1024,
+                    HighRiskItems = [rbItem],
+                    ElevationRequiredItems = [],
+                    IsProcessElevated = false,
+                    IsReadOnlyReview = false
+                };
+                var dlg = new ConfirmationDialog(model);
+                var confirmBtn = dlg.FindName("ConfirmButton") as System.Windows.Controls.Button;
+                var execPanel = dlg.FindName("ExecutionOptionsPanel") as System.Windows.Controls.Border;
+                Assert.NotNull(confirmBtn);
+                Assert.False(confirmBtn!.IsDefault);
+                Assert.DoesNotContain("移入回收站", confirmBtn.Content?.ToString() ?? string.Empty);
+                Assert.Equal(System.Windows.Visibility.Collapsed, execPanel!.Visibility);
+                dlg.Close();
+            }
+            catch (Exception ex)
+            {
+                threadEx = ex;
+            }
+        });
+        t.SetApartmentState(ApartmentState.STA);
+        t.Start();
+        t.Join();
+        Assert.Null(threadEx);
+    }
 }

@@ -185,18 +185,7 @@ public sealed class DuplicateDirectoryAnalyzer
                      .OrderByDescending(s => s.Bytes)
                      .ThenByDescending(s => s.Count))
         {
-            bool isExact = false;
-            try
-            {
-                if (Directory.Exists(ProtectedPathCatalog.ToLongIoPath(st.DirA)) &&
-                    Directory.Exists(ProtectedPathCatalog.ToLongIoPath(st.DirB)))
-                {
-                    int totalA = Directory.EnumerateFiles(ProtectedPathCatalog.ToLongIoPath(st.DirA)).Count();
-                    int totalB = Directory.EnumerateFiles(ProtectedPathCatalog.ToLongIoPath(st.DirB)).Count();
-                    isExact = totalA == st.Count && totalB == st.Count;
-                }
-            }
-            catch { }
+            bool isExact = VerifyExactRecursiveMatch(st.DirA, st.DirB);
 
             idx++;
             results.Add(new DuplicateDirectoryGroup(
@@ -212,6 +201,126 @@ public sealed class DuplicateDirectoryAnalyzer
         }
 
         return results;
+    }
+
+    /// <summary>
+    /// B05: Strict recursive comparison of relative subdirectories, relative file paths, sizes,
+    /// and full SHA-256 content hashes. Any inaccessible/reparse/unknown branch returns false
+    /// so incomplete scans are NEVER mislabeled as exact matches.
+    /// </summary>
+    private static bool VerifyExactRecursiveMatch(string dirA, string dirB)
+    {
+        if (!TryCollectRecursiveManifest(dirA, out var subDirsA, out var filesA) ||
+            !TryCollectRecursiveManifest(dirB, out var subDirsB, out var filesB))
+        {
+            return false;
+        }
+
+        if (subDirsA.Count != subDirsB.Count || filesA.Count != filesB.Count)
+        {
+            return false;
+        }
+
+        if (!subDirsA.SetEquals(subDirsB))
+        {
+            return false;
+        }
+
+        foreach ((string relPath, (long sizeA, string fullA)) in filesA)
+        {
+            if (!filesB.TryGetValue(relPath, out var entryB) || entryB.Size != sizeA)
+            {
+                return false;
+            }
+
+            string? hashA = Execution.FileManifestExpander.ComputeFullSha256Sync(fullA);
+            string? hashB = Execution.FileManifestExpander.ComputeFullSha256Sync(entryB.FullPath);
+            if (hashA == null || hashB == null || !string.Equals(hashA, hashB, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static bool TryCollectRecursiveManifest(
+        string rootDir,
+        out HashSet<string> relativeSubDirs,
+        out Dictionary<string, (long Size, string FullPath)> relativeFiles)
+    {
+        relativeSubDirs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        relativeFiles = new Dictionary<string, (long, string)>(StringComparer.OrdinalIgnoreCase);
+
+        string normRoot = ProtectedPathCatalog.CanonicalizePath(rootDir);
+        string longRoot = ProtectedPathCatalog.ToLongIoPath(normRoot);
+        if (string.IsNullOrEmpty(normRoot) || !Directory.Exists(longRoot) ||
+            Safety.PathGuard.GetReparsePointState(longRoot) != ReparsePointState.Normal)
+        {
+            return false;
+        }
+
+        string rootPrefix = normRoot.EndsWith('\\') ? normRoot : normRoot + "\\";
+        var stack = new Stack<string>();
+        stack.Push(normRoot);
+
+        while (stack.Count > 0)
+        {
+            string curr = stack.Pop();
+            string longCurr = ProtectedPathCatalog.ToLongIoPath(curr);
+
+            try
+            {
+                using IEnumerator<string> dirEnum = Directory.EnumerateDirectories(longCurr).GetEnumerator();
+                while (true)
+                {
+                    if (!dirEnum.MoveNext()) break;
+                    string rawSub = dirEnum.Current;
+                    if (Safety.PathGuard.GetReparsePointState(rawSub) != ReparsePointState.Normal)
+                    {
+                        return false;
+                    }
+                    string normSub = ProtectedPathCatalog.CanonicalizePath(rawSub);
+                    if (!normSub.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return false;
+                    }
+                    relativeSubDirs.Add(normSub[rootPrefix.Length..]);
+                    stack.Push(normSub);
+                }
+            }
+            catch
+            {
+                return false;
+            }
+
+            try
+            {
+                using IEnumerator<string> fileEnum = Directory.EnumerateFiles(longCurr).GetEnumerator();
+                while (true)
+                {
+                    if (!fileEnum.MoveNext()) break;
+                    string rawFile = fileEnum.Current;
+                    if (Safety.PathGuard.GetReparsePointState(rawFile) != ReparsePointState.Normal)
+                    {
+                        return false;
+                    }
+                    string normFile = ProtectedPathCatalog.CanonicalizePath(rawFile);
+                    if (!normFile.StartsWith(rootPrefix, StringComparison.OrdinalIgnoreCase))
+                    {
+                        return false;
+                    }
+                    var fi = new FileInfo(rawFile);
+                    relativeFiles[normFile[rootPrefix.Length..]] = (fi.Length, normFile);
+                }
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        return true;
     }
 }
 

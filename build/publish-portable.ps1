@@ -82,7 +82,7 @@ Get-ChildItem -Path $OutputDir -Filter "*.pdb" -Recurse -ErrorAction SilentlyCon
 
 Write-Host "`n[4/4] Writing PORTABLE_README.txt and verifying outputs..." -ForegroundColor Yellow
 $portableReadme = @"
-SpaceMaster (SpaceSniffer Cleaner) v2.0.0 — 便携式技师工具包 / Portable Technician Toolkit (win-x64)
+SpaceMaster (SpaceSniffer Cleaner) v2.1.0 — 便携式技师工具包 / Portable Technician Toolkit (win-x64)
 ====================================================================================================
 
 [中文]

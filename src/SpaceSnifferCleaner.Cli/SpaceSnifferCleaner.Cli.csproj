@@ -7,6 +7,7 @@
     <Nullable>enable</Nullable>
     <LangVersion>latest</LangVersion>
     <AssemblyName>SpaceSnifferCleaner.Cli</AssemblyName>
+    <Version>2.1.0</Version>
     <RootNamespace>SpaceSnifferCleaner.Cli</RootNamespace>
     <ApplicationManifest>..\SpaceSnifferCleaner.App\app.manifest</ApplicationManifest>
   </PropertyGroup>

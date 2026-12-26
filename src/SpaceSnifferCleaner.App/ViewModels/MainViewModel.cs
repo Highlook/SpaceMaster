@@ -24,6 +24,7 @@ public sealed class MainViewModel : ObservableObject
     private readonly CleanupPlanBuilder _planBuilder;
     private readonly UnifiedSelectionStore _selectionStore = new();
     private readonly string? _initialDriveArg;
+    private readonly string? _auditOutputDirectory;
 
     private CancellationTokenSource? _operationCts;
     private long _activeScanRequestSeq;
@@ -78,6 +79,13 @@ public sealed class MainViewModel : ObservableObject
     private readonly List<CandidateRowViewModel> _allReviewRows = [];
     private readonly List<CandidateRowViewModel> _allLargeAndIndexedCandidates = [];
     private readonly List<IndexedEntryRow> _allIndexedEntryRows = [];
+    private readonly List<DuplicateRowViewModel> _allDuplicateRows = [];
+    private readonly List<DeadFileRowViewModel> _allDeadFileRows = [];
+    private readonly List<SpaceSnifferEntryRow> _allSpaceSnifferRows = [];
+    private readonly SnapshotDiffService _snapshotDiffService = new();
+    private readonly TechnicianConfigStore _configStore = new();
+    private readonly Dictionary<string, string> _retainedCopyOverrides = new(StringComparer.OrdinalIgnoreCase);
+    private string _emptyRecommendedMessage = "当前扫描没有可自动推荐清理的项目。";
 
     public MainViewModel(
         string? initialDriveArg = null,
@@ -85,9 +93,11 @@ public sealed class MainViewModel : ObservableObject
         LocalScanCoordinator? scanCoordinator = null,
         CleanupExecutor? cleanupExecutor = null,
         IVolumeIdentityProvider? volumeProvider = null,
-        bool autoRefreshDrives = true)
+        bool autoRefreshDrives = true,
+        string? auditOutputDirectory = null)
     {
         _initialDriveArg = initialDriveArg;
+        _auditOutputDirectory = auditOutputDirectory;
         _spaceSnifferRunner = spaceSnifferRunner ?? new SpaceSnifferRunner();
         _volumeProvider = volumeProvider ?? new WindowsVolumeIdentityProvider();
         _scanCoordinator = scanCoordinator ?? new LocalScanCoordinator(_spaceSnifferRunner, volumeIdentityProvider: _volumeProvider);
@@ -116,10 +126,10 @@ public sealed class MainViewModel : ObservableObject
         DryRunPreviewCommand = new RelayCommand(() => _ = OpenReadOnlyPlanReviewAsync(), () => CanSubmitPlan);
         ExecuteCleanupCommand = new RelayCommand(() => _ = ExecuteAfterConfirmationAsync(), () => CanSubmitPlan);
 
-        ExcludeItemCommand = new RelayCommand(p => ExcludePath((p as CandidateRowViewModel)?.Item.TargetPath ?? (p as string)));
-        ExcludeParentDirCommand = new RelayCommand(p => ExcludeParentDirectory((p as CandidateRowViewModel)?.Item.TargetPath ?? (p as string)));
+        ExcludeItemCommand = new RelayCommand(p => ExcludePath((p as CandidateRowViewModel)?.Item.TargetPath ?? (p as string)), p => !string.IsNullOrWhiteSpace((p as CandidateRowViewModel)?.Item.TargetPath ?? (p as string)));
+        ExcludeParentDirCommand = new RelayCommand(p => ExcludeParentDirectory((p as CandidateRowViewModel)?.Item.TargetPath ?? (p as string)), p => !string.IsNullOrWhiteSpace((p as CandidateRowViewModel)?.Item.TargetPath ?? (p as string)));
         RemoveExclusionCommand = new RelayCommand(p => RemoveExclusion(p as string));
-        CopyPathCommand = new RelayCommand(p => CopyPathToClipboard(p as string));
+        CopyPathCommand = new RelayCommand(p => CopyPathToClipboard(p as string), p => !string.IsNullOrWhiteSpace(p as string));
 
         PrevPageCommand = new RelayCommand(() => ChangePage(-1), () => _currentPage > 1);
         NextPageCommand = new RelayCommand(() => ChangePage(1), () => _currentPage < _totalPages);
@@ -127,7 +137,7 @@ public sealed class MainViewModel : ObservableObject
         ToggleDiagnosticsDrawerCommand = new RelayCommand(() => ShowDiagnosticsDrawer = !ShowDiagnosticsDrawer);
 
         LaunchSpaceSnifferCommand = new RelayCommand(LaunchInteractiveSpaceSniffer, () => SelectedDrive != null && IsSpaceSnifferAvailable);
-        OpenFolderCommand = new RelayCommand(p => OpenContainingFolder(p as string));
+        OpenFolderCommand = new RelayCommand(p => OpenContainingFolder(p as string), p => !string.IsNullOrWhiteSpace(p as string));
         LaunchExternalToolCommand = new RelayCommand(p => LaunchExternalTool(p as ExternalToolRowViewModel));
         RelaunchAsAdminCommand = new RelayCommand(RelaunchAsAdmin, () => !IsElevated && !IsBusy);
         OpenRecycleBinCommand = new RelayCommand(OpenRecycleBin);
@@ -136,6 +146,12 @@ public sealed class MainViewModel : ObservableObject
         ShowSelectedTabCommand = new RelayCommand(() => SelectedTabIndex = 5);
         SelectDriveCommand = new RelayCommand(p => { if (p is DriveOption opt && !IsBusy) SelectedDrive = opt; });
         ExportClientReportCommand = new RelayCommand(ExportClientReport, () => _lastScanReport != null);
+        ViewReviewTabCommand = new RelayCommand(() => SelectedTabIndex = 1);
+        SetRetainedDuplicateCopyCommand = new RelayCommand(p => SetRetainedDuplicateCopy(p as DuplicateRowViewModel));
+        SaveBaselineSnapshotCommand = new RelayCommand(SaveBaselineSnapshot, () => _lastScanReport != null);
+        CompareWithBaselineCommand = new RelayCommand(CompareWithBaseline, () => _lastScanReport != null);
+        SaveTechnicianProfileCommand = new RelayCommand(SaveTechnicianProfile);
+        ResetTechnicianProfileCommand = new RelayCommand(ResetTechnicianProfile);
 
         RefreshSpaceSnifferAvailability();
         if (autoRefreshDrives)
@@ -165,6 +181,7 @@ public sealed class MainViewModel : ObservableObject
     public ObservableCollection<IndexedEntryRow> PagedIndexedEntries { get; } = [];
     public ObservableCollection<SpaceSnifferEntryRow> SpaceSnifferEntries { get; } = [];
     public ObservableCollection<SmallFileCluster> SmallFileClusters { get; } = [];
+    public ObservableCollection<DuplicateDirectoryGroup> DuplicateDirectories { get; } = [];
     public ObservableCollection<AppSpaceBreakdown> AppBreakdowns { get; } = [];
     public ObservableCollection<DuplicateRowViewModel> DuplicateEntries { get; } = [];
     public ObservableCollection<DeadFileRowViewModel> DeadFileEntries { get; } = [];
@@ -209,11 +226,25 @@ public sealed class MainViewModel : ObservableObject
 
             if (SetProperty(ref _selectedDrive, value))
             {
+                foreach (DriveOption d in Drives)
+                {
+                    d.IsSelected = ReferenceEquals(d, value);
+                }
+                OnPropertyChanged(nameof(IsSelectedDriveSystemDrive));
                 bool changedTarget = !string.Equals(prevRoot, value?.DriveRoot, StringComparison.OrdinalIgnoreCase) ||
                                      (!string.IsNullOrEmpty(prevVol) && !string.Equals(prevVol, value?.VolumeId, StringComparison.OrdinalIgnoreCase));
                 if (changedTarget && _lastScanReport != null)
                 {
                     InvalidateCurrentReportAndSelection("已切换目标盘符，旧扫描结果和勾选已失效，请重新扫描。");
+                }
+                else if (value != null && !HasReport && !IsBusy)
+                {
+                    StatusMessage = $"当前目标：{value.DriveRoot}（{value.RoleBadge}）— 扫描为只读操作，不会删除任何文件。";
+                }
+
+                if (value != null && !value.IsSystemDrive)
+                {
+                    IncludeDism = false;
                 }
 
                 RaiseCommandStates();
@@ -335,6 +366,13 @@ public sealed class MainViewModel : ObservableObject
     }
 
     public bool CanChangeDrive => !IsBusy;
+    public bool IsSelectedDriveSystemDrive => SelectedDrive?.IsSystemDrive ?? false;
+    public bool HasNoRecommendedRows => HasReport && _allRecommendedRows.Count == 0;
+    public string EmptyRecommendedMessage
+    {
+        get => _emptyRecommendedMessage;
+        private set => SetProperty(ref _emptyRecommendedMessage, value);
+    }
 
     public bool IsProgressIndeterminate
     {
@@ -382,6 +420,10 @@ public sealed class MainViewModel : ObservableObject
             if (SetProperty(ref _selectedDetailCandidate, value))
             {
                 DetailExplanationText = BuildFourSentenceExplanation(value?.Item);
+                OpenFolderCommand.RaiseCanExecuteChanged();
+                CopyPathCommand.RaiseCanExecuteChanged();
+                ExcludeItemCommand.RaiseCanExecuteChanged();
+                ExcludeParentDirCommand.RaiseCanExecuteChanged();
             }
         }
     }
@@ -498,6 +540,12 @@ public sealed class MainViewModel : ObservableObject
     public RelayCommand ShowSelectedTabCommand { get; }
     public RelayCommand SelectDriveCommand { get; }
     public RelayCommand ExportClientReportCommand { get; }
+    public RelayCommand ViewReviewTabCommand { get; }
+    public RelayCommand SetRetainedDuplicateCopyCommand { get; }
+    public RelayCommand SaveBaselineSnapshotCommand { get; }
+    public RelayCommand CompareWithBaselineCommand { get; }
+    public RelayCommand SaveTechnicianProfileCommand { get; }
+    public RelayCommand ResetTechnicianProfileCommand { get; }
 
     public void RefreshSpaceSnifferAvailability()
     {
@@ -564,7 +612,20 @@ public sealed class MainViewModel : ObservableObject
         }
 
         _selectedDrive = next;
+        foreach (DriveOption d in Drives)
+        {
+            d.IsSelected = ReferenceEquals(d, next);
+        }
         OnPropertyChanged(nameof(SelectedDrive));
+        OnPropertyChanged(nameof(IsSelectedDriveSystemDrive));
+        if (next != null && !next.IsSystemDrive)
+        {
+            IncludeDism = false;
+        }
+        if (next != null && !HasReport && !IsBusy)
+        {
+            StatusMessage = $"当前目标：{next.DriveRoot}（{next.RoleBadge}）— 扫描为只读操作，不会删除任何文件。";
+        }
         RaiseCommandStates();
     }
 
@@ -598,6 +659,8 @@ public sealed class MainViewModel : ObservableObject
         }
 
         ArchiveCurrentAuditReportToHistory();
+        // Risk 3: Invalidate stale report & selection immediately when starting a new scan
+        InvalidateCurrentReportAndSelection($"正在准备重新扫描 {SelectedDrive.DriveRoot}，旧结果已失效。");
         long requestSeq = Interlocked.Increment(ref _activeScanRequestSeq);
 
         _operationCts?.Dispose();
@@ -660,7 +723,19 @@ public sealed class MainViewModel : ObservableObject
 
             IsProgressIndeterminate = false;
             ProgressPercent = 100;
-            StatusMessage = $"扫描完成 ({report.TargetDriveRoot} · {profile.DisplayName})：发现 {report.CleanupCandidates.Count} 个可检查项、{report.SmallFileClusters?.Count ?? 0} 组小文件堆积。";
+            int recCount = _allRecommendedRows.Count;
+            int maintCount = _allReviewRows.Count(r => r.Item.SpecialHandler != SpecialHandlerKind.None);
+            int otherReviewCount = _allReviewRows.Count - maintCount;
+            StatusMessage = profileKind == ScanProfileKind.Quick && recCount == 0 && maintCount > 0
+                ? $"快速扫描完成 ({report.TargetDriveRoot})：推荐清理 0 项 · 独立维护 {maintCount} 项（未做全盘分析，点击「深度分析」可查找大文件与小文件堆积）。"
+                : $"扫描完成 ({report.TargetDriveRoot} · {profile.DisplayName})：推荐清理 {recCount} 项 · 维护 {maintCount} 项 · 需核实 {otherReviewCount} 项 · 小文件堆积 {report.SmallFileClusters?.Count ?? 0} 组。";
+            EmptyRecommendedMessage = recCount == 0
+                ? (maintCount > 0
+                    ? $"推荐清理 0 项；发现 {maintCount} 项独立系统维护（如回收站/还原点，不算垃圾）" +
+                      (profileKind == ScanProfileKind.Quick ? "。当前为快速扫描，未遍历全盘。" : "。")
+                    : "未发现可自动推荐清理的已知缓存项。")
+                : string.Empty;
+            OnPropertyChanged(nameof(HasNoRecommendedRows));
             NotifyReportStateChanged();
         }
         catch (OperationCanceledException)
@@ -671,7 +746,7 @@ public sealed class MainViewModel : ObservableObject
         }
         catch (Exception ex)
         {
-            StatusMessage = $"扫描失败：{ex.Message}";
+            InvalidateCurrentReportAndSelection($"扫描失败，旧结果已清除：{ex.Message}");
             IsProgressIndeterminate = false;
             ProgressPercent = 0;
             NotifyErrorCallback?.Invoke("扫描错误", ex.Message);
@@ -784,12 +859,19 @@ public sealed class MainViewModel : ObservableObject
 
             foreach (SpaceSnifferEntry entry in report.SpaceSnifferEntries.OrderByDescending(e => e.DiskSizeBytes))
             {
-                SpaceSnifferEntries.Add(new SpaceSnifferEntryRow(entry));
+                var row = new SpaceSnifferEntryRow(entry);
+                _allSpaceSnifferRows.Add(row);
+                SpaceSnifferEntries.Add(row);
             }
 
             foreach (SmallFileCluster cluster in report.SmallFileClusters ?? [])
             {
                 SmallFileClusters.Add(cluster);
+            }
+
+            foreach (DuplicateDirectoryGroup dupDir in report.DuplicateDirectories ?? [])
+            {
+                DuplicateDirectories.Add(dupDir);
             }
 
             foreach (AppSpaceBreakdown bd in report.AppBreakdowns ?? [])
@@ -804,15 +886,19 @@ public sealed class MainViewModel : ObservableObject
                 {
                     DuplicateFileEntry file = grp.Files[i];
                     bool isPrimary = i == 0;
-                    DuplicateEntries.Add(new DuplicateRowViewModel(
+                    var dupRow = new DuplicateRowViewModel(
                         shortHash, grp.Sha256, grp.FileSizeBytes, grp.WastedBytes, file, isPrimary,
-                        OnEntitySelectionRequestedByPath));
+                        OnEntitySelectionRequestedByPath);
+                    _allDuplicateRows.Add(dupRow);
+                    DuplicateEntries.Add(dupRow);
                 }
             }
 
             foreach (DeadFileCandidate dead in report.DeadFileCandidates)
             {
-                DeadFileEntries.Add(new DeadFileRowViewModel(dead, OnEntitySelectionRequestedByPath));
+                var deadRow = new DeadFileRowViewModel(dead, OnEntitySelectionRequestedByPath);
+                _allDeadFileRows.Add(deadRow);
+                DeadFileEntries.Add(deadRow);
             }
 
             foreach (StageStatusInfo stage in report.StageStatuses ?? [])
@@ -820,8 +906,9 @@ public sealed class MainViewModel : ObservableObject
                 StageStatuses.Add(stage);
             }
 
+            // P1-07: Include EmptyResult alongside TimedOut/Failed/PartialCompleted so user sees unfinished/empty external view honestly
             HasUnfinishedSpaceAnalysis = (report.StageStatuses ?? []).Any(s =>
-                s.StageId == "SpaceSniffer" && s.State is ScanStageState.TimedOut or ScanStageState.Failed or ScanStageState.PartialCompleted);
+                s.StageId == "SpaceSniffer" && s.State is ScanStageState.TimedOut or ScanStageState.Failed or ScanStageState.PartialCompleted or ScanStageState.EmptyResult);
 
             foreach (InstalledSoftwareEntry app in report.InstalledSoftware.OrderBy(a => a.DisplayName, StringComparer.OrdinalIgnoreCase))
             {
@@ -1107,9 +1194,15 @@ public sealed class MainViewModel : ObservableObject
     {
         if (string.IsNullOrWhiteSpace(path)) return;
         _selectionStore.AddExclusion(path);
+        // B02: Exclusion change invalidates any cached read-only plan immediately
+        _lastReadOnlyPlan = null;
+        if (_lastScanEnvironment != null)
+        {
+            _lastScanEnvironment = _lastScanEnvironment with { ExcludedPaths = _selectionStore.ExcludedPaths.ToArray() };
+        }
         RefreshExclusionsObservable();
         SyncAllViewsAndRecalculate();
-        StatusMessage = $"已排除路径：{path}";
+        StatusMessage = $"已排除路径：{path}（旧核对计划已失效）";
     }
 
     public void ExcludeParentDirectory(string? path)
@@ -1126,9 +1219,23 @@ public sealed class MainViewModel : ObservableObject
     {
         if (string.IsNullOrWhiteSpace(path)) return;
         _selectionStore.RemoveExclusion(path);
+        _lastReadOnlyPlan = null;
+        if (_lastScanEnvironment != null)
+        {
+            _lastScanEnvironment = _lastScanEnvironment with { ExcludedPaths = _selectionStore.ExcludedPaths.ToArray() };
+        }
         RefreshExclusionsObservable();
         SyncAllViewsAndRecalculate();
-        StatusMessage = $"已撤销排除：{path}";
+        StatusMessage = $"已撤销排除：{path}（请重新核对计划）";
+    }
+
+    private ScanEnvironmentContext? GetEffectiveScanEnvironment()
+    {
+        if (_lastScanEnvironment == null) return null;
+        return _lastScanEnvironment with
+        {
+            ExcludedPaths = _selectionStore.ExcludedPaths.ToArray()
+        };
     }
 
     private void RefreshExclusionsObservable()
@@ -1173,6 +1280,27 @@ public sealed class MainViewModel : ObservableObject
             PagedIndexedEntries.Add(row);
         }
 
+        DuplicateEntries.Clear();
+        foreach (DuplicateRowViewModel row in _allDuplicateRows)
+        {
+            if (Matches(row.Entry.FullPath) || Matches(row.GroupHashShort))
+                DuplicateEntries.Add(row);
+        }
+
+        DeadFileEntries.Clear();
+        foreach (DeadFileRowViewModel row in _allDeadFileRows)
+        {
+            if (Matches(row.Candidate.FullPath) || Matches(row.Candidate.Reason))
+                DeadFileEntries.Add(row);
+        }
+
+        SpaceSnifferEntries.Clear();
+        foreach (SpaceSnifferEntryRow row in _allSpaceSnifferRows)
+        {
+            if (Matches(row.Entry.Path))
+                SpaceSnifferEntries.Add(row);
+        }
+
         PagingSummaryText = filteredIdx.Count == 0
             ? "共 0 项"
             : $"第 {start + 1}-{Math.Min(start + PageSize, filteredIdx.Count)} / 共 {filteredIdx.Count:N0} 项（第 {_currentPage}/{_totalPages} 页）";
@@ -1190,14 +1318,15 @@ public sealed class MainViewModel : ObservableObject
 
     public async Task OpenReadOnlyPlanReviewAsync()
     {
-        if (!CanSubmitPlan || _lastScanEnvironment == null || _lastScanReport == null || SelectedDrive == null)
+        ScanEnvironmentContext? effectiveEnv = GetEffectiveScanEnvironment();
+        if (!CanSubmitPlan || effectiveEnv == null || _lastScanReport == null || SelectedDrive == null)
         {
             return;
         }
 
         IReadOnlyList<ScanCandidateItem> selected = GetUniqueSelectedCandidates();
         CleanupPlan plan = await Task.Run(() => _planBuilder.BuildPlan(
-            env: _lastScanEnvironment,
+            env: effectiveEnv,
             selectedItems: selected,
             installedApps: _lastScanReport.InstalledSoftware,
             l1DeletionMode: DeletionMode.MoveToRecycleBin,
@@ -1238,7 +1367,8 @@ public sealed class MainViewModel : ObservableObject
         ConfirmationDialogModel? res = ConfirmCleanupCallback?.Invoke(reviewModel);
         if (res?.ProceedsToExecution == true)
         {
-            await ExecuteAfterConfirmationAsync();
+            // B01: Pass the exact reviewed frozen plan forward — NEVER re-enumerate directories on confirm!
+            await ExecuteAfterConfirmationAsync(plan);
         }
         else
         {
@@ -1246,16 +1376,18 @@ public sealed class MainViewModel : ObservableObject
         }
     }
 
-    public async Task ExecuteAfterConfirmationAsync()
+    public async Task ExecuteAfterConfirmationAsync(CleanupPlan? reviewedFrozenPlan = null)
     {
-        if (!CanSubmitPlan || _lastScanEnvironment == null || _lastScanReport == null || SelectedDrive == null)
+        ScanEnvironmentContext? effectiveEnv = GetEffectiveScanEnvironment();
+        if (!CanSubmitPlan || effectiveEnv == null || _lastScanReport == null || SelectedDrive == null)
         {
             return;
         }
 
         IReadOnlyList<ScanCandidateItem> selected = GetUniqueSelectedCandidates();
-        CleanupPlan previewPlan = _planBuilder.BuildPlan(
-            env: _lastScanEnvironment,
+        // B01: Use the reviewed frozen plan when available; otherwise freeze BEFORE confirmation dialog is shown
+        CleanupPlan frozenBasePlan = reviewedFrozenPlan ?? _planBuilder.BuildPlan(
+            env: effectiveEnv,
             selectedItems: selected,
             installedApps: _lastScanReport.InstalledSoftware,
             l1DeletionMode: DeletionMode.MoveToRecycleBin,
@@ -1266,25 +1398,25 @@ public sealed class MainViewModel : ObservableObject
             activeVolumeId: SelectedDrive.VolumeId,
             duplicateGroups: _lastScanReport.DuplicateGroups);
 
-        if (!previewPlan.IsValid)
+        if (!frozenBasePlan.IsValid)
         {
-            NotifyErrorCallback?.Invoke("执行被拒绝", previewPlan.RejectionMessage ?? "计划无效。");
+            NotifyErrorCallback?.Invoke("执行被拒绝", frozenBasePlan.RejectionMessage ?? "计划无效。");
             return;
         }
 
         var dialogModel = new ConfirmationDialogModel
         {
-            TargetDriveRoot = previewPlan.TargetDriveRoot,
+            TargetDriveRoot = frozenBasePlan.TargetDriveRoot,
             VolumeLabel = SelectedDrive.VolumeLabel,
             ScanTimestampUtc = _lastScanReport.TimestampUtc,
             SelectedCount = selected.Count,
-            EstimatedReclaimBytes = previewPlan.ExecutableUniqueBytes,
+            EstimatedReclaimBytes = frozenBasePlan.ExecutableUniqueBytes,
             HighRiskItems = selected.Where(c => c.RequiresExplicitSelection).ToArray(),
             ElevationRequiredItems = selected.Where(c => c.RequiresElevation).ToArray(),
             IsProcessElevated = IsElevated,
             IsReadOnlyReview = false,
             IsDryRun = false,
-            Plan = previewPlan,
+            Plan = frozenBasePlan,
             L1DeletionMode = DeletionMode.MoveToRecycleBin,
             L2DeletionMode = DeletionMode.MoveToRecycleBin,
             AllowPermanentFallbackForLongPaths = false,
@@ -1299,10 +1431,28 @@ public sealed class MainViewModel : ObservableObject
             return;
         }
 
-        DeletionMode effectiveL1 = confirmed.ExplicitPermanentVerifiedCacheConfirmed
-            ? DeletionMode.PermanentDelete
-            : confirmed.L1DeletionMode;
+        // B01 + B02 + Risk 2: Apply confirmed policy & LATEST exclusions ONLY to frozen manifest (NEVER re-expands directories!)
+        ScanEnvironmentContext latestEnv = GetEffectiveScanEnvironment()!;
+        bool permVerifiedOnly = confirmed.ExplicitPermanentVerifiedCacheConfirmed;
+        DeletionMode effectiveL1 = permVerifiedOnly ? DeletionMode.PermanentDelete : confirmed.L1DeletionMode;
         DeletionMode effectiveL2 = confirmed.L2DeletionMode;
+
+        CleanupPlan finalApprovedPlan = _planBuilder.ApplyConfirmedPolicyToFrozenPlan(
+            frozenPlan: frozenBasePlan,
+            latestEnv: latestEnv,
+            selectedItems: selected,
+            installedApps: _lastScanReport.InstalledSoftware,
+            l1Mode: effectiveL1,
+            l2Mode: effectiveL2,
+            explicitHighRiskConfirmed: confirmed.ExplicitHighRiskConfirmed,
+            permanentVerifiedRebuildableOnly: permVerifiedOnly,
+            duplicateGroups: _lastScanReport.DuplicateGroups);
+
+        if (!finalApprovedPlan.IsValid)
+        {
+            NotifyErrorCallback?.Invoke("执行被拒绝", finalApprovedPlan.RejectionMessage ?? "计划无效。");
+            return;
+        }
 
         _operationCts?.Dispose();
         _operationCts = new CancellationTokenSource();
@@ -1316,7 +1466,7 @@ public sealed class MainViewModel : ObservableObject
         try
         {
             var execRequest = new CleanupExecutionRequest(
-                Environment: _lastScanEnvironment,
+                Environment: latestEnv,
                 SelectedItems: selected,
                 InstalledSoftware: _lastScanReport.InstalledSoftware,
                 L1DeletionMode: effectiveL1,
@@ -1324,10 +1474,14 @@ public sealed class MainViewModel : ObservableObject
                 AllowPermanentFallbackForLongPaths: confirmed.AllowPermanentFallbackForLongPaths,
                 ExplicitHighRiskConfirmed: confirmed.ExplicitHighRiskConfirmed,
                 IsDryRun: confirmed.IsDryRun,
+                AuditOutputDirectory: _auditOutputDirectory,
                 Session: _lastScanReport.Session,
                 ActiveTargetDriveRoot: SelectedDrive.DriveRoot,
                 ActiveVolumeId: SelectedDrive.VolumeId,
-                DuplicateGroups: _lastScanReport.DuplicateGroups);
+                ApprovedPlan: finalApprovedPlan,
+                DuplicateGroups: _lastScanReport.DuplicateGroups,
+                PermanentDeleteVerifiedRebuildableOnly: permVerifiedOnly,
+                RetainedCopyOverrides: _retainedCopyOverrides.Count > 0 ? new Dictionary<string, string>(_retainedCopyOverrides) : null);
 
             var progress = new Progress<CleanupProgressUpdate>(p =>
             {
@@ -1445,6 +1599,7 @@ public sealed class MainViewModel : ObservableObject
         PagedIndexedEntries.Clear();
         SpaceSnifferEntries.Clear();
         SmallFileClusters.Clear();
+        DuplicateDirectories.Clear();
         AppBreakdowns.Clear();
         DuplicateEntries.Clear();
         DeadFileEntries.Clear();
@@ -1459,9 +1614,14 @@ public sealed class MainViewModel : ObservableObject
         _allReviewRows.Clear();
         _allLargeAndIndexedCandidates.Clear();
         _allIndexedEntryRows.Clear();
+        _allDuplicateRows.Clear();
+        _allDeadFileRows.Clear();
+        _allSpaceSnifferRows.Clear();
+        _retainedCopyOverrides.Clear();
         SelectedDetailCandidate = null;
         PagingSummaryText = string.Empty;
         HasUnfinishedSpaceAnalysis = false;
+        OnPropertyChanged(nameof(HasNoRecommendedRows));
     }
 
     private void NotifyReportStateChanged()
@@ -1494,6 +1654,12 @@ public sealed class MainViewModel : ObservableObject
         RelaunchAsAdminCommand.RaiseCanExecuteChanged();
         OpenAuditLogCommand.RaiseCanExecuteChanged();
         ExportClientReportCommand.RaiseCanExecuteChanged();
+        SaveBaselineSnapshotCommand.RaiseCanExecuteChanged();
+        CompareWithBaselineCommand.RaiseCanExecuteChanged();
+        OpenFolderCommand.RaiseCanExecuteChanged();
+        CopyPathCommand.RaiseCanExecuteChanged();
+        ExcludeItemCommand.RaiseCanExecuteChanged();
+        ExcludeParentDirCommand.RaiseCanExecuteChanged();
         OnPropertyChanged(nameof(CanSubmitPlan));
         OnPropertyChanged(nameof(HasValidReport));
         OnPropertyChanged(nameof(ShowEmptyHome));
@@ -1615,6 +1781,93 @@ public sealed class MainViewModel : ObservableObject
         }
         try { Process.Start(new ProcessStartInfo { FileName = target, UseShellExecute = true }); }
         catch (Exception ex) { NotifyErrorCallback?.Invoke("打开审计日志失败", ex.Message); }
+    }
+
+    public void SetRetainedDuplicateCopy(DuplicateRowViewModel? row)
+    {
+        if (row == null) return;
+        if (_selectionStore.TrySetRetainedCopy(row.FullSha256, row.Entry.FullPath))
+        {
+            _retainedCopyOverrides[row.FullSha256] = ProtectedPathCatalog.CanonicalizePath(row.Entry.FullPath);
+            _lastReadOnlyPlan = null;
+            foreach (DuplicateRowViewModel d in _allDuplicateRows.Where(x => string.Equals(x.FullSha256, row.FullSha256, StringComparison.OrdinalIgnoreCase)))
+            {
+                d.SetRetained(string.Equals(d.Entry.FullPath, row.Entry.FullPath, StringComparison.OrdinalIgnoreCase));
+            }
+            SyncAllViewsAndRecalculate();
+            StatusMessage = $"已将保留副本切换为：{row.Entry.FullPath}（旧计划已失效）";
+        }
+    }
+
+    public void SaveBaselineSnapshot()
+    {
+        if (_lastScanReport == null) return;
+        try
+        {
+            string baseDir = Path.Combine(AuditReportWriter.GetDefaultLogDirectory(), "Snapshots");
+            VolumeSnapshot snap = _snapshotDiffService.CreateSnapshot(_lastScanReport, SpaceSnifferFilter);
+            string saved = _snapshotDiffService.SaveSnapshot(snap, baseDir, "local-session");
+            StatusMessage = $"已保存当前卷基线快照：{saved}";
+        }
+        catch (Exception ex)
+        {
+            NotifyErrorCallback?.Invoke("保存基线失败", ex.Message);
+        }
+    }
+
+    public void CompareWithBaseline()
+    {
+        if (_lastScanReport == null) return;
+        try
+        {
+            string baseDir = Path.Combine(AuditReportWriter.GetDefaultLogDirectory(), "Snapshots");
+            string volId = _lastScanReport.Session?.Volume.CompositeId ?? SelectedDrive?.VolumeId ?? string.Empty;
+            VolumeSnapshot? baseline = _snapshotDiffService.LoadLatestSnapshot(baseDir, "local-session", volId);
+            if (baseline == null)
+            {
+                NotifyInfoCallback?.Invoke("未找到基线快照", "当前卷尚未保存过基线快照。请先点击「保存当前卷基线」。");
+                return;
+            }
+            VolumeSnapshot current = _snapshotDiffService.CreateSnapshot(_lastScanReport, SpaceSnifferFilter);
+            SnapshotDiffReport diff = _snapshotDiffService.Compare(baseline, current);
+            _lastScanReport = _lastScanReport with { SnapshotDiff = diff };
+            BuildTopRankings(_lastScanReport);
+            StatusMessage = diff.IsComparable
+                ? $"基线对比完成：共 {diff.Entries.Count} 处变化，净变化 {AuditReportWriter.FormatBytes(Math.Abs(diff.TotalDeltaBytes))}。"
+                : $"基线不可对比：{diff.IncomparableReason}";
+        }
+        catch (Exception ex)
+        {
+            NotifyErrorCallback?.Invoke("基线对比失败", ex.Message);
+        }
+    }
+
+    public void SaveTechnicianProfile()
+    {
+        var cfg = new TechnicianProfileConfig(
+            ConfigVersion: "2.1",
+            RulesVersion: "2.0",
+            DefaultProfileKind: IsExhaustiveMode ? "Exhaustive" : "Deep",
+            LargeFileThresholdMiB: LargeFileThresholdMiB,
+            DuplicateMinKiB: DuplicateMinKiB,
+            DeadFileAgeDays: DeadFileAgeDays,
+            DefaultIncludeSpaceSniffer: IncludeSpaceSniffer,
+            DefaultIncludeDism: IncludeDism);
+        _configStore.SaveProfile(cfg);
+        StatusMessage = "已保存技师扫描参数配置。";
+    }
+
+    public void ResetTechnicianProfile()
+    {
+        var def = TechnicianProfileConfig.CreateDefault();
+        LargeFileThresholdMiB = def.LargeFileThresholdMiB;
+        DuplicateMinKiB = def.DuplicateMinKiB;
+        DeadFileAgeDays = def.DeadFileAgeDays;
+        IncludeSpaceSniffer = def.DefaultIncludeSpaceSniffer;
+        IncludeDism = def.DefaultIncludeDism;
+        IsExhaustiveMode = false;
+        _configStore.SaveProfile(def);
+        StatusMessage = "已复位默认扫描参数配置。";
     }
 
     private void ExportClientReport()

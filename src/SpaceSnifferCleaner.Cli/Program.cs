@@ -45,6 +45,7 @@ internal static class Program
         public bool NoDeadFiles { get; set; }
         public bool NoDism { get; set; }
         public bool RequireElevation { get; set; }
+        public bool IncludeFullPaths { get; set; }
         public bool ShowVersion { get; set; }
         public bool ShowHelp { get; set; }
     }
@@ -174,6 +175,12 @@ internal static class Program
             };
 
             var coordinator = new LocalScanCoordinator();
+            if (options.LargeFileMiB.HasValue)
+            {
+                coordinator.LargeSuspiciousThresholdBytes = Math.Max(
+                    ScanProfile.MinAdjustableLargeFileBytes,
+                    options.LargeFileMiB.Value * 1024L * 1024L);
+            }
             var progress = new Progress<ScanProgressUpdate>(p =>
             {
                 Console.WriteLine($"[{p.Percent,3}%] [{p.Stage}] {p.Message}");
@@ -282,6 +289,10 @@ internal static class Program
                     SnapshotDiff: diffReport);
 
                 string json = JsonSerializer.Serialize(envelope, JsonOptions);
+                if (!options.IncludeFullPaths)
+                {
+                    json = DiagnosticReportExporter.RedactSensitiveText(json, redactPersonalInfo: true);
+                }
                 await File.WriteAllTextAsync(fullReportPath, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false), cts.Token)
                     .ConfigureAwait(false);
 
@@ -358,6 +369,9 @@ internal static class Program
                     break;
                 case "--require-elevation":
                     options.RequireElevation = true;
+                    break;
+                case "--include-full-paths":
+                    options.IncludeFullPaths = true;
                     break;
                 case "--version":
                 case "-v":
@@ -562,7 +576,8 @@ Options:
   --age-days <int>         Override stale/old file age threshold (>= 1 day).
   --dry-run                Simulate cleanup plan without modifying disk or registry (read-only).
   --filter <expr>          Optional SpaceSniffer filter expression (e.g. "*.log;>50mb").
-  --report <jsonPath>      Write full technical JSON scan & dry-run audit report.
+  --report <jsonPath>      Write technical JSON report (personal paths redacted by default).
+  --include-full-paths     Include unredacted paths/filenames in technical --report JSON.
   --client-report <mdPath> Write redacted client-friendly Markdown summary report.
   --baseline-in <path>     Compare scan against an existing volume snapshot baseline.
   --baseline-out <path>    Save current volume snapshot baseline for future growth diff.

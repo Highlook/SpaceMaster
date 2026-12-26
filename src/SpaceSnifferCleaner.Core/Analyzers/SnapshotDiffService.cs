@@ -16,19 +16,23 @@ public sealed record VolumeSnapshot(
     bool IsElevated,
     int SkippedRegionCount,
     IReadOnlyDictionary<string, long> DirectoryBytesByPath,
-    IReadOnlyDictionary<string, long> AppBytesByName
+    IReadOnlyDictionary<string, long> AppBytesByName,
+    bool TraversedEntireDrive = true,
+    bool BudgetExceeded = false,
+    bool IsPartial = false,
+    string? FilterExpression = null
 );
 
 public sealed class SnapshotDiffService
 {
-    public const string CurrentSnapshotVersion = "2.0";
+    public const string CurrentSnapshotVersion = "2.1";
 
     private static readonly JsonSerializerOptions JsonOptions = new()
     {
         WriteIndented = true
     };
 
-    public VolumeSnapshot CreateSnapshot(ScanReport report)
+    public VolumeSnapshot CreateSnapshot(ScanReport report, string? filterExpression = null)
     {
         ArgumentNullException.ThrowIfNull(report);
 
@@ -73,7 +77,11 @@ public sealed class SnapshotDiffService
             IsElevated: report.IsElevated,
             SkippedRegionCount: report.InventorySummary?.SkippedRegionsCount ?? 0,
             DirectoryBytesByPath: dirMap,
-            AppBytesByName: appMap);
+            AppBytesByName: appMap,
+            TraversedEntireDrive: report.InventorySummary != null,
+            BudgetExceeded: report.InventorySummary?.BudgetExceeded ?? false,
+            IsPartial: report.InventorySummary?.IsPartial ?? false,
+            FilterExpression: string.IsNullOrWhiteSpace(filterExpression) ? null : filterExpression.Trim());
     }
 
     public SnapshotDiffReport Compare(VolumeSnapshot baseline, VolumeSnapshot current)
@@ -81,7 +89,7 @@ public sealed class SnapshotDiffService
         ArgumentNullException.ThrowIfNull(baseline);
         ArgumentNullException.ThrowIfNull(current);
 
-        // Strict comparability invariants (T09): never report missing coverage as "cleaned"!
+        // Strict comparability invariants (T09 + B06): never report scope/permission gaps as "cleaned" or "grown"!
         if (!string.Equals(baseline.VolumeId, current.VolumeId, StringComparison.OrdinalIgnoreCase))
         {
             return Incomparable(baseline,
@@ -103,16 +111,43 @@ public sealed class SnapshotDiffService
                 $"规则版本不兼容（基线: {baseline.RulesVersion}，当前: {current.RulesVersion}），需重建基线。");
         }
 
-        if (baseline.IsElevated && !current.IsElevated)
+        // B06: Compare normalized scan profile, traversal scope, filter expression, elevation (both directions!), budget, and skipped count
+        string baseProfile = NormalizeProfileName(baseline.ProfileName);
+        string currProfile = NormalizeProfileName(current.ProfileName);
+        if (!string.Equals(baseProfile, currProfile, StringComparison.OrdinalIgnoreCase))
         {
             return Incomparable(baseline,
-                "权限覆盖发生变化（基线为管理员权限，当前为标准用户），部分受限目录未扫描，不可将减少量误报为已清理。");
+                $"扫描档位不一致（基线: {baseline.ProfileName}，当前: {current.ProfileName}），扫描覆盖范围不同，不可直接对比。");
         }
 
-        if (current.SkippedRegionCount > baseline.SkippedRegionCount + 10)
+        if (baseline.TraversedEntireDrive != current.TraversedEntireDrive)
         {
             return Incomparable(baseline,
-                $"跳过区域显著增加（基线 {baseline.SkippedRegionCount} → 当前 {current.SkippedRegionCount}），覆盖范围不可比。");
+                "遍历范围不一致（一次做了全盘索引，另一次仅规则扫描），不可推断增长或减少。");
+        }
+
+        if (!string.Equals(baseline.FilterExpression ?? string.Empty, current.FilterExpression ?? string.Empty, StringComparison.OrdinalIgnoreCase))
+        {
+            return Incomparable(baseline,
+                $"过滤表达式不一致（基线: '{baseline.FilterExpression}'，当前: '{current.FilterExpression}'），不可对比。");
+        }
+
+        if (baseline.IsElevated != current.IsElevated)
+        {
+            return Incomparable(baseline,
+                $"权限覆盖发生变化（基线管理员={baseline.IsElevated}，当前管理员={current.IsElevated}），可见范围不一致，不可将差异误报为清理或增长。");
+        }
+
+        if (baseline.BudgetExceeded || current.BudgetExceeded)
+        {
+            return Incomparable(baseline,
+                "其中一次扫描达到索引预算上限（未完整扫描），不可做可靠对比。");
+        }
+
+        if (baseline.SkippedRegionCount != current.SkippedRegionCount)
+        {
+            return Incomparable(baseline,
+                $"跳过/不可访问区域数量变化（基线 {baseline.SkippedRegionCount} → 当前 {current.SkippedRegionCount}），覆盖范围不可比。");
         }
 
         var entries = new List<SnapshotDiffEntry>();
@@ -240,6 +275,18 @@ public sealed class SnapshotDiffService
     {
         byte[] hash = SHA256.HashData(Encoding.UTF8.GetBytes(value.ToUpperInvariant()));
         return Convert.ToHexString(hash)[..12].ToLowerInvariant();
+    }
+
+    private static string NormalizeProfileName(string? name)
+    {
+        string trimmed = (name ?? string.Empty).Trim().ToLowerInvariant();
+        return trimmed switch
+        {
+            "quick" or "快速扫描" => "quick",
+            "deep" or "深度分析" => "deep",
+            "exhaustive" or "技师穷举" => "exhaustive",
+            _ => trimmed
+        };
     }
 
     private static SnapshotDiffReport Incomparable(VolumeSnapshot baseline, string reason) =>

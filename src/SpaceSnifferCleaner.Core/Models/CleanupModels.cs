@@ -67,7 +67,19 @@ public sealed record PlannedFileEntry(
     string? RuleId,
     string OwnerItemId,
     DeletionMode EffectiveMode,
-    string? DuplicateGroupId = null
+    string? DuplicateGroupId = null,
+    string? PartialContentHash = null,
+    bool IsVerifiedRebuildableCache = false
+);
+
+public sealed record RetainedDuplicateSnapshot(
+    string GroupId,
+    string RetainedCanonicalPath,
+    long ExpectedSizeBytes,
+    DateTime ExpectedLastWriteTimeUtc,
+    string? PhysicalFileId,
+    string? ExpectedPartialHash,
+    string? ExpectedFullSha256
 );
 
 public enum PlannedItemDisposition
@@ -122,7 +134,10 @@ public sealed record CleanupPlan(
     long UncertainReleaseBytes,
     int TotalPrunedProtectedFiles,
     int TotalSkippedRecentFiles,
-    IReadOnlyList<string> Warnings
+    IReadOnlyList<string> Warnings,
+    string PlanId = "",
+    long PlanRevision = 1,
+    IReadOnlyDictionary<string, RetainedDuplicateSnapshot>? RetainedDuplicates = null
 );
 
 public sealed record CleanupExecutionRequest(
@@ -139,7 +154,9 @@ public sealed record CleanupExecutionRequest(
     string? ActiveTargetDriveRoot = null,
     string? ActiveVolumeId = null,
     CleanupPlan? ApprovedPlan = null,
-    IReadOnlyList<DuplicateGroup>? DuplicateGroups = null
+    IReadOnlyList<DuplicateGroup>? DuplicateGroups = null,
+    bool PermanentDeleteVerifiedRebuildableOnly = false,
+    IReadOnlyDictionary<string, string>? RetainedCopyOverrides = null
 );
 
 public sealed record CleanupExecutionItemResult(

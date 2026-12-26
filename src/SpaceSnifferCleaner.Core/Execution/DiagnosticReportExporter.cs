@@ -14,9 +14,9 @@ public static class DiagnosticReportExporter
         Converters = { new JsonStringEnumConverter() }
     };
 
-    // Matches Windows user profile segment like C:\Users\ZhangSan\...
+    // Matches both unescaped (C:\Users\ZhangSan\...) and JSON-escaped (C:\\Users\\ZhangSan\\...) paths
     private static readonly Regex UsersPathRegex = new(
-        @"(?<prefix>[A-Za-z]:\\Users\\)(?<user>[^\\/\r\n]+)",
+        @"(?<prefix>[A-Za-z]:\\\\?Users\\\\?)(?<user>[^\\/\r\n""]+)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     public static string RedactSensitiveText(string? input, bool redactPersonalInfo = true)
@@ -37,13 +37,13 @@ public static class DiagnosticReportExporter
             return $"{m.Groups["prefix"].Value}<已脱敏用户>";
         });
 
-        // Redact personal folder subpaths & filenames (keeps folder category only)
+        // Redact personal folder subpaths & filenames (handles both single and JSON-escaped double backslashes)
         foreach (string folder in new[] { "Desktop", "Documents", "Downloads", "Pictures", "Videos", "Music", "OneDrive", "WeChat Files", "xwechat_files", "Tencent Files" })
         {
             result = Regex.Replace(
                 result,
-                $@"(\\{Regex.Escape(folder)}\\)(?:[^|\r\n`]+)",
-                $"\\{folder}\\<个人内容已脱敏>",
+                $@"(\\\\?{Regex.Escape(folder)}\\\\?)(?:[^|\r\n`""]+)",
+                $"$1<个人内容已脱敏>",
                 RegexOptions.IgnoreCase);
         }
 
@@ -128,13 +128,15 @@ public static class DiagnosticReportExporter
     public static string ExportTechnicalJson(
         ScanReport scanReport,
         CleanupAuditReport? auditReport = null,
-        string toolVersion = "2.0.0")
+        string toolVersion = "2.1.0",
+        bool redactPersonalInfo = true)
     {
         ArgumentNullException.ThrowIfNull(scanReport);
         var payload = new
         {
-            SchemaVersion = "2.0",
+            SchemaVersion = "2.1",
             ToolVersion = toolVersion,
+            RedactedPersonalInfo = redactPersonalInfo,
             GeneratedAtUtc = DateTime.UtcNow,
             Session = scanReport.Session,
             StageStatuses = scanReport.StageStatuses,
@@ -145,6 +147,7 @@ public static class DiagnosticReportExporter
             ScanReport = scanReport,
             AuditReport = auditReport
         };
-        return JsonSerializer.Serialize(payload, JsonOptions);
+        string json = JsonSerializer.Serialize(payload, JsonOptions);
+        return redactPersonalInfo ? RedactSensitiveText(json, redactPersonalInfo: true) : json;
     }
 }

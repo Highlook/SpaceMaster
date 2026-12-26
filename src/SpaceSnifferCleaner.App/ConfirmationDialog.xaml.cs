@@ -9,11 +9,35 @@ namespace SpaceSnifferCleaner.App;
 public partial class ConfirmationDialog : Window
 {
     private readonly ConfirmationDialogModel _model;
+    private readonly bool _hasSpecialMaintenance;
+    private readonly bool _isSpecialMaintenanceOnly;
+    private readonly bool _isGuidedOnly;
+    private readonly long _verifiedRebuildableCacheBytes;
 
     public ConfirmationDialog(ConfirmationDialogModel model)
     {
         InitializeComponent();
         _model = model ?? throw new ArgumentNullException(nameof(model));
+
+        var allItems = _model.HighRiskItems.ToList();
+        var plan = _model.Plan;
+
+        bool hasRecycleBinEmpty = allItems.Any(i => i.SpecialHandler == SpecialHandlerKind.RecycleBin) ||
+                                  (plan?.Items.Any(p => p.Category.Equals("RecycleBin", StringComparison.OrdinalIgnoreCase)) ?? false);
+        bool hasVss = allItems.Any(i => i.SpecialHandler == SpecialHandlerKind.VssShadowStorage);
+        bool hasWindowsOld = allItems.Any(i => i.SpecialHandler == SpecialHandlerKind.WindowsOld);
+        bool hasDism = allItems.Any(i => i.SpecialHandler == SpecialHandlerKind.DismComponentStore);
+
+        _hasSpecialMaintenance = hasRecycleBinEmpty || hasVss || hasWindowsOld || hasDism;
+        bool hasOrdinaryFiles = (plan?.Items.Any(p => p.ExpandedFiles.Count > 0) ?? false);
+        _isSpecialMaintenanceOnly = _hasSpecialMaintenance && !hasOrdinaryFiles;
+        _isGuidedOnly = hasWindowsOld && !hasRecycleBinEmpty && !hasVss && !hasDism && !hasOrdinaryFiles;
+
+        // Compute EXACT verified-rebuildable L1 cache bytes for Risk 2 (never mix L2 or unverified files!)
+        _verifiedRebuildableCacheBytes = plan?.Items
+            .SelectMany(p => p.ExpandedFiles)
+            .Where(f => f.IsVerifiedRebuildableCache)
+            .Sum(f => Math.Max(0L, f.AllocatedBytes)) ?? 0L;
 
         TargetDriveText.Text = string.IsNullOrWhiteSpace(_model.VolumeLabel)
             ? _model.TargetDriveRoot
@@ -23,9 +47,8 @@ public partial class ConfirmationDialog : Window
             ? $"扫描时间：{_model.ScanTimestampUtc.Value.ToLocalTime():yyyy-MM-dd HH:mm:ss} · 原始勾选 {_model.SelectedCount} 项"
             : $"原始勾选 {_model.SelectedCount} 项";
 
-        CleanupPlan? plan = _model.Plan;
         long execBytes = plan?.ExecutableUniqueBytes ?? _model.EstimatedReclaimBytes;
-        long recycleBytes = plan?.PlannedRecycleBytes ?? execBytes;
+        long recycleBytes = plan?.PlannedRecycleBytes ?? (_isSpecialMaintenanceOnly ? 0L : execBytes);
         long immediateBytes = plan?.PlannedImmediateReleaseBytes ?? 0L;
 
         ExecutableSizeText.Text = AuditReportWriter.FormatBytes(execBytes);
@@ -58,7 +81,7 @@ public partial class ConfirmationDialog : Window
         {
             HighRiskPanel.Visibility = Visibility.Visible;
             HighRiskListBox.ItemsSource = _model.HighRiskItems
-                .Select(h => $"[{h.OwnerApp ?? h.Category}] {h.DisplayName} ({AuditReportWriter.FormatBytes(h.EstimatedBytes)}) — {h.TargetPath}")
+                .Select(h => DescribeConsequence(h))
                 .ToArray();
         }
 
@@ -77,12 +100,35 @@ public partial class ConfirmationDialog : Window
         }
         else
         {
-            Title = "独立执行确认 — SpaceSniffer Cleaner";
-            DialogHeadingText.Text = "最终执行确认（默认可恢复移入回收站）";
-            ExecutionOptionsPanel.Visibility = Visibility.Visible;
+            Title = _isSpecialMaintenanceOnly ? "独立系统维护确认 — SpaceSniffer Cleaner" : "独立执行确认 — SpaceSniffer Cleaner";
+            DialogHeadingText.Text = _isGuidedOnly
+                ? "引导系统工具确认（不会直接删除文件）"
+                : _isSpecialMaintenanceOnly
+                    ? "不可逆系统维护确认（不经过回收站）"
+                    : "最终执行确认（普通文件默认移至回收站）";
+
+            // Hide irrelevant ordinary-file options when confirming special maintenance only!
+            ExecutionOptionsPanel.Visibility = _isSpecialMaintenanceOnly ? Visibility.Collapsed : Visibility.Visible;
+            PermanentVerifiedCacheCheck.IsEnabled = _verifiedRebuildableCacheBytes > 0;
+            PermanentVerifiedCacheCheck.Content = _verifiedRebuildableCacheBytes > 0
+                ? $"仅永久删除已核实可重建缓存（{AuditReportWriter.FormatBytes(_verifiedRebuildableCacheBytes)}，不可恢复）"
+                : "仅永久删除已核实可重建缓存（当前无符合项）";
             HighRiskConfirmCheck.Visibility = _model.HasHighRiskItems ? Visibility.Visible : Visibility.Collapsed;
             UpdateExecutionButtonVisual();
         }
+    }
+
+    private static string DescribeConsequence(ScanCandidateItem h)
+    {
+        string action = h.SpecialHandler switch
+        {
+            SpecialHandlerKind.RecycleBin => "【不可逆清空目标盘回收站】",
+            SpecialHandlerKind.VssShadowStorage => "【不可逆删除最旧还原点 /oldest】",
+            SpecialHandlerKind.WindowsOld => "【仅引导打开系统磁盘清理】",
+            SpecialHandlerKind.DismComponentStore => "【系统组件维护 /StartComponentCleanup】",
+            _ => "【需人工核实】"
+        };
+        return $"{action} [{h.OwnerApp ?? h.Category}] {h.DisplayName} ({AuditReportWriter.FormatBytes(h.EstimatedBytes)}) — {h.TargetPath}";
     }
 
     private void PermanentOptionChanged(object sender, RoutedEventArgs e)
@@ -91,12 +137,15 @@ public partial class ConfirmationDialog : Window
         PermanentImpactText.Visibility = perm ? Visibility.Visible : Visibility.Collapsed;
         if (perm)
         {
-            PermanentImpactText.Text = "注意：勾选后，已核实可重建缓存将绕过回收站直接移除，无法从回收站还原。";
-            ImmediateSizeText.Text = AuditReportWriter.FormatBytes(_model.Plan?.ExecutableUniqueBytes ?? _model.EstimatedReclaimBytes);
+            PermanentImpactText.Text = $"仅对已核实可重建缓存 ({AuditReportWriter.FormatBytes(_verifiedRebuildableCacheBytes)}) 绕过回收站直接移除；其余需确认/L2 文件仍移入回收站。";
+            ImmediateSizeText.Text = AuditReportWriter.FormatBytes(_verifiedRebuildableCacheBytes);
+            long remainingRecycle = Math.Max(0L, (_model.Plan?.PlannedRecycleBytes ?? 0L) - _verifiedRebuildableCacheBytes);
+            RecycleSizeText.Text = AuditReportWriter.FormatBytes(remainingRecycle);
         }
         else
         {
             ImmediateSizeText.Text = AuditReportWriter.FormatBytes(_model.Plan?.PlannedImmediateReleaseBytes ?? 0L);
+            RecycleSizeText.Text = AuditReportWriter.FormatBytes(_model.Plan?.PlannedRecycleBytes ?? 0L);
         }
 
         UpdateExecutionButtonVisual();
@@ -106,13 +155,31 @@ public partial class ConfirmationDialog : Window
     {
         if (_model.IsReadOnlyReview) return;
         bool perm = PermanentVerifiedCacheCheck.IsChecked == true;
-        ConfirmButton.Content = perm ? "确认执行（含不可恢复项）" : "确认移入回收站";
-        ConfirmButton.Background = perm
-            ? new SolidColorBrush(Color.FromRgb(220, 38, 38))
-            : new SolidColorBrush(Color.FromRgb(15, 118, 110));
-        ConfirmButton.BorderBrush = perm
-            ? new SolidColorBrush(Color.FromRgb(185, 28, 28))
-            : new SolidColorBrush(Color.FromRgb(17, 94, 89));
+
+        if (_isGuidedOnly)
+        {
+            ConfirmButton.Content = "启动系统磁盘清理（仅引导）";
+            ConfirmButton.Background = new SolidColorBrush(Color.FromRgb(2, 132, 199));
+            ConfirmButton.BorderBrush = new SolidColorBrush(Color.FromRgb(3, 105, 161));
+        }
+        else if (_isSpecialMaintenanceOnly)
+        {
+            ConfirmButton.Content = "确认执行不可逆维护";
+            ConfirmButton.Background = new SolidColorBrush(Color.FromRgb(220, 38, 38));
+            ConfirmButton.BorderBrush = new SolidColorBrush(Color.FromRgb(185, 28, 28));
+        }
+        else if (perm || _hasSpecialMaintenance)
+        {
+            ConfirmButton.Content = "确认执行（含不可恢复项）";
+            ConfirmButton.Background = new SolidColorBrush(Color.FromRgb(220, 38, 38));
+            ConfirmButton.BorderBrush = new SolidColorBrush(Color.FromRgb(185, 28, 28));
+        }
+        else
+        {
+            ConfirmButton.Content = "确认移入回收站";
+            ConfirmButton.Background = new SolidColorBrush(Color.FromRgb(15, 118, 110));
+            ConfirmButton.BorderBrush = new SolidColorBrush(Color.FromRgb(17, 94, 89));
+        }
     }
 
     private void ConfirmButton_Click(object sender, RoutedEventArgs e)
@@ -140,11 +207,11 @@ public partial class ConfirmationDialog : Window
 
         _model.ExplicitHighRiskConfirmed = highRiskConfirmed;
         _model.ExplicitPermanentVerifiedCacheConfirmed = PermanentVerifiedCacheCheck.IsChecked == true;
-        _model.L1DeletionMode = _model.ExplicitPermanentVerifiedCacheConfirmed
-            ? DeletionMode.PermanentDelete
-            : DeletionMode.MoveToRecycleBin;
+        // L1/L2 stay MoveToRecycleBin; permanent deletion is strictly gated per-file via ExplicitPermanentVerifiedCacheConfirmed
+        _model.L1DeletionMode = DeletionMode.MoveToRecycleBin;
         _model.L2DeletionMode = DeletionMode.MoveToRecycleBin;
-        _model.AllowPermanentFallbackForLongPaths = LongPathFallbackCheck.IsChecked == true;
+        // Long-path silent permanent fallback is always OFF from UI
+        _model.AllowPermanentFallbackForLongPaths = false;
         _model.IsDryRun = false;
 
         DialogResult = true;

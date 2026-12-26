@@ -482,7 +482,8 @@ public sealed class DuplicateAndDeadFileAnalyzer
         List<DeadFileCandidate> deadCandidates)
     {
         string ext = Path.GetExtension(canonicalFile);
-        bool isDeletable = !isPersonal;
+        bool isReadOnlyAsset = ReadOnlyAssetPolicy.IsProtectedReadOnlyAssetFile(canonicalFile, length);
+        bool isDeletable = !isPersonal && !isReadOnlyAsset;
 
         string boostRoot = ProtectedPathCatalog.CanonicalizePath(Path.Combine(programDataRoot, "boost_interprocess"));
         if (!string.IsNullOrEmpty(boostRoot) &&

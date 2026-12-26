@@ -38,6 +38,13 @@ public static class FileManifestExpander
             ? nowUtc.AddDays(-minRetentionDays)
             : null;
         bool isLogCategory = item.Category.Contains("Log", StringComparison.OrdinalIgnoreCase);
+        bool isVerifiedRebuildableCache =
+            item.Origin == TargetOrigin.CatalogRule &&
+            catalogRule != null &&
+            catalogRule.Tier == RiskTier.L1_SafeCleanup &&
+            catalogRule.IsRebuildable &&
+            !catalogRule.RequiresExplicitSelection;
+        var metadataProvider = new WindowsFileMetadataProvider();
 
         if (item.Kind == TargetKind.SingleFile)
         {
@@ -55,6 +62,14 @@ public static class FileManifestExpander
                 return new FileManifestExpansionResult(files, pruned, skippedRecent, skippedReparse, skippedInaccessible, notes);
             }
 
+            // B04: Enforce centralized read-only asset policy at single-file expansion entry
+            var roClass = ReadOnlyAssetPolicy.Classify(normalizedTarget, item.EstimatedBytes, isDirectory: false);
+            if (roClass.IsReadOnly)
+            {
+                pruned.Add($"{normalizedTarget} (ReadOnlyAsset:{roClass.Category})");
+                return new FileManifestExpansionResult(files, pruned, skippedRecent, skippedReparse, skippedInaccessible, notes);
+            }
+
             try
             {
                 var fi = new FileInfo(longFile);
@@ -65,18 +80,29 @@ public static class FileManifestExpander
                     return new FileManifestExpansionResult(files, pruned, skippedRecent, skippedReparse, skippedInaccessible, notes);
                 }
 
-                // Single-file duplicate/dead candidates are already checked by PathGuard at candidate level.
+                FileMetadataSnapshot? snap = metadataProvider.GetFileMetadata(normalizedTarget, isDirectory: false);
+                if (snap?.IsSparse == true || snap?.IsCloudPlaceholder == true)
+                {
+                    pruned.Add($"{normalizedTarget} (ReadOnlySpecialAttr)");
+                    return new FileManifestExpansionResult(files, pruned, skippedRecent, skippedReparse, skippedInaccessible, notes);
+                }
+
+                string? partialHash = ComputePartialHashSync(normalizedTarget, fi.Length);
+                long allocBytes = snap?.IsAllocatedKnown == true ? snap.AllocatedBytes : fi.Length;
+
                 files.Add(new PlannedFileEntry(
                     CanonicalPath: normalizedTarget,
                     SizeBytes: fi.Length,
-                    AllocatedBytes: fi.Length,
+                    AllocatedBytes: allocBytes,
                     LastWriteTimeUtc: fi.LastWriteTimeUtc,
-                    PhysicalFileId: null,
-                    LinkCount: 1,
+                    PhysicalFileId: snap?.PhysicalFileId,
+                    LinkCount: snap?.LinkCount ?? 1,
                     RuleId: item.RuleId,
                     OwnerItemId: item.Id,
                     EffectiveMode: effectiveMode,
-                    DuplicateGroupId: item.DuplicateGroupId));
+                    DuplicateGroupId: item.DuplicateGroupId,
+                    PartialContentHash: partialHash,
+                    IsVerifiedRebuildableCache: isVerifiedRebuildableCache));
             }
             catch (UnauthorizedAccessException)
             {
@@ -290,7 +316,7 @@ public static class FileManifestExpander
                 continue;
             }
 
-            // Secondary fail-closed drive & exclusion check
+            // Secondary fail-closed drive, exclusion, and read-only asset check
             string normTargetDrive = ProtectedPathCatalog.CanonicalizePath(env.TargetDriveRoot);
             if (!ProtectedPathCatalog.IsEqualOrDescendant(canonicalPath, normTargetDrive))
             {
@@ -298,17 +324,36 @@ public static class FileManifestExpander
                 continue;
             }
 
+            var fileRo = ReadOnlyAssetPolicy.Classify(canonicalPath, sizeBytes, isDirectory: false);
+            if (fileRo.IsReadOnly)
+            {
+                pruned.Add($"{canonicalPath} (ReadOnlyAsset:{fileRo.Category})");
+                continue;
+            }
+
+            FileMetadataSnapshot? snap = metadataProvider.GetFileMetadata(canonicalPath, isDirectory: false);
+            if (snap?.IsCloudPlaceholder == true || snap?.IsSparse == true)
+            {
+                pruned.Add($"{canonicalPath} (ReadOnlySpecialAttr)");
+                continue;
+            }
+
+            string? partialHash = ComputePartialHashSync(canonicalPath, sizeBytes);
+            long allocBytes = snap?.IsAllocatedKnown == true ? snap.AllocatedBytes : sizeBytes;
+
             files.Add(new PlannedFileEntry(
                 CanonicalPath: canonicalPath,
                 SizeBytes: sizeBytes,
-                AllocatedBytes: sizeBytes,
+                AllocatedBytes: allocBytes,
                 LastWriteTimeUtc: lastWriteUtc,
-                PhysicalFileId: null,
-                LinkCount: 1,
+                PhysicalFileId: snap?.PhysicalFileId,
+                LinkCount: snap?.LinkCount ?? 1,
                 RuleId: item.RuleId,
                 OwnerItemId: item.Id,
                 EffectiveMode: effectiveMode,
-                DuplicateGroupId: item.DuplicateGroupId));
+                DuplicateGroupId: item.DuplicateGroupId,
+                PartialContentHash: partialHash,
+                IsVerifiedRebuildableCache: isVerifiedRebuildableCache));
         }
 
         if (pruned.Count > 0)
@@ -322,6 +367,34 @@ public static class FileManifestExpander
         }
 
         return new FileManifestExpansionResult(files, pruned, skippedRecent, skippedReparse, skippedInaccessible, notes);
+    }
+
+    public static string? ComputePartialHashSync(string canonicalPath, long fileSize)
+    {
+        try
+        {
+            return Analyzers.DuplicateAndDeadFileAnalyzer
+                .ComputePartialHashAsync(canonicalPath, fileSize, CancellationToken.None)
+                .GetAwaiter().GetResult();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public static string? ComputeFullSha256Sync(string canonicalPath)
+    {
+        try
+        {
+            return Analyzers.DuplicateAndDeadFileAnalyzer
+                .ComputeFullSha256Async(canonicalPath, CancellationToken.None)
+                .GetAwaiter().GetResult();
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     public static bool IsExcludedOrProtectedForPruning(
@@ -872,8 +945,9 @@ public sealed class CleanupPlanBuilder
                 hasConflict: true, effectiveActiveRoot, effectiveActiveVolume, session);
         }
 
-        // Build duplicate group lookup to guard against selecting all copies (P0-03)
+        // Build duplicate group lookup to guard against selecting all copies (P0-03) and capture retained snapshots (B03)
         var dupMap = BuildDuplicateLookup(duplicateGroups);
+        var retainedSnapshots = BuildRetainedDuplicateSnapshots(duplicateGroups, retainedCopyOverrides: null);
         var plannedDupSelectionsByGroup = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
 
         var plannedItems = new List<PlannedItemSummary>(items.Count);
@@ -910,7 +984,9 @@ public sealed class CleanupPlanBuilder
                 rawSelectedUniqueBytes += rawBytes;
             }
 
-            if (!item.IsDeletable || item.Tier is RiskTier.L0_ReadOnly or RiskTier.L3_Forbidden)
+            if (!item.IsDeletable || item.Tier is RiskTier.L0_ReadOnly or RiskTier.L3_Forbidden ||
+                (item.SpecialHandler == SpecialHandlerKind.None &&
+                 ReadOnlyAssetPolicy.Classify(normPath, rawBytes, item.Kind is TargetKind.DirectoryContents or TargetKind.SupersededDirectory && item.Origin != TargetOrigin.CatalogRule).IsReadOnly))
             {
                 blockedCount++;
                 blockedBytes += rawBytes;
@@ -923,12 +999,35 @@ public sealed class CleanupPlanBuilder
 
             if (item.RequiresExplicitSelection && !explicitHighRiskConfirmed)
             {
+                // B01: Freeze per-file manifest EVEN for pending-confirmation items so confirming later NEVER re-expands directories!
+                IReadOnlyList<PlannedFileEntry> frozenPendingFiles = [];
+                IReadOnlyList<string> pendingPruned = [];
+                int pendingSkippedRecent = 0;
+                if (item.SpecialHandler == SpecialHandlerKind.None)
+                {
+                    CleanupRule? pRule = null;
+                    if (!string.IsNullOrWhiteSpace(item.RuleId))
+                        CleanupRuleCatalog.TryGetRule(item.RuleId, out pRule);
+                    PathGuardResult pGuard = _pathGuard.EvaluateTarget(
+                        new PathGuardRequest(item.TargetPath, item.Origin, pRule, ExplicitUserConfirmed: true),
+                        installedApps, env);
+                    if (pGuard.Decision == PathGuardDecision.Allowed)
+                    {
+                        var pExp = FileManifestExpander.ExpandAuthorizedFiles(
+                            item, pGuard.NormalizedPath, effectiveMode, pRule, _pathGuard, installedApps, env, nowUtc, cancellationToken);
+                        frozenPendingFiles = pExp.Files;
+                        pendingPruned = pExp.PrunedProtectedPaths;
+                        pendingSkippedRecent = pExp.SkippedRecentCount;
+                    }
+                }
+
                 pendingCount++;
                 pendingBytes += rawBytes;
                 plannedItems.Add(new PlannedItemSummary(
                     item.Id, item.DisplayName, item.Category, normPath, item.Tier, effectiveMode,
-                    PlannedItemDisposition.PendingConfirmation, rawBytes, 0L, 0, 0, 0,
-                    "需要本人明确确认后方可纳入执行。", [], []));
+                    PlannedItemDisposition.PendingConfirmation, rawBytes, 0L,
+                    frozenPendingFiles.Count, pendingPruned.Count, pendingSkippedRecent,
+                    "需要本人明确确认后方可纳入执行（已冻结当前文件清单）。", frozenPendingFiles, pendingPruned));
                 continue;
             }
 
@@ -1119,7 +1218,256 @@ public sealed class CleanupPlanBuilder
             UncertainReleaseBytes: uncertainBytes,
             TotalPrunedProtectedFiles: totalPruned,
             TotalSkippedRecentFiles: totalSkippedRecent,
-            Warnings: warnings.Distinct(StringComparer.Ordinal).ToArray());
+            Warnings: warnings.Distinct(StringComparer.Ordinal).ToArray(),
+            PlanId: Guid.NewGuid().ToString("N"),
+            PlanRevision: 1,
+            RetainedDuplicates: retainedSnapshots);
+    }
+
+    /// <summary>
+    /// B01 + B02 + Risk 2: Applies user-confirmed options to an ALREADY FROZEN plan.
+    /// NEVER re-enumerates directories — only shrinks/filters by latest exclusions and
+    /// applies per-file verified-rebuildable permanent-delete flag.
+    /// </summary>
+    public CleanupPlan ApplyConfirmedPolicyToFrozenPlan(
+        CleanupPlan frozenPlan,
+        ScanEnvironmentContext latestEnv,
+        IReadOnlyList<ScanCandidateItem> selectedItems,
+        IReadOnlyList<InstalledSoftwareEntry> installedApps,
+        DeletionMode l1Mode,
+        DeletionMode l2Mode,
+        bool explicitHighRiskConfirmed,
+        bool permanentVerifiedRebuildableOnly,
+        IReadOnlyList<DuplicateGroup>? duplicateGroups = null)
+    {
+        ArgumentNullException.ThrowIfNull(frozenPlan);
+        ArgumentNullException.ThrowIfNull(latestEnv);
+
+        if (!frozenPlan.IsValid)
+        {
+            return frozenPlan;
+        }
+
+        ProtectedPathSet protectedSet = ProtectedPathCatalog.Build(latestEnv, installedApps);
+        var itemMap = selectedItems.ToDictionary(i => i.Id, StringComparer.OrdinalIgnoreCase);
+
+        bool hasEmptyRecycleBin = frozenPlan.Items.Any(p =>
+            itemMap.TryGetValue(p.ItemId, out var c) && c.SpecialHandler == SpecialHandlerKind.RecycleBin);
+
+        var updatedItems = new List<PlannedItemSummary>(frozenPlan.Items.Count);
+        long execTotal = 0L;
+        long recycleTotal = 0L;
+        long immediateTotal = 0L;
+        long uncertainTotal = 0L;
+        int pendingCount = 0;
+        long pendingBytes = 0L;
+        int blockedCount = 0;
+        long blockedBytes = 0L;
+        int elevCount = 0;
+        long elevBytes = 0L;
+        int prunedTotal = frozenPlan.TotalPrunedProtectedFiles;
+        bool anyMoveToRecycle = false;
+
+        foreach (PlannedItemSummary p in frozenPlan.Items)
+        {
+            itemMap.TryGetValue(p.ItemId, out ScanCandidateItem? cand);
+            if (cand == null)
+            {
+                blockedCount++;
+                blockedBytes += p.RawBytes;
+                updatedItems.Add(p with { Disposition = PlannedItemDisposition.Blocked, ExecutableBytes = 0, ExpandedFiles = [] });
+                continue;
+            }
+
+            if (p.Disposition == PlannedItemDisposition.Blocked)
+            {
+                blockedCount++;
+                blockedBytes += p.RawBytes;
+                updatedItems.Add(p);
+                continue;
+            }
+
+            if (p.Disposition == PlannedItemDisposition.ElevationRequired || (cand.RequiresElevation && !latestEnv.IsElevated))
+            {
+                elevCount++;
+                elevBytes += p.RawBytes;
+                updatedItems.Add(p with { Disposition = PlannedItemDisposition.ElevationRequired, ExecutableBytes = 0 });
+                continue;
+            }
+
+            if (cand.RequiresExplicitSelection && !explicitHighRiskConfirmed)
+            {
+                pendingCount++;
+                pendingBytes += p.RawBytes;
+                updatedItems.Add(p with { Disposition = PlannedItemDisposition.PendingConfirmation, ExecutableBytes = 0 });
+                continue;
+            }
+
+            if (cand.SpecialHandler != SpecialHandlerKind.None)
+            {
+                execTotal += p.RawBytes;
+                if (cand.SpecialHandler is SpecialHandlerKind.WindowsOld or SpecialHandlerKind.DismComponentStore or SpecialHandlerKind.VssShadowStorage)
+                    uncertainTotal += p.RawBytes;
+                else
+                    immediateTotal += p.RawBytes;
+
+                updatedItems.Add(p with { Disposition = PlannedItemDisposition.ReadyToExecute, ExecutableBytes = p.RawBytes, EffectiveMode = DeletionMode.PermanentDelete });
+                continue;
+            }
+
+            CleanupRule? rule = null;
+            if (!string.IsNullOrWhiteSpace(cand.RuleId))
+                CleanupRuleCatalog.TryGetRule(cand.RuleId, out rule);
+            bool isExplicitSubEx = rule?.IsExplicitSubException == true &&
+                                   ProtectedPathCatalog.MatchesExplicitSubException(p.TargetPath, latestEnv);
+
+            var keptFiles = new List<PlannedFileEntry>(p.ExpandedFiles.Count);
+            var newlyPruned = new List<string>(p.PrunedProtectedPaths);
+            long itemExecBytes = 0L;
+
+            foreach (PlannedFileEntry f in p.ExpandedFiles)
+            {
+                // Re-apply LATEST user exclusions and protection rules (B02)
+                if (FileManifestExpander.IsExcludedOrProtectedForPruning(
+                    f.CanonicalPath, isExplicitSubEx, latestEnv, installedApps, protectedSet, out string? pruneReason))
+                {
+                    newlyPruned.Add($"{f.CanonicalPath} ({pruneReason})");
+                    prunedTotal++;
+                    continue;
+                }
+
+                // Risk 2: permanentDelete ONLY applies per-file to verified rebuildable L1 cache items
+                DeletionMode fileMode;
+                if (permanentVerifiedRebuildableOnly)
+                {
+                    fileMode = f.IsVerifiedRebuildableCache ? DeletionMode.PermanentDelete : DeletionMode.MoveToRecycleBin;
+                }
+                else
+                {
+                    DeletionMode requested = cand.Tier == RiskTier.L1_SafeCleanup ? l1Mode : l2Mode;
+                    fileMode = (requested == DeletionMode.PermanentDelete && !f.IsVerifiedRebuildableCache && cand.Tier == RiskTier.L1_SafeCleanup)
+                        ? DeletionMode.MoveToRecycleBin
+                        : requested;
+                }
+
+                if (fileMode == DeletionMode.MoveToRecycleBin)
+                {
+                    anyMoveToRecycle = true;
+                    recycleTotal += Math.Max(0L, f.SizeBytes);
+                }
+                else if (f.LinkCount <= 1)
+                {
+                    immediateTotal += Math.Max(0L, f.AllocatedBytes);
+                }
+                else
+                {
+                    uncertainTotal += Math.Max(0L, f.SizeBytes);
+                }
+
+                keptFiles.Add(f with { EffectiveMode = fileMode });
+                itemExecBytes += Math.Max(0L, f.SizeBytes);
+            }
+
+            execTotal += itemExecBytes;
+            DeletionMode summaryMode = keptFiles.Any(f => f.EffectiveMode == DeletionMode.MoveToRecycleBin)
+                ? DeletionMode.MoveToRecycleBin
+                : (keptFiles.Count > 0 ? DeletionMode.PermanentDelete : p.EffectiveMode);
+
+            updatedItems.Add(p with
+            {
+                Disposition = keptFiles.Count > 0 ? PlannedItemDisposition.ReadyToExecute : PlannedItemDisposition.SkippedProtectedSubtree,
+                EffectiveMode = summaryMode,
+                ExecutableBytes = itemExecBytes,
+                FileCount = keptFiles.Count,
+                PrunedProtectedCount = newlyPruned.Count,
+                ExpandedFiles = keptFiles,
+                PrunedProtectedPaths = newlyPruned
+            });
+        }
+
+        // Re-check P0-04 after final per-file mode assignment
+        if (hasEmptyRecycleBin && anyMoveToRecycle)
+        {
+            return InvalidPlan("RecycleAndEmptyConflict",
+                "同一批次不能同时包含“移至回收站”和“清空回收站”。请取消其中一项，单独核实后再分步执行。",
+                hasConflict: true, frozenPlan.TargetDriveRoot, frozenPlan.VolumeId, null);
+        }
+
+        return frozenPlan with
+        {
+            PlanRevision = frozenPlan.PlanRevision + 1,
+            Items = updatedItems,
+            ExecutableUniqueBytes = execTotal,
+            PendingConfirmationCount = pendingCount,
+            PendingConfirmationBytes = pendingBytes,
+            ElevationRequiredCount = elevCount,
+            ElevationRequiredBytes = elevBytes,
+            BlockedCount = blockedCount,
+            BlockedBytes = blockedBytes,
+            PlannedRecycleBytes = recycleTotal,
+            PlannedImmediateReleaseBytes = immediateTotal,
+            UncertainReleaseBytes = uncertainTotal,
+            TotalPrunedProtectedFiles = prunedTotal
+        };
+    }
+
+    public static IReadOnlyDictionary<string, RetainedDuplicateSnapshot> BuildRetainedDuplicateSnapshots(
+        IReadOnlyList<DuplicateGroup>? duplicateGroups,
+        IReadOnlyDictionary<string, string>? retainedCopyOverrides)
+    {
+        var result = new Dictionary<string, RetainedDuplicateSnapshot>(StringComparer.OrdinalIgnoreCase);
+        if (duplicateGroups == null || duplicateGroups.Count == 0)
+        {
+            return result;
+        }
+
+        var metadata = new WindowsFileMetadataProvider();
+        foreach (DuplicateGroup grp in duplicateGroups)
+        {
+            if (grp.Files.Count == 0) continue;
+
+            string retainedPath = ProtectedPathCatalog.CanonicalizePath(grp.Files[0].FullPath);
+            if (retainedCopyOverrides != null &&
+                retainedCopyOverrides.TryGetValue(grp.Sha256, out string? overridePath) &&
+                !string.IsNullOrWhiteSpace(overridePath))
+            {
+                retainedPath = ProtectedPathCatalog.CanonicalizePath(overridePath);
+            }
+
+            long expectedSize = grp.FileSizeBytes;
+            DateTime expectedWrite = grp.Files[0].LastWriteTimeUtc;
+            string? physId = grp.Files[0].PhysicalFileId;
+            string? partialHash = null;
+            string? fullSha = grp.Sha256;
+
+            string longPath = ProtectedPathCatalog.ToLongIoPath(retainedPath);
+            if (File.Exists(longPath))
+            {
+                try
+                {
+                    var fi = new FileInfo(longPath);
+                    expectedSize = fi.Length;
+                    expectedWrite = fi.LastWriteTimeUtc;
+                    FileMetadataSnapshot? snap = metadata.GetFileMetadata(retainedPath, isDirectory: false);
+                    physId = snap?.PhysicalFileId ?? physId;
+                    partialHash = FileManifestExpander.ComputePartialHashSync(retainedPath, fi.Length);
+                    // Capture actual SHA-256 of the retained copy at plan time so any tampering/change is detected (B03)!
+                    fullSha = FileManifestExpander.ComputeFullSha256Sync(retainedPath) ?? fullSha;
+                }
+                catch { }
+            }
+
+            result[grp.Sha256] = new RetainedDuplicateSnapshot(
+                GroupId: grp.Sha256,
+                RetainedCanonicalPath: retainedPath,
+                ExpectedSizeBytes: expectedSize,
+                ExpectedLastWriteTimeUtc: expectedWrite,
+                PhysicalFileId: physId,
+                ExpectedPartialHash: partialHash,
+                ExpectedFullSha256: fullSha);
+        }
+
+        return result;
     }
 
     public static DeletionMode ResolveEffectiveMode(ScanCandidateItem item, DeletionMode l1Mode, DeletionMode l2Mode)
