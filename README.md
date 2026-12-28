@@ -2,7 +2,7 @@
 
 **面向电脑维修技师的 Windows 便携式磁盘诊断与安全清理工具**
 
-[English](#english) ｜ [快速开始](#快速开始) ｜ [v2.5.1 更新](#251-更新了什么) ｜ [安全模型](#安全模型) ｜ [版本历史](#版本历史)
+[English](#english) ｜ [快速开始](#快速开始) ｜ [v2.5.1 更新](#v251-更新了什么) ｜ [安全模型](#安全模型) ｜ [版本历史](#版本历史)
 
 ![version](https://img.shields.io/badge/version-2.5.1-2563eb)
 ![platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0ea5e9)
