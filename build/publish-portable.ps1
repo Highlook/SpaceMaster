@@ -2,7 +2,8 @@
 param(
     [string]$Configuration = "Release",
     [string]$Runtime = "win-x64",
-    [string]$OutputDir = ""
+    [string]$OutputDir = "",
+    [switch]$ReadOnlyCandidate
 )
 
 $ErrorActionPreference = "Stop"
@@ -18,7 +19,12 @@ $cliProj = Join-Path $repoRoot "src\SpaceSnifferCleaner.Cli\SpaceSnifferCleaner.
 Write-Host "=== SpaceSniffer Cleaner Portable Publisher ===" -ForegroundColor Cyan
 Write-Host "Repository Root : $repoRoot"
 Write-Host "Output Directory: $OutputDir"
-Write-Host "Configuration   : $Configuration | Runtime: $Runtime"
+Write-Host "Configuration   : $Configuration | Runtime: $Runtime | ReadOnlyCandidate: $($ReadOnlyCandidate.IsPresent)"
+
+$extraBuildProps = @()
+if ($ReadOnlyCandidate.IsPresent) {
+    $extraBuildProps += "-p:ReadOnlyDiagnosticBuild=true"
+}
 
 if (Test-Path $OutputDir) {
     Write-Host "Cleaning existing output directory..."
@@ -34,6 +40,7 @@ dotnet publish $appProj `
     -p:PublishSingleFile=false `
     -p:DebugType=None `
     -p:DebugSymbols=false `
+    @extraBuildProps `
     -o $OutputDir
 if ($LASTEXITCODE -ne 0) {
     throw "dotnet publish failed for SpaceSnifferCleaner.App (exit code $LASTEXITCODE)."
@@ -47,6 +54,7 @@ dotnet publish $cliProj `
     -p:PublishSingleFile=false `
     -p:DebugType=None `
     -p:DebugSymbols=false `
+    @extraBuildProps `
     -o $OutputDir
 if ($LASTEXITCODE -ne 0) {
     throw "dotnet publish failed for SpaceSnifferCleaner.Cli (exit code $LASTEXITCODE)."
@@ -81,9 +89,29 @@ Write-Host "Copied SpaceSniffer.exe from: $resolvedSpaceSniffer"
 Get-ChildItem -Path $OutputDir -Filter "*.pdb" -Recurse -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 
 Write-Host "`n[4/4] Writing PORTABLE_README.txt and verifying outputs..." -ForegroundColor Yellow
+$buildPropsPath = Join-Path $repoRoot "Directory.Build.props"
+$pkgVersion = "2.5.0"
+if (Test-Path $buildPropsPath) {
+    [xml]$propsXml = Get-Content -Path $buildPropsPath -Raw
+    $verNode = @($propsXml.Project.PropertyGroup) | ForEach-Object { $_.Version } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1
+    if (-not [string]::IsNullOrWhiteSpace($verNode)) {
+        $pkgVersion = ([string]$verNode).Trim()
+    }
+}
+$readmeTitleLine = if ($ReadOnlyCandidate.IsPresent) {
+    "SpaceMaster (SpaceSniffer Cleaner) v$pkgVersion（只读诊断候选版 / Read-Only Diagnostic Candidate） — 便携式技师工具包 (win-x64)"
+} else {
+    "SpaceMaster (SpaceSniffer Cleaner) v$pkgVersion — 便携式技师工具包 / Portable Technician Toolkit (win-x64)"
+}
+$readOnlyBannerNote = if ($ReadOnlyCandidate.IsPresent) {
+    "`r`n[只读构建声明] 本包通过 -p:ReadOnlyDiagnosticBuild=true 编译，已在执行器、界面、确认对话框与 CLI 层面硬禁用所有文件删除与系统维护操作，仅允许扫描、只读计划核对、Dry-Run 模拟与脱敏报告导出。`r`n"
+} else {
+    ""
+}
 $portableReadme = @"
-SpaceMaster (SpaceSniffer Cleaner) v2.1.0 — 便携式技师工具包 / Portable Technician Toolkit (win-x64)
+$readmeTitleLine
 ====================================================================================================
+$readOnlyBannerNote
 
 [中文]
 目录内容：
@@ -151,6 +179,16 @@ $totalFiles = (Get-ChildItem -Path $OutputDir -Recurse -File).Count
 $totalSizeMb = [Math]::Round(((Get-ChildItem -Path $OutputDir -Recurse -File | Measure-Object -Property Length -Sum).Sum / 1MB), 2)
 
 Write-Host "`nPortable bundle published successfully!" -ForegroundColor Green
+Write-Host "Version    : $pkgVersion"
 Write-Host "Location   : $OutputDir"
 Write-Host "File Count : $totalFiles"
 Write-Host "Total Size : $totalSizeMb MB"
+Write-Host "`nAssembly SHA-256 Checksums:" -ForegroundColor Cyan
+foreach ($bin in @("SpaceSnifferCleaner.exe","SpaceSnifferCleaner.dll","SpaceSnifferCleaner.Core.dll","SpaceSnifferCleaner.Cli.exe","SpaceSnifferCleaner.Cli.dll")) {
+    $binPath = Join-Path $OutputDir $bin
+    if (Test-Path $binPath) {
+        $hash = (Get-FileHash -Path $binPath -Algorithm SHA256).Hash
+        $ver = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($binPath).ProductVersion
+        Write-Host ("  {0} ({1}) : {2}" -f $bin, $ver, $hash)
+    }
+}

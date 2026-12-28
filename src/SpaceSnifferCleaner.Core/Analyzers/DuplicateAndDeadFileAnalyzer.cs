@@ -107,7 +107,8 @@ public sealed class DuplicateAndDeadFileAnalyzer
                     env.LastBootUpTimeUtc,
                     env.ProgramDataRoot,
                     isPersonal,
-                    deadCandidates);
+                    deadCandidates,
+                    snap.PhysicalFileId);
             }
         }
 
@@ -479,7 +480,8 @@ public sealed class DuplicateAndDeadFileAnalyzer
         DateTime lastBootUtc,
         string programDataRoot,
         bool isPersonal,
-        List<DeadFileCandidate> deadCandidates)
+        List<DeadFileCandidate> deadCandidates,
+        string? physicalFileId = null)
     {
         string ext = Path.GetExtension(canonicalFile);
         bool isReadOnlyAsset = ReadOnlyAssetPolicy.IsProtectedReadOnlyAssetFile(canonicalFile, length);
@@ -496,7 +498,8 @@ public sealed class DuplicateAndDeadFileAnalyzer
                 LastWriteTimeUtc: lastWriteUtc,
                 LastAccessTimeUtc: lastAccessUtc,
                 Reason: "boost_interprocess file older than OS LastBootUpTime",
-                IsDeletable: isDeletable));
+                IsDeletable: isDeletable,
+                PhysicalFileId: physicalFileId));
             return;
         }
 
@@ -508,7 +511,8 @@ public sealed class DuplicateAndDeadFileAnalyzer
                 LastWriteTimeUtc: lastWriteUtc,
                 LastAccessTimeUtc: lastAccessUtc,
                 Reason: $"Stale {ext.ToLowerInvariant()} file untouched since {lastWriteUtc:yyyy-MM-dd}",
-                IsDeletable: isDeletable));
+                IsDeletable: isDeletable,
+                PhysicalFileId: physicalFileId));
             return;
         }
 
@@ -523,7 +527,8 @@ public sealed class DuplicateAndDeadFileAnalyzer
                 LastAccessTimeUtc: lastAccessUtc,
                 Reason: $"Large orphaned {ext.ToLowerInvariant()} (>50 MB) untouched since {lastWriteUtc:yyyy-MM-dd}",
                 IsDeletable: isDeletable,
-                CategoryTag: "OrphanInstaller"));
+                CategoryTag: "OrphanInstaller",
+                PhysicalFileId: physicalFileId));
             return;
         }
 
@@ -538,7 +543,8 @@ public sealed class DuplicateAndDeadFileAnalyzer
                 Reason: isActive ? $"未完成下载分片（近期活跃，正在写入或暂停中）" : $"孤立未完成下载分片 ({ext.ToLowerInvariant()})，最后修改 {lastWriteUtc:yyyy-MM-dd}",
                 IsDeletable: false, // Read-only until technician verifies download manager state
                 IsActiveOrGrowing: isActive,
-                CategoryTag: "PartialDownload"));
+                CategoryTag: "PartialDownload",
+                PhysicalFileId: physicalFileId));
         }
     }
 
@@ -659,7 +665,7 @@ public sealed class DuplicateAndDeadFileAnalyzer
             using var sha = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
             byte[] buffer = new byte[PartialChunkBytes];
 
-            if (fileSize <= PartialChunkBytes * 2L)
+            if (fileSize <= PartialChunkBytes * 3L)
             {
                 int read;
                 while ((read = await fs.ReadAsync(buffer.AsMemory(0, buffer.Length), cancellationToken).ConfigureAwait(false)) > 0)
@@ -669,6 +675,7 @@ public sealed class DuplicateAndDeadFileAnalyzer
             }
             else
             {
+                // 3-point sample: head 64 KiB + middle 64 KiB + tail 64 KiB
                 int headRemaining = PartialChunkBytes;
                 while (headRemaining > 0)
                 {
@@ -676,6 +683,17 @@ public sealed class DuplicateAndDeadFileAnalyzer
                     if (read == 0) break;
                     sha.AppendData(buffer, 0, read);
                     headRemaining -= read;
+                }
+
+                long midOffset = Math.Max(0L, (fileSize - PartialChunkBytes) / 2L);
+                fs.Seek(midOffset, SeekOrigin.Begin);
+                int midRemaining = PartialChunkBytes;
+                while (midRemaining > 0)
+                {
+                    int read = await fs.ReadAsync(buffer.AsMemory(0, midRemaining), cancellationToken).ConfigureAwait(false);
+                    if (read == 0) break;
+                    sha.AppendData(buffer, 0, read);
+                    midRemaining -= read;
                 }
 
                 fs.Seek(-PartialChunkBytes, SeekOrigin.End);

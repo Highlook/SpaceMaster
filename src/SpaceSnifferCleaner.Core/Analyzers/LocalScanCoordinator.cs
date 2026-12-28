@@ -380,7 +380,8 @@ public sealed class LocalScanCoordinator
                 RequiresElevation: false,
                 RemoveContainerIfEmpty: false,
                 Evidence: dead.Reason,
-                StatusNote: "需人工确认（默认不勾选，建议移至回收站）"));
+                StatusNote: "需人工确认（默认不勾选，建议移至回收站）",
+                InventoryKey: !string.IsNullOrEmpty(dead.PhysicalFileId) ? $"PHY:{dead.PhysicalFileId.ToUpperInvariant()}" : null));
         }
 
         // Large unrecognized items: merge SpaceSniffer + Built-in inventory WITHOUT 50/300 truncation
@@ -623,7 +624,8 @@ public sealed class LocalScanCoordinator
                     ? $"上次清理: {dismStatus.LastCleanupDate}"
                     : "WinSxS Component Store",
                 StatusNote: note,
-                RuleId: rule.RuleId);
+                RuleId: rule.RuleId,
+                IsRebuildable: false);
         }
 
         if (rule.SpecialHandler == SpecialHandlerKind.VssShadowStorage)
@@ -659,7 +661,8 @@ public sealed class LocalScanCoordinator
                 RemoveContainerIfEmpty: false,
                 Evidence: "Windows.old 旧系统备份目录",
                 StatusNote: "将引导打开 cleanmgr.exe / 存储感知（绝不修改注册表或强制 rd /s）",
-                RuleId: rule.RuleId);
+                RuleId: rule.RuleId,
+                IsRebuildable: false);
         }
 
         if (rule.SpecialHandler == SpecialHandlerKind.RecycleBin)
@@ -694,7 +697,8 @@ public sealed class LocalScanCoordinator
                 RemoveContainerIfEmpty: false,
                 Evidence: $"仅限目标盘 {env.TargetDriveRoot} 回收站",
                 StatusNote: denied ? "部分回收站子项需管理员权限读取" : "需人工勾选确认后清空",
-                RuleId: rule.RuleId);
+                RuleId: rule.RuleId,
+                IsRebuildable: false);
         }
 
         if (string.Equals(rule.RuleId, CleanupRuleCatalog.BoostInterprocessRuleId, StringComparison.OrdinalIgnoreCase))
@@ -728,7 +732,8 @@ public sealed class LocalScanCoordinator
                 RemoveContainerIfEmpty: false,
                 Evidence: $"早于上次开机时间 {env.LastBootUpTimeUtc:yyyy-MM-dd HH:mm:ss} UTC 的遗留条目",
                 StatusNote: "已校验时间戳早于本次开机",
-                RuleId: rule.RuleId);
+                RuleId: rule.RuleId,
+                IsRebuildable: rule.IsRebuildable);
         }
 
         if (rule.Kind == TargetKind.SingleFile)
@@ -776,7 +781,8 @@ public sealed class LocalScanCoordinator
                 RemoveContainerIfEmpty: false,
                 Evidence: target.VersionEvidence ?? $"规则 {rule.RuleId}",
                 StatusNote: rule.RequiresElevation && !env.IsElevated ? "建议以管理员身份清理" : "就绪",
-                RuleId: rule.RuleId);
+                RuleId: rule.RuleId,
+                IsRebuildable: rule.IsRebuildable);
         }
 
         if (!Directory.Exists(longPath))
@@ -815,7 +821,8 @@ public sealed class LocalScanCoordinator
             StatusNote: accessDenied
                 ? "部分子目录受权限限制（可能需要管理员权限）"
                 : rule.RequiresExplicitSelection ? "需人工勾选确认" : "就绪",
-            RuleId: rule.RuleId);
+            RuleId: rule.RuleId,
+            IsRebuildable: rule.IsRebuildable);
     }
 
     private async Task<ScanCandidateItem?> EvaluateVssTargetAsync(
@@ -900,8 +907,7 @@ public sealed class LocalScanCoordinator
         bool matchedAny = false;
         foreach (Match m in VssUsedRegex.Matches(output))
         {
-            long bytes = SpaceSnifferExportParser.ParseSizeBytes(m.Groups["val"].Value);
-            if (bytes > 0)
+            if (SpaceSnifferExportParser.TryParseSizeBytes(m.Groups["val"].Value, out long bytes))
             {
                 total += bytes;
                 matchedAny = true;

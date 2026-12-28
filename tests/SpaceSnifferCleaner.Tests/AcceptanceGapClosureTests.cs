@@ -97,9 +97,12 @@ public sealed class AcceptanceGapClosureTests : IDisposable
             RiskTier.L2_SystemOrConfirm, "DeadFile", "Manual", l2File, null, 8192, false, true, true, false, false, "Old", "Confirm");
 
         ScanEnvironmentContext env = _fx.CreateEnvironment();
-        CleanupPlan plan = new CleanupPlanBuilder(new PathGuard()).BuildPlan(
+        CleanupPlan basePlan = new CleanupPlanBuilder(new PathGuard()).BuildPlan(
             env, [l1Item, l2Item], [], DeletionMode.MoveToRecycleBin, DeletionMode.MoveToRecycleBin,
             explicitHighRiskConfirmed: false);
+        CleanupPlan plan = new CleanupPlanBuilder(new PathGuard()).ApplyConfirmedPolicyToFrozenPlan(
+            basePlan, env, [l1Item, l2Item], [], DeletionMode.PermanentDelete, DeletionMode.MoveToRecycleBin,
+            explicitHighRiskConfirmed: true, permanentVerifiedRebuildableOnly: true);
 
         var recycle = new MockRecycleBinService();
         var exec = new CleanupExecutor(new PathGuard(), recycle, new MockCommandRunner());

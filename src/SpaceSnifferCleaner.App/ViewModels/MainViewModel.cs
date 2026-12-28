@@ -21,6 +21,7 @@ public sealed class MainViewModel : ObservableObject
     private readonly LocalScanCoordinator _scanCoordinator;
     private readonly CleanupExecutor _cleanupExecutor;
     private readonly IVolumeIdentityProvider _volumeProvider;
+    private readonly IPathGuard _pathGuard;
     private readonly CleanupPlanBuilder _planBuilder;
     private readonly UnifiedSelectionStore _selectionStore = new();
     private readonly string? _initialDriveArg;
@@ -32,6 +33,8 @@ public sealed class MainViewModel : ObservableObject
     private ScanReport? _lastScanReport;
     private CleanupAuditReport? _lastAuditReport;
     private CleanupPlan? _lastReadOnlyPlan;
+    private long _selectionRevision;
+    private bool _isBuildingPlan;
     private bool _suppressSelectionRecalc;
 
     private DriveOption? _selectedDrive;
@@ -67,6 +70,8 @@ public sealed class MainViewModel : ObservableObject
     private string _hiddenSelectedHint = string.Empty;
     private string _auditSummaryText = string.Empty;
     private string _auditFilterStatus = "全部";
+    private string _auditRecoveryGuidance = string.Empty;
+    private bool _hasAuditRecoveryWarnings;
     private int _selectedTabIndex;
     private CandidateRowViewModel? _selectedDetailCandidate;
     private string _detailExplanationText = string.Empty;
@@ -94,20 +99,25 @@ public sealed class MainViewModel : ObservableObject
         CleanupExecutor? cleanupExecutor = null,
         IVolumeIdentityProvider? volumeProvider = null,
         bool autoRefreshDrives = true,
-        string? auditOutputDirectory = null)
+        string? auditOutputDirectory = null,
+        bool? readOnlyDiagnosticMode = null)
     {
         _initialDriveArg = initialDriveArg;
         _auditOutputDirectory = auditOutputDirectory;
+        IsReadOnlyDiagnosticBuild = readOnlyDiagnosticMode ?? ProductBuildPolicy.IsReadOnlyDiagnosticBuild;
         _spaceSnifferRunner = spaceSnifferRunner ?? new SpaceSnifferRunner();
         _volumeProvider = volumeProvider ?? new WindowsVolumeIdentityProvider();
         _scanCoordinator = scanCoordinator ?? new LocalScanCoordinator(_spaceSnifferRunner, volumeIdentityProvider: _volumeProvider);
-        _cleanupExecutor = cleanupExecutor ?? new CleanupExecutor();
-        _planBuilder = new CleanupPlanBuilder(new PathGuard());
+        _cleanupExecutor = cleanupExecutor ?? new CleanupExecutor(enforceReadOnlyDiagnosticMode: IsReadOnlyDiagnosticBuild);
+        _pathGuard = new PathGuard();
+        _planBuilder = new CleanupPlanBuilder(_pathGuard);
 
         IsElevated = ElevationHelper.IsProcessElevated();
-        string rawVer = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.0.0";
+        string rawVer = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.5.0";
         AppVersion = $"v{rawVer}";
-        WindowTitle = $"SpaceSniffer Cleaner {AppVersion} — 技师级磁盘深度诊断与安全清理";
+        WindowTitle = IsReadOnlyDiagnosticBuild
+            ? $"SpaceSniffer Cleaner {AppVersion}（只读诊断版） — 技师级磁盘深度诊断与报告"
+            : $"SpaceSniffer Cleaner {AppVersion} — 技师级磁盘深度诊断与安全清理";
 
         RefreshDrivesCommand = new RelayCommand(RefreshDrives, () => !IsBusy);
         QuickScanCommand = new RelayCommand(() => _ = StartScanAsync(ScanProfileKind.Quick), () => !IsBusy && SelectedDrive != null);
@@ -124,7 +134,7 @@ public sealed class MainViewModel : ObservableObject
 
         ReviewPlanCommand = new RelayCommand(() => _ = OpenReadOnlyPlanReviewAsync(), () => CanSubmitPlan);
         DryRunPreviewCommand = new RelayCommand(() => _ = OpenReadOnlyPlanReviewAsync(), () => CanSubmitPlan);
-        ExecuteCleanupCommand = new RelayCommand(() => _ = ExecuteAfterConfirmationAsync(), () => CanSubmitPlan);
+        ExecuteCleanupCommand = new RelayCommand(() => _ = ExecuteAfterConfirmationAsync(), () => !IsReadOnlyDiagnosticBuild && CanSubmitPlan);
 
         ExcludeItemCommand = new RelayCommand(p => ExcludePath((p as CandidateRowViewModel)?.Item.TargetPath ?? (p as string)), p => !string.IsNullOrWhiteSpace((p as CandidateRowViewModel)?.Item.TargetPath ?? (p as string)));
         ExcludeParentDirCommand = new RelayCommand(p => ExcludeParentDirectory((p as CandidateRowViewModel)?.Item.TargetPath ?? (p as string)), p => !string.IsNullOrWhiteSpace((p as CandidateRowViewModel)?.Item.TargetPath ?? (p as string)));
@@ -194,10 +204,13 @@ public sealed class MainViewModel : ObservableObject
     public ObservableCollection<string> ExcludedPathsList { get; } = [];
     public ObservableCollection<ExternalToolRowViewModel> ExternalTools { get; } = [];
     public ObservableCollection<CleanupExecutionItemResult> AuditItemResults { get; } = [];
+    public ObservableCollection<AuditItemRowViewModel> AuditItemDisplayRows { get; } = [];
+    public IReadOnlyList<string> AuditFilterOptions { get; } = ["全部", "已处理", "跳过/失败", "安全拦截", "未开始", "需人工恢复"];
     public ObservableCollection<AuditHistoryEntry> AuditHistory { get; } = [];
 
     public string AppVersion { get; }
     public string WindowTitle { get; }
+    public bool IsReadOnlyDiagnosticBuild { get; }
     public bool IsElevated { get; }
     public string ElevationBadgeText => IsElevated ? "管理员权限" : "标准用户";
     public string ElevationBadgeBackground => IsElevated ? "#DCFCE7" : "#FEF3C7";
@@ -494,6 +507,18 @@ public sealed class MainViewModel : ObservableObject
         private set => SetProperty(ref _auditSummaryText, value);
     }
 
+    public string AuditRecoveryGuidance
+    {
+        get => _auditRecoveryGuidance;
+        private set => SetProperty(ref _auditRecoveryGuidance, value);
+    }
+
+    public bool HasAuditRecoveryWarnings
+    {
+        get => _hasAuditRecoveryWarnings;
+        private set => SetProperty(ref _hasAuditRecoveryWarnings, value);
+    }
+
     public string AuditFilterStatus
     {
         get => _auditFilterStatus;
@@ -643,12 +668,21 @@ public sealed class MainViewModel : ObservableObject
         _selectionStore.Invalidate(reason);
         _lastScanReport = null;
         _lastScanEnvironment = null;
-        _lastReadOnlyPlan = null;
+        BumpSelectionRevision(invalidatePlan: true);
         _hasActiveScanMismatch = true;
         ClearAllResultCollections();
         SessionBannerText = reason;
         StatusMessage = reason;
         NotifyReportStateChanged();
+    }
+
+    private void BumpSelectionRevision(bool invalidatePlan)
+    {
+        Interlocked.Increment(ref _selectionRevision);
+        if (invalidatePlan)
+        {
+            _lastReadOnlyPlan = null;
+        }
     }
 
     public async Task StartScanAsync(ScanProfileKind profileKind = ScanProfileKind.Deep)
@@ -822,12 +856,14 @@ public sealed class MainViewModel : ObservableObject
                 .ToArray();
 
             _selectionStore.BindSession(session, allCandidates, report.DuplicateGroups);
+            BumpSelectionRevision(invalidatePlan: true);
 
             foreach (ScanCandidateItem item in report.CleanupCandidates)
             {
                 bool selected = _selectionStore.IsSelected(item);
                 bool excluded = _selectionStore.IsExcluded(item.TargetPath);
-                var row = new CandidateRowViewModel(item, OnCandidateSelectionRequested, selected, excluded);
+                bool retained = _selectionStore.IsRetainedCandidate(item);
+                var row = new CandidateRowViewModel(item, OnCandidateSelectionRequested, selected, excluded, retained);
                 CleanupCandidates.Add(row);
 
                 if (item.Tier == RiskTier.L1_SafeCleanup && !item.RequiresExplicitSelection)
@@ -839,7 +875,8 @@ public sealed class MainViewModel : ObservableObject
             foreach (ScanCandidateItem item in report.LargeSuspiciousItems)
             {
                 var row = new CandidateRowViewModel(item, OnCandidateSelectionRequested,
-                    _selectionStore.IsSelected(item), _selectionStore.IsExcluded(item.TargetPath));
+                    _selectionStore.IsSelected(item), _selectionStore.IsExcluded(item.TargetPath),
+                    _selectionStore.IsRetainedCandidate(item));
                 LargeSuspiciousItems.Add(row);
                 _allLargeAndIndexedCandidates.Add(row);
             }
@@ -847,7 +884,8 @@ public sealed class MainViewModel : ObservableObject
             foreach (ScanCandidateItem item in report.UnknownPlugins)
             {
                 var row = new CandidateRowViewModel(item, OnCandidateSelectionRequested,
-                    _selectionStore.IsSelected(item), _selectionStore.IsExcluded(item.TargetPath));
+                    _selectionStore.IsSelected(item), _selectionStore.IsExcluded(item.TargetPath),
+                    _selectionStore.IsRetainedCandidate(item));
                 UnknownPlugins.Add(row);
                 _allReviewRows.Add(row);
             }
@@ -885,10 +923,16 @@ public sealed class MainViewModel : ObservableObject
                 for (int i = 0; i < grp.Files.Count; i++)
                 {
                     DuplicateFileEntry file = grp.Files[i];
-                    bool isPrimary = i == 0;
+                    bool isPrimary = _selectionStore.IsRetainedPath(file.FullPath)
+                        ? string.Equals(ProtectedPathCatalog.CanonicalizePath(_selectionStore.GetRetainedPathForGroup(grp.Sha256) ?? string.Empty),
+                            ProtectedPathCatalog.CanonicalizePath(file.FullPath), StringComparison.OrdinalIgnoreCase)
+                        : i == 0;
+                    string? nonDeletableReason = EvaluateDuplicateNonDeletableReason(file, grp.FileSizeBytes, report.InstalledSoftware);
                     var dupRow = new DuplicateRowViewModel(
                         shortHash, grp.Sha256, grp.FileSizeBytes, grp.WastedBytes, file, isPrimary,
-                        OnEntitySelectionRequestedByPath);
+                        OnEntitySelectionRequestedByPath,
+                        nonDeletableReason);
+                    dupRow.IsHardLinkAliasOfRetained = _selectionStore.IsHardLinkAliasOfRetained(file.FullPath);
                     _allDuplicateRows.Add(dupRow);
                     DuplicateEntries.Add(dupRow);
                 }
@@ -1064,8 +1108,17 @@ public sealed class MainViewModel : ObservableObject
     private bool OnCandidateSelectionRequested(CandidateRowViewModel row, bool selected)
     {
         if (_suppressSelectionRecalc) return true;
+        if (_isBuildingPlan)
+        {
+            StatusMessage = "正在核对计划，请先取消核对或等待完成后再修改勾选。";
+            return false;
+        }
         bool ok = _selectionStore.TrySetSelected(row.Item, selected, out string? reason);
-        if (!ok && reason != null)
+        if (ok)
+        {
+            BumpSelectionRevision(invalidatePlan: true);
+        }
+        else if (reason != null)
         {
             StatusMessage = reason switch
             {
@@ -1083,12 +1136,22 @@ public sealed class MainViewModel : ObservableObject
     private bool OnEntitySelectionRequestedByPath(string path, bool selected)
     {
         if (_suppressSelectionRecalc) return true;
+        if (_isBuildingPlan)
+        {
+            StatusMessage = "正在核对计划，请先取消核对或等待完成后再修改勾选。";
+            return false;
+        }
         bool ok = _selectionStore.TrySetEntitySelectedByPath(path, selected, out string? reason);
-        if (!ok && reason != null)
+        if (ok)
+        {
+            BumpSelectionRevision(invalidatePlan: true);
+        }
+        else if (reason != null)
         {
             StatusMessage = reason switch
             {
                 "RetainedDuplicateCopy" or "MustRetainAtLeastOneCopy" => "重复组至少必须保留一份可用副本。",
+                "HardLinkAlias" => "该项与保留副本指向同一物理文件（硬链接别名），不可清理。",
                 "ExcludedByUser" => "该项已被排除。",
                 _ => "无法选中此项。"
             };
@@ -1096,6 +1159,42 @@ public sealed class MainViewModel : ObservableObject
 
         SyncAllViewsAndRecalculate();
         return ok;
+    }
+
+    private string? EvaluateDuplicateNonDeletableReason(
+        DuplicateFileEntry file,
+        long fileSizeBytes,
+        IReadOnlyList<InstalledSoftwareEntry> installedApps)
+    {
+        if (file.IsInProtectedPersonalPath)
+        {
+            return "个人目录受保护";
+        }
+
+        if (ReadOnlyAssetPolicy.IsProtectedReadOnlyAssetFile(file.FullPath, fileSizeBytes))
+        {
+            return "只读资产（仅查看）";
+        }
+
+        ScanEnvironmentContext? env = GetEffectiveScanEnvironment();
+        if (env != null)
+        {
+            if (ProtectedPathCatalog.IsPersonalPath(file.FullPath, env))
+            {
+                return "个人目录受保护";
+            }
+
+            PathGuardResult guard = _pathGuard.EvaluateTarget(
+                new PathGuardRequest(file.FullPath, TargetOrigin.ManualHeuristicCandidate, null, ExplicitUserConfirmed: true),
+                installedApps,
+                env);
+            if (guard.Decision != PathGuardDecision.Allowed)
+            {
+                return "安全护栏受保护（仅查看）";
+            }
+        }
+
+        return null;
     }
 
     private void SyncAllViewsAndRecalculate()
@@ -1107,19 +1206,27 @@ public sealed class MainViewModel : ObservableObject
             foreach (CandidateRowViewModel row in CleanupCandidates.Concat(LargeSuspiciousItems).Concat(UnknownPlugins))
             {
                 row.IsExcluded = _selectionStore.IsExcluded(row.Item.TargetPath);
+                row.IsRetainedDuplicateCopy = _selectionStore.IsRetainedCandidate(row.Item);
                 row.SetSelectedDirect(_selectionStore.IsSelected(row.Item));
             }
 
-            foreach (DuplicateRowViewModel dup in DuplicateEntries)
+            foreach (DuplicateRowViewModel dup in _allDuplicateRows)
             {
-                string key = UnifiedSelectionStore.ResolveEntityKey(dup.Entry.FullPath, dup.Entry.PhysicalFileId);
-                dup.SetSelectedWithoutSync(_selectionStore.IsEntitySelected(key));
+                string? groupRetained = _selectionStore.GetRetainedPathForGroup(dup.FullSha256);
+                string normPath = ProtectedPathCatalog.CanonicalizePath(dup.Entry.FullPath);
+                bool isRetained = !string.IsNullOrEmpty(groupRetained) &&
+                                  string.Equals(ProtectedPathCatalog.CanonicalizePath(groupRetained), normPath, StringComparison.OrdinalIgnoreCase);
+                dup.SetRetained(isRetained);
+                dup.IsHardLinkAliasOfRetained = _selectionStore.IsHardLinkAliasOfRetained(dup.Entry.FullPath);
+                dup.IsExcluded = _selectionStore.IsExcluded(dup.Entry.FullPath);
+                dup.SetSelectedWithoutSync(_selectionStore.IsSelectedByPath(dup.Entry.FullPath));
             }
 
-            foreach (DeadFileRowViewModel dead in DeadFileEntries)
+            foreach (DeadFileRowViewModel dead in _allDeadFileRows)
             {
-                string key = UnifiedSelectionStore.ResolveEntityKey(dead.Candidate.FullPath, null);
-                dead.SetSelectedWithoutSync(_selectionStore.IsEntitySelected(key));
+                dead.IsExcluded = _selectionStore.IsExcluded(dead.Candidate.FullPath);
+                dead.IsRetainedDuplicateCopy = _selectionStore.IsRetainedPath(dead.Candidate.FullPath);
+                dead.SetSelectedWithoutSync(_selectionStore.IsSelectedByPath(dead.Candidate.FullPath));
             }
 
             SelectedRows.Clear();
@@ -1148,13 +1255,20 @@ public sealed class MainViewModel : ObservableObject
     {
         IReadOnlyList<ScanCandidateItem> uniqueSelected = GetUniqueSelectedCandidates();
         long uniqueBytes = _selectionStore.ComputeSummary(GetAllKnownCandidateItems()).UniqueLogicalBytes;
-        int confirmCount = uniqueSelected.Count(c => c.RequiresExplicitSelection);
-        long recycleEst = uniqueSelected.Where(c => c.SpecialHandler == SpecialHandlerKind.None).Sum(c => Math.Max(0L, c.EstimatedBytes));
-        // Default mode is MoveToRecycleBin so immediate release estimate is 0 until user explicitly opts into permanent delete
-        long immediateEst = 0L;
+        int confirmCount = uniqueSelected.Count(c => c.RequiresExplicitSelection || c.SpecialHandler != SpecialHandlerKind.None);
 
-        SelectedSummaryText =
-            $"{SelectedDrive?.DriveLetter ?? "-"}: 已选 {uniqueSelected.Count} 项（唯一量 {AuditReportWriter.FormatBytes(uniqueBytes)}）· 待确认 {confirmCount} · 拟回收 {AuditReportWriter.FormatBytes(recycleEst)} · 预计立即释放 {AuditReportWriter.FormatBytes(immediateEst)}";
+        if (_lastReadOnlyPlan != null &&
+            _lastReadOnlyPlan.IsValid &&
+            _lastReadOnlyPlan.SelectionRevision == Volatile.Read(ref _selectionRevision))
+        {
+            SelectedSummaryText =
+                $"{SelectedDrive?.DriveLetter ?? "-"}: 已选 {uniqueSelected.Count} 项（已核对唯一量 {AuditReportWriter.FormatBytes(_lastReadOnlyPlan.RawSelectedUniqueBytes)}）· 待确认 {_lastReadOnlyPlan.PendingConfirmationCount} · 拟移入回收站 {AuditReportWriter.FormatBytes(_lastReadOnlyPlan.PlannedRecycleBytes)} · 预计立即释放 {AuditReportWriter.FormatBytes(_lastReadOnlyPlan.PlannedImmediateReleaseBytes)}";
+        }
+        else
+        {
+            SelectedSummaryText =
+                $"{SelectedDrive?.DriveLetter ?? "-"}: 已选 {uniqueSelected.Count} 项（待去重估算 {AuditReportWriter.FormatBytes(uniqueBytes)}）· 待确认 {confirmCount} · 核对后确定拟回收与立即释放量";
+        }
 
         int visibleSelected = RecommendedRows.Concat(ReviewRows).Count(r => r.IsSelected);
         int hidden = Math.Max(0, uniqueSelected.Count - visibleSelected);
@@ -1169,14 +1283,26 @@ public sealed class MainViewModel : ObservableObject
 
     public void SelectRecommendedOnly()
     {
+        if (_isBuildingPlan)
+        {
+            StatusMessage = "正在核对计划，请先取消核对或等待完成后再修改勾选。";
+            return;
+        }
         _selectionStore.SelectRecommendedOnly(GetAllKnownCandidateItems());
+        BumpSelectionRevision(invalidatePlan: true);
         SyncAllViewsAndRecalculate();
         StatusMessage = "已切换为「仅选推荐」（已移除旧的手动/需确认勾选）。";
     }
 
     public void AppendRecommended()
     {
+        if (_isBuildingPlan)
+        {
+            StatusMessage = "正在核对计划，请先取消核对或等待完成后再修改勾选。";
+            return;
+        }
         _selectionStore.AppendRecommended(GetAllKnownCandidateItems());
+        BumpSelectionRevision(invalidatePlan: true);
         SyncAllViewsAndRecalculate();
         StatusMessage = "已追加推荐项。";
     }
@@ -1185,7 +1311,13 @@ public sealed class MainViewModel : ObservableObject
 
     public void DeselectAll()
     {
+        if (_isBuildingPlan)
+        {
+            StatusMessage = "正在核对计划，请先取消核对或等待完成后再修改勾选。";
+            return;
+        }
         _selectionStore.DeselectAll();
+        BumpSelectionRevision(invalidatePlan: true);
         SyncAllViewsAndRecalculate();
         StatusMessage = "已全局取消所有勾选。";
     }
@@ -1195,7 +1327,7 @@ public sealed class MainViewModel : ObservableObject
         if (string.IsNullOrWhiteSpace(path)) return;
         _selectionStore.AddExclusion(path);
         // B02: Exclusion change invalidates any cached read-only plan immediately
-        _lastReadOnlyPlan = null;
+        BumpSelectionRevision(invalidatePlan: true);
         if (_lastScanEnvironment != null)
         {
             _lastScanEnvironment = _lastScanEnvironment with { ExcludedPaths = _selectionStore.ExcludedPaths.ToArray() };
@@ -1219,7 +1351,7 @@ public sealed class MainViewModel : ObservableObject
     {
         if (string.IsNullOrWhiteSpace(path)) return;
         _selectionStore.RemoveExclusion(path);
-        _lastReadOnlyPlan = null;
+        BumpSelectionRevision(invalidatePlan: true);
         if (_lastScanEnvironment != null)
         {
             _lastScanEnvironment = _lastScanEnvironment with { ExcludedPaths = _selectionStore.ExcludedPaths.ToArray() };
@@ -1319,25 +1451,78 @@ public sealed class MainViewModel : ObservableObject
     public async Task OpenReadOnlyPlanReviewAsync()
     {
         ScanEnvironmentContext? effectiveEnv = GetEffectiveScanEnvironment();
-        if (!CanSubmitPlan || effectiveEnv == null || _lastScanReport == null || SelectedDrive == null)
+        if (!CanSubmitPlan || _isBuildingPlan || effectiveEnv == null || _lastScanReport == null || SelectedDrive == null)
         {
             return;
         }
 
-        IReadOnlyList<ScanCandidateItem> selected = GetUniqueSelectedCandidates();
-        CleanupPlan plan = await Task.Run(() => _planBuilder.BuildPlan(
-            env: effectiveEnv,
-            selectedItems: selected,
-            installedApps: _lastScanReport.InstalledSoftware,
-            l1DeletionMode: DeletionMode.MoveToRecycleBin,
-            l2DeletionMode: DeletionMode.MoveToRecycleBin,
-            explicitHighRiskConfirmed: false,
-            session: _lastScanReport.Session,
-            activeTargetDriveRoot: SelectedDrive.DriveRoot,
-            activeVolumeId: SelectedDrive.VolumeId,
-            duplicateGroups: _lastScanReport.DuplicateGroups));
+        long capturedRev = Volatile.Read(ref _selectionRevision);
+        ScanCandidateItem[] snapshotSelected = GetUniqueSelectedCandidates().ToArray();
+        IReadOnlyDictionary<string, string> snapshotRetained = _selectionStore.GetRetainedCopyMap();
+        string capturedDriveRoot = SelectedDrive.DriveRoot;
+        string capturedVolumeId = SelectedDrive.VolumeId;
+        ScanReport capturedReport = _lastScanReport;
+
+        _operationCts?.Dispose();
+        _operationCts = new CancellationTokenSource();
+        CancellationToken ct = _operationCts.Token;
+
+        _isBuildingPlan = true;
+        IsBusy = true;
+        IsProgressIndeterminate = true;
+        StatusMessage = "正在核对并冻结执行计划...";
+
+        CleanupPlan plan;
+        try
+        {
+            plan = await Task.Run(() => _planBuilder.BuildPlan(
+                env: effectiveEnv,
+                selectedItems: snapshotSelected,
+                installedApps: capturedReport.InstalledSoftware,
+                l1DeletionMode: DeletionMode.MoveToRecycleBin,
+                l2DeletionMode: DeletionMode.MoveToRecycleBin,
+                explicitHighRiskConfirmed: false,
+                session: capturedReport.Session,
+                activeTargetDriveRoot: capturedDriveRoot,
+                activeVolumeId: capturedVolumeId,
+                duplicateGroups: capturedReport.DuplicateGroups,
+                cancellationToken: ct,
+                retainedCopyOverrides: snapshotRetained,
+                selectionRevision: capturedRev), ct);
+        }
+        catch (OperationCanceledException)
+        {
+            StatusMessage = "已取消计划核对。";
+            return;
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = $"核对计划失败：{ex.Message}";
+            NotifyErrorCallback?.Invoke("核对计划失败", ex.Message);
+            return;
+        }
+        finally
+        {
+            _isBuildingPlan = false;
+            IsBusy = false;
+            IsProgressIndeterminate = false;
+            RaiseCommandStates();
+        }
+
+        // Discard stale plan if selection/exclusion/drive/report changed during async build
+        if (Volatile.Read(ref _selectionRevision) != capturedRev ||
+            !ReferenceEquals(_lastScanReport, capturedReport) ||
+            SelectedDrive == null ||
+            !string.Equals(SelectedDrive.DriveRoot, capturedDriveRoot, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(SelectedDrive.VolumeId, capturedVolumeId, StringComparison.OrdinalIgnoreCase))
+        {
+            _lastReadOnlyPlan = null;
+            StatusMessage = "选择已改变，请重新核对。";
+            return;
+        }
 
         _lastReadOnlyPlan = plan;
+        RecalculateSelectedSummary();
 
         if (!plan.IsValid)
         {
@@ -1346,29 +1531,35 @@ public sealed class MainViewModel : ObservableObject
             return;
         }
 
-        // P1-05: Strict read-only preview model (cannot toggle into live delete inside preview!)
+        // P1-05: Strict read-only preview model built strictly from the frozen snapshot matching plan.Items!
         var reviewModel = new ConfirmationDialogModel
         {
             TargetDriveRoot = plan.TargetDriveRoot,
             VolumeLabel = SelectedDrive.VolumeLabel,
-            ScanTimestampUtc = _lastScanReport.TimestampUtc,
-            SelectedCount = selected.Count,
+            ScanTimestampUtc = capturedReport.TimestampUtc,
+            SelectedCount = snapshotSelected.Length,
             EstimatedReclaimBytes = plan.ExecutableUniqueBytes,
-            HighRiskItems = selected.Where(c => c.RequiresExplicitSelection).ToArray(),
-            ElevationRequiredItems = selected.Where(c => c.RequiresElevation).ToArray(),
+            HighRiskItems = snapshotSelected.Where(c => c.RequiresExplicitSelection || c.SpecialHandler != SpecialHandlerKind.None).ToArray(),
+            ElevationRequiredItems = snapshotSelected.Where(c => c.RequiresElevation).ToArray(),
             IsProcessElevated = IsElevated,
             IsReadOnlyReview = true,
+            IsReadOnlyDiagnosticBuild = IsReadOnlyDiagnosticBuild,
             IsDryRun = true,
             Plan = plan,
+            PreviewPolicyPlan = CreatePolicyPreviewCallback(plan, snapshotSelected),
             L1DeletionMode = DeletionMode.MoveToRecycleBin,
             L2DeletionMode = DeletionMode.MoveToRecycleBin
         };
 
         ConfirmationDialogModel? res = ConfirmCleanupCallback?.Invoke(reviewModel);
-        if (res?.ProceedsToExecution == true)
+        if (res?.ProceedsToExecution == true && !IsReadOnlyDiagnosticBuild)
         {
-            // B01: Pass the exact reviewed frozen plan forward — NEVER re-enumerate directories on confirm!
-            await ExecuteAfterConfirmationAsync(plan);
+            // B01: Pass the exact reviewed frozen plan + selection snapshot + revision forward!
+            await ExecuteAfterConfirmationAsync(plan, snapshotSelected, snapshotRetained, capturedRev);
+        }
+        else if (res?.ProceedsToExecution == true && IsReadOnlyDiagnosticBuild)
+        {
+            StatusMessage = "当前为只读诊断候选版，已阻断实际执行（仅支持只读核对与导出报告）。";
         }
         else
         {
@@ -1376,27 +1567,115 @@ public sealed class MainViewModel : ObservableObject
         }
     }
 
-    public async Task ExecuteAfterConfirmationAsync(CleanupPlan? reviewedFrozenPlan = null)
+    public async Task ExecuteAfterConfirmationAsync(
+        CleanupPlan? reviewedFrozenPlan = null,
+        IReadOnlyList<ScanCandidateItem>? reviewedSelectedSnapshot = null,
+        IReadOnlyDictionary<string, string>? reviewedRetainedSnapshot = null,
+        long? reviewedSelectionRevision = null)
     {
         ScanEnvironmentContext? effectiveEnv = GetEffectiveScanEnvironment();
-        if (!CanSubmitPlan || effectiveEnv == null || _lastScanReport == null || SelectedDrive == null)
+        if (IsReadOnlyDiagnosticBuild)
+        {
+            StatusMessage = "当前为只读诊断候选版，已硬性阻断实际清理与系统维护操作。";
+            NotifyInfoCallback?.Invoke("只读诊断版", StatusMessage);
+            return;
+        }
+        if (!CanSubmitPlan || _isBuildingPlan || effectiveEnv == null || _lastScanReport == null || SelectedDrive == null)
         {
             return;
         }
 
-        IReadOnlyList<ScanCandidateItem> selected = GetUniqueSelectedCandidates();
-        // B01: Use the reviewed frozen plan when available; otherwise freeze BEFORE confirmation dialog is shown
-        CleanupPlan frozenBasePlan = reviewedFrozenPlan ?? _planBuilder.BuildPlan(
-            env: effectiveEnv,
-            selectedItems: selected,
-            installedApps: _lastScanReport.InstalledSoftware,
-            l1DeletionMode: DeletionMode.MoveToRecycleBin,
-            l2DeletionMode: DeletionMode.MoveToRecycleBin,
-            explicitHighRiskConfirmed: false,
-            session: _lastScanReport.Session,
-            activeTargetDriveRoot: SelectedDrive.DriveRoot,
-            activeVolumeId: SelectedDrive.VolumeId,
-            duplicateGroups: _lastScanReport.DuplicateGroups);
+        long currentRev = Volatile.Read(ref _selectionRevision);
+        if (reviewedFrozenPlan != null)
+        {
+            if ((reviewedSelectionRevision.HasValue && reviewedSelectionRevision.Value != currentRev) ||
+                reviewedFrozenPlan.SelectionRevision != currentRev)
+            {
+                _lastReadOnlyPlan = null;
+                StatusMessage = "选择已改变，请重新核对。";
+                return;
+            }
+        }
+
+        IReadOnlyList<ScanCandidateItem> boundSelected;
+        IReadOnlyDictionary<string, string> boundRetained;
+        CleanupPlan frozenBasePlan;
+        long boundRev;
+        ScanReport capturedReport = _lastScanReport;
+        string capturedDriveRoot = SelectedDrive.DriveRoot;
+        string capturedVolumeId = SelectedDrive.VolumeId;
+
+        if (reviewedFrozenPlan != null)
+        {
+            boundSelected = reviewedSelectedSnapshot ?? GetUniqueSelectedCandidates().ToArray();
+            boundRetained = reviewedRetainedSnapshot ?? _selectionStore.GetRetainedCopyMap();
+            frozenBasePlan = reviewedFrozenPlan;
+            boundRev = reviewedSelectionRevision ?? reviewedFrozenPlan.SelectionRevision;
+
+            var planItemIds = frozenBasePlan.Items.Select(i => i.ItemId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var selectedIds = boundSelected.Select(i => i.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            if (boundSelected.Count != frozenBasePlan.Items.Count || !planItemIds.SetEquals(selectedIds))
+            {
+                _lastReadOnlyPlan = null;
+                StatusMessage = "选择已改变，请重新核对。";
+                return;
+            }
+        }
+        else
+        {
+            boundRev = currentRev;
+            boundSelected = GetUniqueSelectedCandidates().ToArray();
+            boundRetained = _selectionStore.GetRetainedCopyMap();
+
+            _operationCts?.Dispose();
+            _operationCts = new CancellationTokenSource();
+            CancellationToken buildCt = _operationCts.Token;
+
+            _isBuildingPlan = true;
+            IsBusy = true;
+            IsProgressIndeterminate = true;
+            StatusMessage = "正在核对并冻结执行计划...";
+
+            try
+            {
+                frozenBasePlan = await Task.Run(() => _planBuilder.BuildPlan(
+                    env: effectiveEnv,
+                    selectedItems: boundSelected,
+                    installedApps: capturedReport.InstalledSoftware,
+                    l1DeletionMode: DeletionMode.MoveToRecycleBin,
+                    l2DeletionMode: DeletionMode.MoveToRecycleBin,
+                    explicitHighRiskConfirmed: false,
+                    session: capturedReport.Session,
+                    activeTargetDriveRoot: capturedDriveRoot,
+                    activeVolumeId: capturedVolumeId,
+                    duplicateGroups: capturedReport.DuplicateGroups,
+                    cancellationToken: buildCt,
+                    retainedCopyOverrides: boundRetained,
+                    selectionRevision: boundRev), buildCt);
+            }
+            catch (OperationCanceledException)
+            {
+                StatusMessage = "已取消计划核对。";
+                return;
+            }
+            finally
+            {
+                _isBuildingPlan = false;
+                IsBusy = false;
+                IsProgressIndeterminate = false;
+                RaiseCommandStates();
+            }
+
+            if (Volatile.Read(ref _selectionRevision) != boundRev ||
+                !ReferenceEquals(_lastScanReport, capturedReport) ||
+                SelectedDrive == null ||
+                !string.Equals(SelectedDrive.DriveRoot, capturedDriveRoot, StringComparison.OrdinalIgnoreCase))
+            {
+                _lastReadOnlyPlan = null;
+                StatusMessage = "选择已改变，请重新核对。";
+                return;
+            }
+        }
 
         if (!frozenBasePlan.IsValid)
         {
@@ -1408,15 +1687,17 @@ public sealed class MainViewModel : ObservableObject
         {
             TargetDriveRoot = frozenBasePlan.TargetDriveRoot,
             VolumeLabel = SelectedDrive.VolumeLabel,
-            ScanTimestampUtc = _lastScanReport.TimestampUtc,
-            SelectedCount = selected.Count,
+            ScanTimestampUtc = capturedReport.TimestampUtc,
+            SelectedCount = boundSelected.Count,
             EstimatedReclaimBytes = frozenBasePlan.ExecutableUniqueBytes,
-            HighRiskItems = selected.Where(c => c.RequiresExplicitSelection).ToArray(),
-            ElevationRequiredItems = selected.Where(c => c.RequiresElevation).ToArray(),
+            HighRiskItems = boundSelected.Where(c => c.RequiresExplicitSelection || c.SpecialHandler != SpecialHandlerKind.None).ToArray(),
+            ElevationRequiredItems = boundSelected.Where(c => c.RequiresElevation).ToArray(),
             IsProcessElevated = IsElevated,
             IsReadOnlyReview = false,
+            IsReadOnlyDiagnosticBuild = IsReadOnlyDiagnosticBuild,
             IsDryRun = false,
             Plan = frozenBasePlan,
+            PreviewPolicyPlan = CreatePolicyPreviewCallback(frozenBasePlan, boundSelected),
             L1DeletionMode = DeletionMode.MoveToRecycleBin,
             L2DeletionMode = DeletionMode.MoveToRecycleBin,
             AllowPermanentFallbackForLongPaths = false,
@@ -1431,6 +1712,16 @@ public sealed class MainViewModel : ObservableObject
             return;
         }
 
+        if (Volatile.Read(ref _selectionRevision) != boundRev ||
+            !ReferenceEquals(_lastScanReport, capturedReport) ||
+            SelectedDrive == null ||
+            !string.Equals(SelectedDrive.DriveRoot, capturedDriveRoot, StringComparison.OrdinalIgnoreCase))
+        {
+            _lastReadOnlyPlan = null;
+            StatusMessage = "确认期间选择已改变，已中止执行，请重新核对。";
+            return;
+        }
+
         // B01 + B02 + Risk 2: Apply confirmed policy & LATEST exclusions ONLY to frozen manifest (NEVER re-expands directories!)
         ScanEnvironmentContext latestEnv = GetEffectiveScanEnvironment()!;
         bool permVerifiedOnly = confirmed.ExplicitPermanentVerifiedCacheConfirmed;
@@ -1440,13 +1731,14 @@ public sealed class MainViewModel : ObservableObject
         CleanupPlan finalApprovedPlan = _planBuilder.ApplyConfirmedPolicyToFrozenPlan(
             frozenPlan: frozenBasePlan,
             latestEnv: latestEnv,
-            selectedItems: selected,
-            installedApps: _lastScanReport.InstalledSoftware,
+            selectedItems: boundSelected,
+            installedApps: capturedReport.InstalledSoftware,
             l1Mode: effectiveL1,
             l2Mode: effectiveL2,
             explicitHighRiskConfirmed: confirmed.ExplicitHighRiskConfirmed,
             permanentVerifiedRebuildableOnly: permVerifiedOnly,
-            duplicateGroups: _lastScanReport.DuplicateGroups);
+            duplicateGroups: capturedReport.DuplicateGroups,
+            allowPermanentFallbackForLongPaths: confirmed.AllowPermanentFallbackForLongPaths);
 
         if (!finalApprovedPlan.IsValid)
         {
@@ -1467,21 +1759,21 @@ public sealed class MainViewModel : ObservableObject
         {
             var execRequest = new CleanupExecutionRequest(
                 Environment: latestEnv,
-                SelectedItems: selected,
-                InstalledSoftware: _lastScanReport.InstalledSoftware,
+                SelectedItems: boundSelected,
+                InstalledSoftware: capturedReport.InstalledSoftware,
                 L1DeletionMode: effectiveL1,
                 L2DeletionMode: effectiveL2,
                 AllowPermanentFallbackForLongPaths: confirmed.AllowPermanentFallbackForLongPaths,
                 ExplicitHighRiskConfirmed: confirmed.ExplicitHighRiskConfirmed,
                 IsDryRun: confirmed.IsDryRun,
                 AuditOutputDirectory: _auditOutputDirectory,
-                Session: _lastScanReport.Session,
-                ActiveTargetDriveRoot: SelectedDrive.DriveRoot,
-                ActiveVolumeId: SelectedDrive.VolumeId,
+                Session: capturedReport.Session,
+                ActiveTargetDriveRoot: capturedDriveRoot,
+                ActiveVolumeId: capturedVolumeId,
                 ApprovedPlan: finalApprovedPlan,
-                DuplicateGroups: _lastScanReport.DuplicateGroups,
+                DuplicateGroups: capturedReport.DuplicateGroups,
                 PermanentDeleteVerifiedRebuildableOnly: permVerifiedOnly,
-                RetainedCopyOverrides: _retainedCopyOverrides.Count > 0 ? new Dictionary<string, string>(_retainedCopyOverrides) : null);
+                RetainedCopyOverrides: boundRetained);
 
             var progress = new Progress<CleanupProgressUpdate>(p =>
             {
@@ -1494,7 +1786,7 @@ public sealed class MainViewModel : ObservableObject
             ApplyAuditReport(audit);
             RefreshDrives();
             ProgressPercent = 100;
-            StatusMessage = audit.IsDryRun ? "只读模拟完成（未对磁盘做任何修改）。" : "清理完成，已生成完整报告。";
+            StatusMessage = BuildPostExecutionStatusMessage(audit);
             SelectedTabIndex = 6; // Jump to dedicated report view
         }
         catch (OperationCanceledException)
@@ -1528,25 +1820,99 @@ public sealed class MainViewModel : ObservableObject
             $"移入回收站 {AuditReportWriter.FormatBytes(audit.ActualRecycledBytes)} | 永久删除 {AuditReportWriter.FormatBytes(audit.ActualPermanentDeletedBytes)} | " +
             $"盘可用净变化 {(audit.ActualDriveDeltaBytes < 0 ? "-" : "+")}{AuditReportWriter.FormatBytes(Math.Abs(audit.ActualDriveDeltaBytes))} | " +
             $"已处理 {audit.TotalDeletedFiles} | 跳过 {audit.TotalSkippedItems} | 拦截 {audit.TotalBlockedItems} | 未开始 {audit.TotalNotStartedItems}";
+
+        var warningLines = new List<string>();
+        bool hasManualWarning = audit.WasCancelled || audit.Items.Any(i =>
+            i.IsReclaimedBytesUnknown ||
+            i.Status.Contains("RestoreWarning", StringComparison.OrdinalIgnoreCase) ||
+            i.Status.Contains("FailedServiceRestore", StringComparison.OrdinalIgnoreCase) ||
+            i.Status.Contains("AfterQuery", StringComparison.OrdinalIgnoreCase) ||
+            i.Status.Contains("PartialCancelled", StringComparison.OrdinalIgnoreCase));
+        if (hasManualWarning)
+        {
+            warningLines.AddRange(audit.RecoveryGuidance.Where(g => !string.IsNullOrWhiteSpace(g)));
+        }
+        HasAuditRecoveryWarnings = hasManualWarning && warningLines.Count > 0;
+        AuditRecoveryGuidance = HasAuditRecoveryWarnings ? string.Join("  |  ", warningLines) : string.Empty;
+
         OnPropertyChanged(nameof(HasAuditReport));
         OnPropertyChanged(nameof(HasAuditLogFile));
+    }
+
+    private static string BuildPostExecutionStatusMessage(CleanupAuditReport audit)
+    {
+        if (audit.IsDryRun)
+        {
+            return "只读模拟完成（未对磁盘做任何修改）。";
+        }
+
+        bool hasRestoreWarning = audit.Items.Any(i =>
+            i.Status.Contains("RestoreWarning", StringComparison.OrdinalIgnoreCase) ||
+            i.Status.Contains("FailedServiceRestore", StringComparison.OrdinalIgnoreCase));
+        bool hasFailed = audit.Items.Any(i =>
+            i.Status.Contains("Failed", StringComparison.OrdinalIgnoreCase));
+        bool hasPartial = audit.Items.Any(i =>
+            i.Status.Contains("Partial", StringComparison.OrdinalIgnoreCase));
+        bool hasUnknownReclaim = audit.Items.Any(i => i.IsReclaimedBytesUnknown);
+        bool allBlocked = audit.Items.Count > 0 && audit.TotalBlockedItems == audit.Items.Count;
+
+        if (hasRestoreWarning)
+        {
+            return "执行完成但存在服务恢复告警：请立即查看报告中的手动恢复指引。";
+        }
+        if (audit.WasCancelled)
+        {
+            return "任务已取消：已保留部分处理结果与未开始项记录，请查看执行报告。";
+        }
+        if (allBlocked)
+        {
+            return $"已被安全拦截：共 {audit.TotalBlockedItems} 项未执行，请查看执行报告。";
+        }
+        if (hasFailed)
+        {
+            return "存在失败项：部分操作未完成，请查看执行报告与诊断说明。";
+        }
+        if (hasPartial || hasUnknownReclaim || audit.TotalSkippedItems > 0 || audit.TotalBlockedItems > 0)
+        {
+            return $"部分完成：跳过 {audit.TotalSkippedItems} 项、拦截 {audit.TotalBlockedItems} 项{(hasUnknownReclaim ? "、含释放量未知项" : string.Empty)}，请查看执行报告。";
+        }
+
+        return "清理完成，已生成完整报告。";
     }
 
     private void ApplyAuditFilter()
     {
         AuditItemResults.Clear();
+        AuditItemDisplayRows.Clear();
         if (_lastAuditReport == null) return;
         foreach (CleanupExecutionItemResult r in _lastAuditReport.Items)
         {
             bool include = AuditFilterStatus switch
             {
-                "已处理" => r.Status is "Cleaned" or "Recycled" or "PartialCleaned" or "GuidedExternalLaunch",
-                "跳过/锁定" => r.Status.StartsWith("Skipped", StringComparison.OrdinalIgnoreCase) || r.Status.Contains("Failed", StringComparison.OrdinalIgnoreCase),
+                "已处理" => r.Status is "Cleaned" or "Recycled" or "MixedCleaned" or "PartialMixedCleaned" or "PartialCleaned" or "PartialCancelled" or "GuidedExternalLaunch"
+                    || r.Status.StartsWith("CleanedWithServiceRestoreWarning", StringComparison.OrdinalIgnoreCase)
+                    || r.Status.StartsWith("CleanedAfterQuery", StringComparison.OrdinalIgnoreCase),
+                "跳过/锁定" or "跳过/失败" => r.Status.StartsWith("Skipped", StringComparison.OrdinalIgnoreCase)
+                    || r.Status.Contains("Failed", StringComparison.OrdinalIgnoreCase)
+                    || r.Status.Contains("RestoreWarning", StringComparison.OrdinalIgnoreCase)
+                    || r.Status.Contains("Unknown", StringComparison.OrdinalIgnoreCase)
+                    || r.Status.Contains("Partial", StringComparison.OrdinalIgnoreCase)
+                    || r.IsReclaimedBytesUnknown,
                 "安全拦截" => r.Status.StartsWith("Blocked", StringComparison.OrdinalIgnoreCase),
-                "未开始" => r.Status == "NotStarted",
+                "未开始" => r.Status is "NotStarted" or "Cancelled" or "PartialCancelled" or "CancelledWithServiceRestoreWarning",
+                "需人工恢复" => r.Status.Contains("RestoreWarning", StringComparison.OrdinalIgnoreCase)
+                    || r.Status.Contains("FailedServiceRestore", StringComparison.OrdinalIgnoreCase)
+                    || r.Status.Contains("AfterQuery", StringComparison.OrdinalIgnoreCase)
+                    || r.Status.Contains("Unknown", StringComparison.OrdinalIgnoreCase)
+                    || r.Status.Contains("PartialCancelled", StringComparison.OrdinalIgnoreCase)
+                    || r.IsReclaimedBytesUnknown,
                 _ => true
             };
-            if (include) AuditItemResults.Add(r);
+            if (include)
+            {
+                AuditItemResults.Add(r);
+                AuditItemDisplayRows.Add(new AuditItemRowViewModel(r));
+            }
         }
     }
 
@@ -1564,7 +1930,10 @@ public sealed class MainViewModel : ObservableObject
         });
         _lastAuditReport = null;
         AuditItemResults.Clear();
+        AuditItemDisplayRows.Clear();
         AuditSummaryText = string.Empty;
+        AuditRecoveryGuidance = string.Empty;
+        HasAuditRecoveryWarnings = false;
         OnPropertyChanged(nameof(HasAuditReport));
         OnPropertyChanged(nameof(HasAuditLogFile));
     }
@@ -1783,17 +2152,98 @@ public sealed class MainViewModel : ObservableObject
         catch (Exception ex) { NotifyErrorCallback?.Invoke("打开审计日志失败", ex.Message); }
     }
 
+    private Func<bool, bool, CleanupPlan> CreatePolicyPreviewCallback(
+        CleanupPlan frozenBasePlan,
+        IReadOnlyList<ScanCandidateItem> selected)
+    {
+        return (explicitHighRisk, permVerifiedOnly) =>
+        {
+            ScanEnvironmentContext? latestEnv = GetEffectiveScanEnvironment();
+            if (latestEnv == null || _lastScanReport == null) return frozenBasePlan;
+            return _planBuilder.ApplyConfirmedPolicyToFrozenPlan(
+                frozenPlan: frozenBasePlan,
+                latestEnv: latestEnv,
+                selectedItems: selected,
+                installedApps: _lastScanReport.InstalledSoftware,
+                l1Mode: permVerifiedOnly ? DeletionMode.PermanentDelete : DeletionMode.MoveToRecycleBin,
+                l2Mode: DeletionMode.MoveToRecycleBin,
+                explicitHighRiskConfirmed: explicitHighRisk,
+                permanentVerifiedRebuildableOnly: permVerifiedOnly,
+                duplicateGroups: _lastScanReport.DuplicateGroups);
+        };
+    }
+
     public void SetRetainedDuplicateCopy(DuplicateRowViewModel? row)
     {
         if (row == null) return;
         if (_selectionStore.TrySetRetainedCopy(row.FullSha256, row.Entry.FullPath))
         {
-            _retainedCopyOverrides[row.FullSha256] = ProtectedPathCatalog.CanonicalizePath(row.Entry.FullPath);
-            _lastReadOnlyPlan = null;
-            foreach (DuplicateRowViewModel d in _allDuplicateRows.Where(x => string.Equals(x.FullSha256, row.FullSha256, StringComparison.OrdinalIgnoreCase)))
+            string newRetainedPath = ProtectedPathCatalog.CanonicalizePath(row.Entry.FullPath);
+            _retainedCopyOverrides[row.FullSha256] = newRetainedPath;
+            BumpSelectionRevision(invalidatePlan: true);
+
+            // Dynamically materialize a deletable candidate row for any now-non-retained member
+            // (e.g., original i == 0 default retained copy that LocalScanCoordinator did not emit as DuplicateLargeFile)
+            DuplicateGroup? grp = _lastScanReport?.DuplicateGroups.FirstOrDefault(g =>
+                string.Equals(g.Sha256, row.FullSha256, StringComparison.OrdinalIgnoreCase));
+            if (grp != null && _lastScanReport != null)
             {
-                d.SetRetained(string.Equals(d.Entry.FullPath, row.Entry.FullPath, StringComparison.OrdinalIgnoreCase));
+                var existingEntityKeys = new HashSet<string>(
+                    GetAllKnownCandidateItems().Select(c => _selectionStore.GetEntityKey(c)),
+                    StringComparer.OrdinalIgnoreCase);
+
+                string q = SearchQuery?.Trim() ?? string.Empty;
+                foreach (DuplicateFileEntry entry in grp.Files)
+                {
+                    string normEntry = ProtectedPathCatalog.CanonicalizePath(entry.FullPath);
+                    if (string.Equals(normEntry, newRetainedPath, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (_selectionStore.IsHardLinkAliasOfRetained(normEntry)) continue;
+                    if (_selectionStore.IsRetainedPath(normEntry)) continue;
+
+                    string? nonDeletableReason = EvaluateDuplicateNonDeletableReason(entry, grp.FileSizeBytes, _lastScanReport.InstalledSoftware);
+                    if (!string.IsNullOrEmpty(nonDeletableReason)) continue;
+
+                    string entityKey = _selectionStore.GetEntityKeyByPath(normEntry);
+                    if (!existingEntityKeys.Add(entityKey)) continue;
+
+                    var newCand = new ScanCandidateItem(
+                        Id: $"dup:{grp.Sha256[..Math.Min(12, grp.Sha256.Length)]}:dyn:{normEntry.ToLowerInvariant()}",
+                        Origin: TargetOrigin.ManualHeuristicCandidate,
+                        Kind: TargetKind.SingleFile,
+                        SpecialHandler: SpecialHandlerKind.None,
+                        Tier: RiskTier.L2_SystemOrConfirm,
+                        Category: "DuplicateLargeFile",
+                        DisplayName: $"重复内容 ({Path.GetFileName(normEntry)})",
+                        TargetPath: normEntry,
+                        FilePattern: null,
+                        EstimatedBytes: entry.SizeBytes,
+                        IsSelectedByDefault: false,
+                        RequiresExplicitSelection: true,
+                        IsDeletable: true,
+                        RequiresElevation: false,
+                        RemoveContainerIfEmpty: false,
+                        Evidence: $"校验一致 ({grp.Sha256[..Math.Min(16, grp.Sha256.Length)]}...)，保留副本: {newRetainedPath}",
+                        StatusNote: "需人工确认（每组默认保留一份，建议移至回收站）",
+                        InventoryKey: entityKey,
+                        DuplicateGroupId: grp.Sha256,
+                        IsRetainedDuplicateCopy: false,
+                        DataSource: "BuiltInInventory");
+
+                    _selectionStore.RegisterCandidate(newCand);
+                    var candRow = new CandidateRowViewModel(newCand, OnCandidateSelectionRequested, initialSelected: false,
+                        isExcluded: _selectionStore.IsExcluded(normEntry), isRetainedDuplicateCopy: false);
+                    CleanupCandidates.Add(candRow);
+                    _allReviewRows.Add(candRow);
+                    if (string.IsNullOrEmpty(q) ||
+                        newCand.DisplayName.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                        newCand.TargetPath.Contains(q, StringComparison.OrdinalIgnoreCase) ||
+                        candRow.OwnerLabel.Contains(q, StringComparison.OrdinalIgnoreCase))
+                    {
+                        ReviewRows.Add(candRow);
+                    }
+                }
             }
+
             SyncAllViewsAndRecalculate();
             StatusMessage = $"已将保留副本切换为：{row.Entry.FullPath}（旧计划已失效）";
         }

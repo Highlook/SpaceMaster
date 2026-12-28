@@ -103,6 +103,22 @@ public static class DiagnosticReportExporter
             sb.AppendLine($"- **执行类型**：{(auditReport.IsDryRun ? "仅只读预览（未改动任何文件）" : auditReport.WasCancelled ? "实际执行（中途已取消）" : "实际执行")}");
             sb.AppendLine($"- **已移入回收站（可还原）**：{AuditReportWriter.FormatBytes(auditReport.ActualRecycledBytes)}");
             sb.AppendLine($"- **已永久清理**：{AuditReportWriter.FormatBytes(auditReport.ActualPermanentDeletedBytes)}");
+            if (auditReport.Items.Any(i => i.IsReclaimedBytesUnknown))
+            {
+                sb.AppendLine("- **释放量未知项**：存在系统维护后查失败/超时/取消的条目，其释放量未计入上述已确认永久清理字节。");
+            }
+            var mixedItems = auditReport.Items
+                .Where(i => (i.RecycledFiles > 0 && i.PermanentDeletedFiles > 0) ||
+                            i.Status.Contains("Mixed", StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (mixedItems.Count > 0)
+            {
+                sb.AppendLine($"- **混合处理明细**：共 {mixedItems.Count} 个项目同时包含可还原回收与永久删除文件。");
+                foreach (CleanupExecutionItemResult mi in mixedItems)
+                {
+                    sb.AppendLine($"  - {RedactSensitiveText(mi.Category, redactPersonalInfo)}：{RedactSensitiveText(mi.Message, redactPersonalInfo)}");
+                }
+            }
             sb.AppendLine($"- **磁盘实际可用变化**：{(auditReport.ActualDriveDeltaBytes < 0 ? "-" : "+")}{AuditReportWriter.FormatBytes(Math.Abs(auditReport.ActualDriveDeltaBytes))}");
             sb.AppendLine($"- **跳过/锁定项**：{auditReport.TotalSkippedItems} | **安全拦截项**：{auditReport.TotalBlockedItems} | **未开始**：{auditReport.TotalNotStartedItems}");
             sb.AppendLine();
@@ -128,14 +144,17 @@ public static class DiagnosticReportExporter
     public static string ExportTechnicalJson(
         ScanReport scanReport,
         CleanupAuditReport? auditReport = null,
-        string toolVersion = "2.1.0",
+        string? toolVersion = null,
         bool redactPersonalInfo = true)
     {
         ArgumentNullException.ThrowIfNull(scanReport);
+        string resolvedToolVersion = string.IsNullOrWhiteSpace(toolVersion)
+            ? (typeof(DiagnosticReportExporter).Assembly.GetName().Version?.ToString(3) ?? "2.5.0")
+            : toolVersion;
         var payload = new
         {
             SchemaVersion = "2.1",
-            ToolVersion = toolVersion,
+            ToolVersion = resolvedToolVersion,
             RedactedPersonalInfo = redactPersonalInfo,
             GeneratedAtUtc = DateTime.UtcNow,
             Session = scanReport.Session,

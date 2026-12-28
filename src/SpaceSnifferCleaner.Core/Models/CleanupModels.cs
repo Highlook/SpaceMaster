@@ -1,4 +1,28 @@
+using System.Runtime.CompilerServices;
+
 namespace SpaceSnifferCleaner.Core.Models;
+
+public static class ProductBuildPolicy
+{
+    public static bool IsReadOnlyDiagnosticBuild
+    {
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        get
+        {
+#if READONLY_DIAGNOSTIC_CANDIDATE
+            return true;
+#else
+            return false;
+#endif
+        }
+    }
+}
+
+public enum PlanAuthorizationStage
+{
+    ReadOnlyPreview,
+    FinalApproved
+}
 
 public sealed record CleanupRule(
     string RuleId,
@@ -19,7 +43,7 @@ public sealed record CleanupRule(
     string OwnerApp = "",
     string DiscoverySource = "StandardTemplate",
     int MinRetentionDays = 0,
-    bool IsRebuildable = true,
+    bool IsRebuildable = false,
     bool CanRecycle = true,
     string ImpactNote = "",
     bool IsActiveCheckRequired = false
@@ -57,6 +81,14 @@ public sealed record PathGuardResult(
     string Reason
 );
 
+public sealed record SkippedLongPathFileRecord(
+    string CanonicalPath,
+    long SizeBytes,
+    long AllocatedBytes,
+    string Reason,
+    PlannedFileEntry? OriginalEntry = null
+);
+
 public sealed record PlannedFileEntry(
     string CanonicalPath,
     long SizeBytes,
@@ -69,7 +101,9 @@ public sealed record PlannedFileEntry(
     DeletionMode EffectiveMode,
     string? DuplicateGroupId = null,
     string? PartialContentHash = null,
-    bool IsVerifiedRebuildableCache = false
+    bool IsVerifiedRebuildableCache = false,
+    string? FullContentHash = null,
+    string? VerificationEvidence = null
 );
 
 public sealed record RetainedDuplicateSnapshot(
@@ -79,7 +113,9 @@ public sealed record RetainedDuplicateSnapshot(
     DateTime ExpectedLastWriteTimeUtc,
     string? PhysicalFileId,
     string? ExpectedPartialHash,
-    string? ExpectedFullSha256
+    string? ExpectedFullSha256,
+    bool IsVerified = true,
+    string? VerificationError = null
 );
 
 public enum PlannedItemDisposition
@@ -107,7 +143,18 @@ public sealed record PlannedItemSummary(
     int SkippedRecentCount,
     string Reason,
     IReadOnlyList<PlannedFileEntry> ExpandedFiles,
-    IReadOnlyList<string> PrunedProtectedPaths
+    IReadOnlyList<string> PrunedProtectedPaths,
+    SpecialHandlerKind SpecialHandler = SpecialHandlerKind.None,
+    int SkippedInaccessibleCount = 0,
+    int SkippedLongPathCount = 0,
+    IReadOnlyList<string>? SkippedLongPathEntries = null,
+    IReadOnlyList<string>? FrozenRemovableDirectories = null,
+    TargetOrigin Origin = TargetOrigin.CatalogRule,
+    TargetKind Kind = TargetKind.DirectoryContents,
+    string? RuleId = null,
+    bool RequiresElevation = false,
+    bool RequiresExplicitSelection = false,
+    IReadOnlyList<SkippedLongPathFileRecord>? SkippedLongPathRecords = null
 );
 
 public sealed record CleanupPlan(
@@ -137,7 +184,18 @@ public sealed record CleanupPlan(
     IReadOnlyList<string> Warnings,
     string PlanId = "",
     long PlanRevision = 1,
-    IReadOnlyDictionary<string, RetainedDuplicateSnapshot>? RetainedDuplicates = null
+    IReadOnlyDictionary<string, RetainedDuplicateSnapshot>? RetainedDuplicates = null,
+    int TotalSkippedLongPathFiles = 0,
+    int TotalSkippedInaccessibleFiles = 0,
+    long SelectionRevision = 0,
+    IReadOnlyList<string>? FrozenExcludedPaths = null,
+    DeletionMode ApprovedL1DeletionMode = DeletionMode.MoveToRecycleBin,
+    DeletionMode ApprovedL2DeletionMode = DeletionMode.MoveToRecycleBin,
+    bool ApprovedPermanentDeleteVerifiedRebuildableOnly = false,
+    bool ApprovedAllowPermanentFallbackForLongPaths = false,
+    bool ApprovedExplicitHighRiskConfirmed = false,
+    bool ApprovedIsElevated = false,
+    PlanAuthorizationStage AuthorizationStage = PlanAuthorizationStage.ReadOnlyPreview
 );
 
 public sealed record CleanupExecutionRequest(
@@ -159,6 +217,14 @@ public sealed record CleanupExecutionRequest(
     IReadOnlyDictionary<string, string>? RetainedCopyOverrides = null
 );
 
+public sealed record CleanupFileActionDetail(
+    string CanonicalPath,
+    DeletionMode Mode,
+    long SizeBytes,
+    string Outcome,
+    bool IsRecoverable
+);
+
 public sealed record CleanupExecutionItemResult(
     string ItemId,
     string Category,
@@ -171,7 +237,14 @@ public sealed record CleanupExecutionItemResult(
     int DeletedFiles,
     int SkippedLockedItems,
     string Status,
-    string Message
+    string Message,
+    bool IsAfterBytesUnknown = false,
+    bool IsReclaimedBytesUnknown = false,
+    int RecycledFiles = 0,
+    long RecycledBytes = 0,
+    int PermanentDeletedFiles = 0,
+    long PermanentDeletedBytes = 0,
+    IReadOnlyList<CleanupFileActionDetail>? FileDetails = null
 );
 
 public sealed record CleanupAuditReport(
@@ -203,5 +276,6 @@ public sealed record CleanupAuditReport(
     long ActualPermanentDeletedBytes = 0,
     string? SessionId = null,
     string? VolumeId = null,
-    long RawSelectedBytes = 0
+    long RawSelectedBytes = 0,
+    string? AuditBatchId = null
 );

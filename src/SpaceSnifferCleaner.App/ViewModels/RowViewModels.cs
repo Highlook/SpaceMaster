@@ -108,17 +108,20 @@ public sealed class CandidateRowViewModel : ObservableObject
     private readonly Func<CandidateRowViewModel, bool, bool> _onSelectionRequested;
     private bool _isSelected;
     private bool _isExcluded;
+    private bool _isRetainedDuplicateCopy;
 
     public CandidateRowViewModel(
         ScanCandidateItem item,
         Func<CandidateRowViewModel, bool, bool> onSelectionRequested,
         bool initialSelected = false,
-        bool isExcluded = false)
+        bool isExcluded = false,
+        bool isRetainedDuplicateCopy = false)
     {
         Item = item;
         _onSelectionRequested = onSelectionRequested;
         _isExcluded = isExcluded;
-        _isSelected = item.IsDeletable && !isExcluded && initialSelected;
+        _isRetainedDuplicateCopy = isRetainedDuplicateCopy || item.IsRetainedDuplicateCopy;
+        _isSelected = item.IsDeletable && !isExcluded && !_isRetainedDuplicateCopy && initialSelected;
     }
 
     public ScanCandidateItem Item { get; }
@@ -126,7 +129,25 @@ public sealed class CandidateRowViewModel : ObservableObject
     // Numeric property for exact DataGrid sorting (never sort FormattedSize string!)
     public long SortBytes => Math.Max(0L, Item.EstimatedBytes);
 
-    public bool CanSelect => Item.IsDeletable && !_isExcluded && !Item.IsRetainedDuplicateCopy;
+    public bool CanSelect => Item.IsDeletable && !_isExcluded && !_isRetainedDuplicateCopy;
+
+    public bool IsRetainedDuplicateCopy
+    {
+        get => _isRetainedDuplicateCopy;
+        set
+        {
+            if (SetProperty(ref _isRetainedDuplicateCopy, value))
+            {
+                OnPropertyChanged(nameof(CanSelect));
+                OnPropertyChanged(nameof(ActionText));
+                if (value && _isSelected)
+                {
+                    _isSelected = false;
+                    OnPropertyChanged(nameof(IsSelected));
+                }
+            }
+        }
+    }
 
     public bool IsExcluded
     {
@@ -200,12 +221,14 @@ public sealed class CandidateRowViewModel : ObservableObject
         get
         {
             if (_isExcluded) return "已排除";
-            if (Item.IsRetainedDuplicateCopy) return "保留副本";
+            if (_isRetainedDuplicateCopy) return "保留副本";
             if (!Item.IsDeletable || Item.Tier is RiskTier.L0_ReadOnly or RiskTier.L3_Forbidden) return "仅定位查看";
             if (Item.SpecialHandler == SpecialHandlerKind.WindowsOld) return "引导系统工具";
-            if (Item.SpecialHandler == SpecialHandlerKind.RecycleBin) return "独立清空回收站";
-            if (Item.SpecialHandler == SpecialHandlerKind.DismComponentStore) return "系统组件维护";
-            if (Item.SpecialHandler == SpecialHandlerKind.VssShadowStorage) return "仅删最旧还原点";
+            if (Item.SpecialHandler == SpecialHandlerKind.RecycleBin) return "独立清空回收站（不可恢复）";
+            if (Item.SpecialHandler == SpecialHandlerKind.DismComponentStore) return "系统组件维护（不可恢复）";
+            if (Item.SpecialHandler == SpecialHandlerKind.VssShadowStorage) return "仅删最旧还原点（不可恢复）";
+            if (Item.SpecialHandler == SpecialHandlerKind.WindowsUpdateDownload) return "系统更新维护（不可恢复）";
+            if (Item.SpecialHandler == SpecialHandlerKind.DeliveryOptimization) return "传递优化维护（不可恢复）";
             if (Item.RequiresElevation) return "需管理员权限";
             return "默认可回收";
         }
@@ -257,6 +280,9 @@ public sealed class DuplicateRowViewModel : ObservableObject
     private readonly Func<string, bool, bool> _syncByPath;
     private bool _isSelected;
     private bool _isRetained;
+    private bool _isExcluded;
+    private bool _isHardLinkAliasOfRetained;
+    private string? _nonDeletableReason;
 
     public DuplicateRowViewModel(
         string groupHashShort,
@@ -265,7 +291,8 @@ public sealed class DuplicateRowViewModel : ObservableObject
         long groupWastedBytes,
         DuplicateFileEntry entry,
         bool isPrimaryRetainedCopy,
-        Func<string, bool, bool> syncByPath)
+        Func<string, bool, bool> syncByPath,
+        string? nonDeletableReason = null)
     {
         GroupHashShort = groupHashShort;
         FullSha256 = fullSha256;
@@ -274,6 +301,7 @@ public sealed class DuplicateRowViewModel : ObservableObject
         Entry = entry;
         _isRetained = isPrimaryRetainedCopy;
         _syncByPath = syncByPath;
+        _nonDeletableReason = nonDeletableReason;
     }
 
     public string GroupHashShort { get; }
@@ -285,6 +313,66 @@ public sealed class DuplicateRowViewModel : ObservableObject
     public bool IsPrimaryRetainedCopy => _isRetained;
     public bool CanMarkRetained => !_isRetained;
 
+    public bool IsExcluded
+    {
+        get => _isExcluded;
+        set
+        {
+            if (SetProperty(ref _isExcluded, value))
+            {
+                OnPropertyChanged(nameof(CanSelect));
+                OnPropertyChanged(nameof(StatusBadge));
+                OnPropertyChanged(nameof(StatusBackground));
+                OnPropertyChanged(nameof(StatusForeground));
+                if (value && _isSelected)
+                {
+                    _isSelected = false;
+                    OnPropertyChanged(nameof(IsSelected));
+                }
+            }
+        }
+    }
+
+    public bool IsHardLinkAliasOfRetained
+    {
+        get => _isHardLinkAliasOfRetained;
+        set
+        {
+            if (SetProperty(ref _isHardLinkAliasOfRetained, value))
+            {
+                OnPropertyChanged(nameof(CanSelect));
+                OnPropertyChanged(nameof(StatusBadge));
+                OnPropertyChanged(nameof(StatusBackground));
+                OnPropertyChanged(nameof(StatusForeground));
+                if (value && _isSelected)
+                {
+                    _isSelected = false;
+                    OnPropertyChanged(nameof(IsSelected));
+                }
+            }
+        }
+    }
+
+    public string? NonDeletableReason
+    {
+        get => _nonDeletableReason;
+        set
+        {
+            if (SetProperty(ref _nonDeletableReason, value))
+            {
+                OnPropertyChanged(nameof(CanSelect));
+                OnPropertyChanged(nameof(StatusBadge));
+                OnPropertyChanged(nameof(StatusBackground));
+                OnPropertyChanged(nameof(StatusForeground));
+                if (!string.IsNullOrEmpty(value) && _isSelected)
+                {
+                    _isSelected = false;
+                    OnPropertyChanged(nameof(IsSelected));
+                }
+            }
+        }
+    }
+
     public void SetRetained(bool retained)
     {
         if (SetProperty(ref _isRetained, retained, nameof(IsPrimaryRetainedCopy)))
@@ -294,10 +382,20 @@ public sealed class DuplicateRowViewModel : ObservableObject
             OnPropertyChanged(nameof(StatusBadge));
             OnPropertyChanged(nameof(StatusBackground));
             OnPropertyChanged(nameof(StatusForeground));
+            if (retained && _isSelected)
+            {
+                _isSelected = false;
+                OnPropertyChanged(nameof(IsSelected));
+            }
         }
     }
 
-    public bool CanSelect => !Entry.IsInProtectedPersonalPath && !_isRetained;
+    public bool CanSelect =>
+        !Entry.IsInProtectedPersonalPath &&
+        !_isRetained &&
+        !_isExcluded &&
+        !_isHardLinkAliasOfRetained &&
+        string.IsNullOrEmpty(_nonDeletableReason);
 
     public bool IsSelected
     {
@@ -305,7 +403,12 @@ public sealed class DuplicateRowViewModel : ObservableObject
         set
         {
             if (value == _isSelected) return;
-            bool accepted = CanSelect && _syncByPath(Entry.FullPath, value);
+            if (value && !CanSelect)
+            {
+                OnPropertyChanged(nameof(IsSelected));
+                return;
+            }
+            bool accepted = _syncByPath(Entry.FullPath, value);
             if (accepted)
             {
                 _isSelected = value;
@@ -321,18 +424,28 @@ public sealed class DuplicateRowViewModel : ObservableObject
         get
         {
             if (Entry.IsInProtectedPersonalPath) return "个人目录受保护";
+            if (_isRetained) return "保留副本（不删）";
+            if (_isHardLinkAliasOfRetained) return "与保留副本为同一物理文件（硬链接）";
+            if (_isExcluded) return "已排除";
+            if (!string.IsNullOrEmpty(_nonDeletableReason)) return _nonDeletableReason!;
             if (Entry.LinkCount > 1) return $"含硬链接别名 ({Entry.LinkCount})";
-            return IsPrimaryRetainedCopy ? "保留副本（不删）" : "可核实清理（建议回收）";
+            return "可核实清理（建议回收）";
         }
     }
 
-    public string StatusBackground => Entry.IsInProtectedPersonalPath
-        ? "#FEE2E2"
-        : IsPrimaryRetainedCopy ? "#F1F5F9" : "#FEF3C7";
+    public string StatusBackground =>
+        Entry.IsInProtectedPersonalPath || !string.IsNullOrEmpty(_nonDeletableReason)
+            ? "#FEE2E2"
+            : _isRetained || _isHardLinkAliasOfRetained || _isExcluded
+                ? "#F1F5F9"
+                : "#FEF3C7";
 
-    public string StatusForeground => Entry.IsInProtectedPersonalPath
-        ? "#991B1B"
-        : IsPrimaryRetainedCopy ? "#475569" : "#92400E";
+    public string StatusForeground =>
+        Entry.IsInProtectedPersonalPath || !string.IsNullOrEmpty(_nonDeletableReason)
+            ? "#991B1B"
+            : _isRetained || _isHardLinkAliasOfRetained || _isExcluded
+                ? "#475569"
+                : "#92400E";
 
     public void SetSelectedWithoutSync(bool selected)
     {
@@ -345,6 +458,8 @@ public sealed class DeadFileRowViewModel : ObservableObject
 {
     private readonly Func<string, bool, bool> _syncByPath;
     private bool _isSelected;
+    private bool _isRetainedDuplicateCopy;
+    private bool _isExcluded;
 
     public DeadFileRowViewModel(
         DeadFileCandidate candidate,
@@ -357,7 +472,43 @@ public sealed class DeadFileRowViewModel : ObservableObject
     public DeadFileCandidate Candidate { get; }
     public long SortBytes => Math.Max(0L, Candidate.SizeBytes);
 
-    public bool CanSelect => Candidate.IsDeletable && !Candidate.IsActiveOrGrowing;
+    public bool IsRetainedDuplicateCopy
+    {
+        get => _isRetainedDuplicateCopy;
+        set
+        {
+            if (SetProperty(ref _isRetainedDuplicateCopy, value))
+            {
+                OnPropertyChanged(nameof(CanSelect));
+                OnPropertyChanged(nameof(DeletableBadge));
+                if (value && _isSelected)
+                {
+                    _isSelected = false;
+                    OnPropertyChanged(nameof(IsSelected));
+                }
+            }
+        }
+    }
+
+    public bool IsExcluded
+    {
+        get => _isExcluded;
+        set
+        {
+            if (SetProperty(ref _isExcluded, value))
+            {
+                OnPropertyChanged(nameof(CanSelect));
+                OnPropertyChanged(nameof(DeletableBadge));
+                if (value && _isSelected)
+                {
+                    _isSelected = false;
+                    OnPropertyChanged(nameof(IsSelected));
+                }
+            }
+        }
+    }
+
+    public bool CanSelect => Candidate.IsDeletable && !Candidate.IsActiveOrGrowing && !_isRetainedDuplicateCopy && !_isExcluded;
 
     public bool IsSelected
     {
@@ -365,7 +516,12 @@ public sealed class DeadFileRowViewModel : ObservableObject
         set
         {
             if (value == _isSelected) return;
-            bool accepted = CanSelect && _syncByPath(Candidate.FullPath, value);
+            if (value && !CanSelect)
+            {
+                OnPropertyChanged(nameof(IsSelected));
+                return;
+            }
+            bool accepted = _syncByPath(Candidate.FullPath, value);
             if (accepted)
             {
                 _isSelected = value;
@@ -376,9 +532,13 @@ public sealed class DeadFileRowViewModel : ObservableObject
 
     public string FormattedSize => AuditReportWriter.FormatBytes(Candidate.SizeBytes);
     public string LastWriteLocal => Candidate.LastWriteTimeUtc.ToLocalTime().ToString("yyyy-MM-dd");
-    public string DeletableBadge => Candidate.IsActiveOrGrowing
-        ? "正在写入/活跃（仅查看）"
-        : Candidate.IsDeletable ? "可人工核实" : "仅查看（受保护）";
+    public string DeletableBadge => _isRetainedDuplicateCopy
+        ? "保留副本（不删）"
+        : _isExcluded
+            ? "已排除"
+            : Candidate.IsActiveOrGrowing
+                ? "正在写入/活跃（仅查看）"
+                : Candidate.IsDeletable ? "可人工核实" : "仅查看（受保护）";
 
     public void SetSelectedWithoutSync(bool selected)
     {
@@ -406,6 +566,105 @@ public sealed class RankingItemViewModel
     public required string Badge { get; init; }
 }
 
+public sealed class AuditItemRowViewModel
+{
+    public AuditItemRowViewModel(CleanupExecutionItemResult item)
+    {
+        Item = item ?? throw new ArgumentNullException(nameof(item));
+        FileDetailsLines = (item.FileDetails ?? [])
+            .Select(d =>
+            {
+                string modeLabel = d.Mode == DeletionMode.MoveToRecycleBin
+                    ? "[移入回收站-可还原]"
+                    : "[永久删除-不可恢复]";
+                return $"{modeLabel} {AuditReportWriter.FormatBytes(d.SizeBytes)} · {d.CanonicalPath}";
+            })
+            .ToArray();
+    }
+
+    public CleanupExecutionItemResult Item { get; }
+    public IReadOnlyList<string> FileDetailsLines { get; }
+    public bool HasFileDetails => FileDetailsLines.Count > 0;
+
+    public bool IsMixed =>
+        (Item.RecycledFiles > 0 && Item.PermanentDeletedFiles > 0) ||
+        Item.Status.Contains("Mixed", StringComparison.OrdinalIgnoreCase);
+
+    public bool HasAlert =>
+        Item.IsReclaimedBytesUnknown ||
+        Item.IsAfterBytesUnknown ||
+        Item.Status.Contains("RestoreWarning", StringComparison.OrdinalIgnoreCase) ||
+        Item.Status.Contains("Failed", StringComparison.OrdinalIgnoreCase) ||
+        Item.Status.Contains("Partial", StringComparison.OrdinalIgnoreCase) ||
+        Item.Status.Contains("Unknown", StringComparison.OrdinalIgnoreCase) ||
+        Item.Status.StartsWith("Blocked", StringComparison.OrdinalIgnoreCase) ||
+        Item.Status.StartsWith("CleanedAfterQuery", StringComparison.OrdinalIgnoreCase);
+
+    public string StatusDisplay => Item.Status switch
+    {
+        "Cleaned" => "已清理",
+        "Recycled" => "已移入回收站",
+        "MixedCleaned" => "混合完成",
+        "PartialMixedCleaned" => "部分混合完成",
+        "PartialCleaned" => "部分完成",
+        "PartialCancelled" => "取消(部分完成)",
+        "Cancelled" => "已取消",
+        "NotStarted" => "未开始",
+        "GuidedExternalLaunch" => "已引导系统工具",
+        "GuidanceOnly" => "需手动操作",
+        "CleanedAfterQueryCancelled" => "已执行(后查取消/未知)",
+        "CleanedAfterQueryTimeout" => "已执行(后查超时/未知)",
+        "CleanedAfterQueryUnknown" => "已执行(释放量未知)",
+        "CleanedWithServiceRestoreWarning" => "已清理(服务恢复告警)",
+        "CancelledWithServiceRestoreWarning" => "已取消(服务恢复告警)",
+        "FailedServiceRestore" => "服务恢复失败",
+        "FailedTimeout" => "执行超时",
+        "Failed" => "执行失败",
+        "RecycleFailedOrSkipped" => "回收失败/跳过",
+        "SkippedLocked" => "跳过(锁定/不可读)",
+        "SkippedLongPath" => "跳过(超长路径)",
+        "SkippedModifiedOrLocked" => "跳过(变更/锁定)",
+        "SkippedEmptyOrRetained" => "跳过(空/保留)",
+        "SkippedRetainedCopyMissing" => "跳过(保留副本缺失)",
+        "SkippedRetainedCopyChanged" => "跳过(保留副本变更)",
+        _ when Item.Status.StartsWith("Blocked", StringComparison.OrdinalIgnoreCase) => $"安全拦截({Item.Status})",
+        _ when Item.Status.StartsWith("Skipped", StringComparison.OrdinalIgnoreCase) => $"已跳过({Item.Status})",
+        _ => Item.Status
+    };
+
+    public string ActionSummaryDisplay
+    {
+        get
+        {
+            if (IsMixed)
+            {
+                return $"混合：回收 {Item.RecycledFiles} / 永久 {Item.PermanentDeletedFiles}";
+            }
+
+            if (Item.Status is "GuidedExternalLaunch" or "GuidanceOnly")
+            {
+                return "引导系统工具";
+            }
+
+            return Item.EffectiveMode == DeletionMode.MoveToRecycleBin
+                ? "移入回收站（可还原）"
+                : "永久删除（不可恢复）";
+        }
+    }
+
+    public string AfterBytesDisplay => Item.IsAfterBytesUnknown
+        ? "未知"
+        : AuditReportWriter.FormatBytes(Item.AfterBytes);
+
+    public string ReclaimedBytesDisplay => Item.IsReclaimedBytesUnknown
+        ? "未知"
+        : AuditReportWriter.FormatBytes(Item.ReclaimedBytes);
+
+    public string DetailSummary => HasFileDetails
+        ? $"逐文件动作明细（共 {FileDetailsLines.Count} 项） · {Item.Message}"
+        : Item.Message;
+}
+
 public sealed class AuditHistoryEntry
 {
     public required DateTime TimestampUtc { get; init; }
@@ -430,7 +689,9 @@ public sealed class ConfirmationDialogModel
 
     // P1-05: Strict read-only review mode (cannot toggle into live delete!)
     public bool IsReadOnlyReview { get; init; }
+    public bool IsReadOnlyDiagnosticBuild { get; init; }
     public CleanupPlan? Plan { get; init; }
+    public Func<bool, bool, CleanupPlan>? PreviewPolicyPlan { get; init; }
     public string VolumeLabel { get; init; } = string.Empty;
     public DateTime? ScanTimestampUtc { get; init; }
 

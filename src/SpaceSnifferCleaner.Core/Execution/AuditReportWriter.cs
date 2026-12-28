@@ -25,23 +25,59 @@ public sealed class AuditReportWriter
 
         Directory.CreateDirectory(dir);
 
-        string stamp = report.TimestampUtc.ToLocalTime().ToString("yyyyMMdd_HHmmss");
-        string jsonPath = Path.Combine(dir, $"audit_{stamp}.json");
-        string mdPath = Path.Combine(dir, $"audit_{stamp}.md");
+        string stamp = report.TimestampUtc.ToLocalTime().ToString("yyyyMMdd_HHmmss_fff");
+        var utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
 
-        CleanupAuditReport finalized = report with
+        for (int attempt = 0; attempt < 32; attempt++)
         {
-            JsonReportPath = jsonPath,
-            MarkdownReportPath = mdPath
-        };
+            string nonce = Guid.NewGuid().ToString("N")[..8];
+            string batchId = $"{stamp}_{nonce}";
+            string jsonPath = Path.Combine(dir, $"audit_{batchId}.json");
+            string mdPath = Path.Combine(dir, $"audit_{batchId}.md");
 
-        string json = JsonSerializer.Serialize(finalized, JsonOptions);
-        File.WriteAllText(jsonPath, json, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            CleanupAuditReport finalized = report with
+            {
+                JsonReportPath = jsonPath,
+                MarkdownReportPath = mdPath,
+                AuditBatchId = batchId
+            };
 
-        string markdown = BuildMarkdown(finalized);
-        File.WriteAllText(mdPath, markdown, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+            string json = JsonSerializer.Serialize(finalized, JsonOptions);
+            string markdown = BuildMarkdown(finalized);
 
-        return (jsonPath, mdPath);
+            string tmpJson = Path.Combine(dir, $".tmp_{batchId}_{Guid.NewGuid():N}.json");
+            string tmpMd = Path.Combine(dir, $".tmp_{batchId}_{Guid.NewGuid():N}.md");
+            try
+            {
+                File.WriteAllText(tmpJson, json, utf8);
+                File.WriteAllText(tmpMd, markdown, utf8);
+
+                // Reserve paired paths exclusively; retry with a new nonce on any collision
+                File.Move(tmpJson, jsonPath, overwrite: false);
+                try
+                {
+                    File.Move(tmpMd, mdPath, overwrite: false);
+                }
+                catch (IOException)
+                {
+                    try { File.Delete(jsonPath); } catch { }
+                    continue;
+                }
+
+                return (jsonPath, mdPath);
+            }
+            catch (IOException)
+            {
+                // Collision on jsonPath; retry with a fresh nonce
+            }
+            finally
+            {
+                try { if (File.Exists(tmpJson)) File.Delete(tmpJson); } catch { }
+                try { if (File.Exists(tmpMd)) File.Delete(tmpMd); } catch { }
+            }
+        }
+
+        throw new IOException("无法为审计报告分配唯一文件名（多次碰撞）。");
     }
 
     public static string GetDefaultLogDirectory()
@@ -60,6 +96,10 @@ public sealed class AuditReportWriter
         var sb = new StringBuilder();
         sb.AppendLine("# SpaceSniffer Cleaner 清理审计报告");
         sb.AppendLine();
+        if (!string.IsNullOrWhiteSpace(report.AuditBatchId))
+        {
+            sb.AppendLine($"- **审计批次 ID**: `{report.AuditBatchId}`");
+        }
         sb.AppendLine($"- **时间 (UTC)**: {report.TimestampUtc:yyyy-MM-dd HH:mm:ss}Z");
         sb.AppendLine($"- **目标盘符**: `{report.TargetDriveRoot}`");
         sb.AppendLine($"- **运行模式**: {(report.IsDryRun ? "只读预览（未删除任何文件）" : "实际执行")}{(report.WasCancelled ? "（中途已取消）" : string.Empty)}");
@@ -94,10 +134,37 @@ public sealed class AuditReportWriter
 
         foreach (CleanupExecutionItemResult item in report.Items)
         {
+            bool isMixed = (item.RecycledFiles > 0 && item.PermanentDeletedFiles > 0) ||
+                           item.Status.Contains("Mixed", StringComparison.OrdinalIgnoreCase);
+            string modeText = isMixed ? "混合(回收+永久)" : item.EffectiveMode.ToString();
+            string afterText = item.IsAfterBytesUnknown ? "未知" : FormatBytes(item.AfterBytes);
+            string reclaimedText = item.IsReclaimedBytesUnknown ? "未知" : FormatBytes(item.ReclaimedBytes);
             sb.AppendLine(
-                $"| {EscapeMd(item.Category)} | {item.Tier} | {item.EffectiveMode} | {EscapeMd(item.Status)} | " +
-                $"{FormatBytes(item.BeforeBytes)} | {FormatBytes(item.AfterBytes)} | {FormatBytes(item.ReclaimedBytes)} | " +
+                $"| {EscapeMd(item.Category)} | {item.Tier} | {modeText} | {EscapeMd(item.Status)} | " +
+                $"{FormatBytes(item.BeforeBytes)} | {afterText} | {reclaimedText} | " +
                 $"{item.DeletedFiles} | {item.SkippedLockedItems} | `{EscapeMd(item.TargetPath)}` | {EscapeMd(item.Message)} |");
+        }
+
+        bool hasFileDetails = report.Items.Any(i => i.FileDetails is { Count: > 0 });
+        if (hasFileDetails)
+        {
+            sb.AppendLine();
+            sb.AppendLine("## 逐文件动作明细");
+            sb.AppendLine();
+            sb.AppendLine("| 类别 | 动作与可恢复性 | 大小 | 文件路径 |");
+            sb.AppendLine("|---|---|---:|---|");
+            foreach (CleanupExecutionItemResult item in report.Items)
+            {
+                if (item.FileDetails == null || item.FileDetails.Count == 0) continue;
+                foreach (CleanupFileActionDetail detail in item.FileDetails)
+                {
+                    string tag = detail.Mode == DeletionMode.MoveToRecycleBin
+                        ? "[移入回收站-可还原]"
+                        : "[永久删除-不可恢复]";
+                    sb.AppendLine(
+                        $"| {EscapeMd(item.Category)} | {tag} | {FormatBytes(detail.SizeBytes)} | `{EscapeMd(detail.CanonicalPath)}` |");
+                }
+            }
         }
 
         return sb.ToString();

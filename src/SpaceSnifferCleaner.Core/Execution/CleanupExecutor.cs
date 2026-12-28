@@ -5,6 +5,28 @@ using SpaceSnifferCleaner.Core.Safety;
 
 namespace SpaceSnifferCleaner.Core.Execution;
 
+public sealed class CleanupItemCancelledException : OperationCanceledException
+{
+    public CleanupItemCancelledException(
+        CleanupExecutionItemResult itemResult,
+        long recycledBytes,
+        long permanentBytes,
+        IReadOnlyList<string> recoveryWarnings,
+        Exception? innerException = null)
+        : base("Cleanup item cancelled after partial processing.", innerException)
+    {
+        ItemResult = itemResult;
+        RecycledBytes = recycledBytes;
+        PermanentBytes = permanentBytes;
+        RecoveryWarnings = recoveryWarnings;
+    }
+
+    public CleanupExecutionItemResult ItemResult { get; }
+    public long RecycledBytes { get; }
+    public long PermanentBytes { get; }
+    public IReadOnlyList<string> RecoveryWarnings { get; }
+}
+
 public sealed record CleanupProgressUpdate(int CompletedItems, int TotalItems, string CurrentItemName);
 
 public sealed class CleanupExecutor
@@ -16,6 +38,7 @@ public sealed class CleanupExecutor
     private readonly IVolumeIdentityProvider? _volumeIdentityProvider;
     private readonly IFileMetadataProvider _fileMetadataProvider;
     private readonly Func<string, (long TotalBytes, long FreeBytes)>? _driveSpaceReader;
+    private readonly bool _enforceReadOnlyDiagnosticMode;
 
     public CleanupExecutor(
         IPathGuard? pathGuard = null,
@@ -25,7 +48,8 @@ public sealed class CleanupExecutor
         AuditReportWriter? auditWriter = null,
         IVolumeIdentityProvider? volumeIdentityProvider = null,
         IFileMetadataProvider? fileMetadataProvider = null,
-        Func<string, (long TotalBytes, long FreeBytes)>? driveSpaceReader = null)
+        Func<string, (long TotalBytes, long FreeBytes)>? driveSpaceReader = null,
+        bool enforceReadOnlyDiagnosticMode = false)
     {
         _pathGuard = pathGuard ?? new PathGuard();
         _recycleBinService = recycleBinService ?? new RecycleBinService();
@@ -35,7 +59,10 @@ public sealed class CleanupExecutor
         _volumeIdentityProvider = volumeIdentityProvider;
         _fileMetadataProvider = fileMetadataProvider ?? new WindowsFileMetadataProvider();
         _driveSpaceReader = driveSpaceReader;
+        _enforceReadOnlyDiagnosticMode = enforceReadOnlyDiagnosticMode;
     }
+
+    public bool IsReadOnlyDiagnosticMode => ProductBuildPolicy.IsReadOnlyDiagnosticBuild || _enforceReadOnlyDiagnosticMode;
 
     public CleanupAuditReport? LastAuditReport { get; private set; }
 
@@ -60,6 +87,28 @@ public sealed class CleanupExecutor
         (long driveTotalBytes, long driveFreeBefore) = _driveSpaceReader != null
             ? _driveSpaceReader(envDriveRoot)
             : TryGetDriveSpace(envDriveRoot);
+
+        // G0 Hard Read-Only Diagnostic Candidate Gate: zero commands, zero recycle, zero permanent deletes!
+        if (IsReadOnlyDiagnosticMode && !request.IsDryRun)
+        {
+            const string roMsg = "当前版本为只读诊断候选版，执行层已硬性阻断所有实际清理与系统维护操作（零命令、零写入）。";
+            var roResults = items.Select(item => new CleanupExecutionItemResult(
+                item.Id, item.Category, item.TargetPath, item.Tier,
+                ResolveEffectiveDeletionMode(item, request),
+                Math.Max(0L, item.EstimatedBytes), Math.Max(0L, item.EstimatedBytes), 0L, 0, 0,
+                "BlockedReadOnlyDiagnosticBuild", roMsg)).ToArray();
+
+            return FinalizeAndWriteReport(
+                request, roResults, driveTotalBytes, driveFreeBefore, driveFreeBefore,
+                estimatedReclaimBytes: 0L, actualItemReclaimedBytes: 0L,
+                totalDeletedFiles: 0, totalSkippedItems: 0, totalBlockedItems: roResults.Length,
+                totalNotStartedItems: 0, totalGuidedItems: 0,
+                plannedRecycleBytes: 0L, plannedImmediateReleaseBytes: 0L,
+                actualRecycledBytes: 0L, actualPermanentDeletedBytes: 0L,
+                rawSelectedBytes: items.Sum(i => Math.Max(0L, i.EstimatedBytes)),
+                anyRecycled: false, anyWindowsOldGuided: false, wasCancelled: false,
+                extraGuidance: [roMsg]);
+        }
 
         // P0-01: Independent executor-level validation of session, drive root, and LIVE volume identity
         string? sessionMismatchMsg = null;
@@ -112,8 +161,13 @@ public sealed class CleanupExecutor
                 extraGuidance: [sessionMismatchMsg]);
         }
 
-        // P0-04: Reject mixed MoveToRecycleBin + Empty Recycle Bin on same drive before ANY execution
+        // P0-04 & v2.3 batch isolation: Reject mixed MoveToRecycleBin + irreversible maintenance before ANY execution
         bool hasEmptyRecycleBin = items.Any(i => i.SpecialHandler == SpecialHandlerKind.RecycleBin);
+        bool hasOtherIrreversibleMaintenance = items.Any(i =>
+            i.SpecialHandler != SpecialHandlerKind.None &&
+            i.SpecialHandler != SpecialHandlerKind.RecycleBin &&
+            CleanupPlanBuilder.IsIrreversibleSpecialHandler(i.SpecialHandler) &&
+            (!i.RequiresElevation || request.Environment.IsElevated));
         bool hasMoveToRecycleBin = items.Any(i =>
             i.SpecialHandler == SpecialHandlerKind.None &&
             i.IsDeletable &&
@@ -141,18 +195,63 @@ public sealed class CleanupExecutor
                 extraGuidance: [conflictMsg]);
         }
 
-        // B01 + B02: Freeze manifest plan when not supplied; when supplied, apply latest exclusions & policy WITHOUT re-expanding!
-        var planBuilder = new CleanupPlanBuilder(_pathGuard);
+        if (hasOtherIrreversibleMaintenance && hasMoveToRecycleBin)
+        {
+            const string mixMsg = "执行器拒绝：普通回收清理与不可恢复系统维护必须分批核对和执行，请取消其中一类后分别处理。";
+            var mixResults = items.Select(item => new CleanupExecutionItemResult(
+                item.Id, item.Category, item.TargetPath, item.Tier,
+                ResolveEffectiveDeletionMode(item, request),
+                Math.Max(0L, item.EstimatedBytes), Math.Max(0L, item.EstimatedBytes), 0L, 0, 0,
+                "BlockedConflict", mixMsg)).ToArray();
+
+            return FinalizeAndWriteReport(
+                request, mixResults, driveTotalBytes, driveFreeBefore, driveFreeBefore,
+                estimatedReclaimBytes: 0L, actualItemReclaimedBytes: 0L,
+                totalDeletedFiles: 0, totalSkippedItems: 0, totalBlockedItems: mixResults.Length,
+                totalNotStartedItems: 0, totalGuidedItems: 0,
+                plannedRecycleBytes: 0L, plannedImmediateReleaseBytes: 0L,
+                actualRecycledBytes: 0L, actualPermanentDeletedBytes: 0L,
+                rawSelectedBytes: items.Sum(i => Math.Max(0L, i.EstimatedBytes)),
+                anyRecycled: false, anyWindowsOldGuided: false, wasCancelled: false,
+                extraGuidance: [mixMsg]);
+        }
+
+        // B01 / v2.4 Batch 1: Strict item-by-item validation of request against approved plan BEFORE ANY command or recycle call
+        if (request.ApprovedPlan != null)
+        {
+            (bool planMatchOk, string? planMismatchCode, string? planMismatchMsg) =
+                CleanupPlanBuilder.ValidateExecutionRequestAgainstApprovedPlan(request.ApprovedPlan, request);
+            if (!planMatchOk)
+            {
+                string statusCode = planMismatchCode ?? "BlockedPlanMismatch";
+                string msg = planMismatchMsg ?? "实际请求与已批准计划不一致，整批已拒绝（零命令）。";
+                var mismatchResults = items.Select(item => new CleanupExecutionItemResult(
+                    item.Id, item.Category, item.TargetPath, item.Tier,
+                    ResolveEffectiveDeletionMode(item, request),
+                    Math.Max(0L, item.EstimatedBytes), Math.Max(0L, item.EstimatedBytes), 0L, 0, 0,
+                    statusCode, msg)).ToArray();
+
+                return FinalizeAndWriteReport(
+                    request, mismatchResults, driveTotalBytes, driveFreeBefore, driveFreeBefore,
+                    estimatedReclaimBytes: 0L, actualItemReclaimedBytes: 0L,
+                    totalDeletedFiles: 0, totalSkippedItems: 0, totalBlockedItems: mismatchResults.Length,
+                    totalNotStartedItems: 0, totalGuidedItems: 0,
+                    plannedRecycleBytes: 0L, plannedImmediateReleaseBytes: 0L,
+                    actualRecycledBytes: 0L, actualPermanentDeletedBytes: 0L,
+                    rawSelectedBytes: items.Sum(i => Math.Max(0L, i.EstimatedBytes)),
+                    anyRecycled: false, anyWindowsOldGuided: false, wasCancelled: false,
+                    extraGuidance: [msg]);
+            }
+        }
+
+        // B01 + B02: Freeze manifest plan when not supplied; when supplied, strictly SHRINK ONLY from approved plan!
+        var planBuilder = new CleanupPlanBuilder(_pathGuard, _fileMetadataProvider);
         CleanupPlan plan = request.ApprovedPlan != null
-            ? planBuilder.ApplyConfirmedPolicyToFrozenPlan(
+            ? planBuilder.ShrinkApprovedPlanForExecution(
                 request.ApprovedPlan,
                 request.Environment,
                 items,
                 apps,
-                request.L1DeletionMode,
-                request.L2DeletionMode,
-                request.ExplicitHighRiskConfirmed,
-                request.PermanentDeleteVerifiedRebuildableOnly,
                 request.DuplicateGroups)
             : planBuilder.BuildPlan(
                 env: request.Environment,
@@ -166,10 +265,38 @@ public sealed class CleanupExecutor
                 activeVolumeId: activeVolumeId,
                 duplicateGroups: request.DuplicateGroups,
                 utcNowOverride: null,
-                cancellationToken: cancellationToken);
+                cancellationToken: cancellationToken,
+                retainedCopyOverrides: request.RetainedCopyOverrides,
+                allowPermanentFallbackForLongPaths: request.AllowPermanentFallbackForLongPaths);
 
-        var dupRetainedByPath = BuildDuplicateRetainedSnapshotMap(plan.RetainedDuplicates, request.DuplicateGroups, request.RetainedCopyOverrides);
+        if (!plan.IsValid)
+        {
+            string rejectStatus = plan.HasRecycleAndEmptyConflict ? "BlockedConflict" : "Blocked";
+            string rejectMsg = plan.RejectionMessage ?? "计划无效，已拒绝执行。";
+            var rejectResults = items.Select(item => new CleanupExecutionItemResult(
+                item.Id, item.Category, item.TargetPath, item.Tier,
+                ResolveEffectiveDeletionMode(item, request),
+                Math.Max(0L, item.EstimatedBytes), Math.Max(0L, item.EstimatedBytes), 0L, 0, 0,
+                rejectStatus, rejectMsg)).ToArray();
+
+            return FinalizeAndWriteReport(
+                request, rejectResults, driveTotalBytes, driveFreeBefore, driveFreeBefore,
+                estimatedReclaimBytes: 0L, actualItemReclaimedBytes: 0L,
+                totalDeletedFiles: 0, totalSkippedItems: 0, totalBlockedItems: rejectResults.Length,
+                totalNotStartedItems: 0, totalGuidedItems: 0,
+                plannedRecycleBytes: 0L, plannedImmediateReleaseBytes: 0L,
+                actualRecycledBytes: 0L, actualPermanentDeletedBytes: 0L,
+                rawSelectedBytes: items.Sum(i => Math.Max(0L, i.EstimatedBytes)),
+                anyRecycled: false, anyWindowsOldGuided: false, wasCancelled: false,
+                extraGuidance: [rejectMsg]);
+        }
+
+        var (retainedByPath, retainedByPhysId, dupRetainedByPath, dupRetainedByPhysId, dupRetainedByGroupId) =
+            BuildDuplicateRetainedLookupTables(plan.RetainedDuplicates, request.DuplicateGroups, request.RetainedCopyOverrides, _fileMetadataProvider);
+        var pausedGroupIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var submittedFileKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var planItemsById = plan.Items.ToDictionary(p => p.ItemId, StringComparer.OrdinalIgnoreCase);
+        var extraGuidance = new List<string>();
 
         var results = new List<CleanupExecutionItemResult>(items.Count);
         long rawSelectedBytes = plan.RawSelectedUniqueBytes;
@@ -208,14 +335,14 @@ public sealed class CleanupExecutor
                     continue;
                 }
 
-                // 2. Explicit high-risk confirmation gate
-                if (item.RequiresExplicitSelection && !request.ExplicitHighRiskConfirmed)
+                // 2. Explicit high-risk / maintenance confirmation gate (independent of UI!)
+                if ((item.RequiresExplicitSelection || item.SpecialHandler != SpecialHandlerKind.None) && !request.ExplicitHighRiskConfirmed)
                 {
                     totalBlockedItems++;
                     results.Add(new CleanupExecutionItemResult(
                         item.Id, item.Category, item.TargetPath, item.Tier, effectiveMode,
                         item.EstimatedBytes, item.EstimatedBytes, 0L, 0, 0,
-                        "Blocked", "High-risk or manual-selection item requires ExplicitHighRiskConfirmed=true."));
+                        "Blocked", "不可恢复系统维护或人工确认项目必须获得明确授权 (ExplicitHighRiskConfirmed=true)。"));
                     continue;
                 }
 
@@ -253,25 +380,47 @@ public sealed class CleanupExecutor
                     continue;
                 }
 
-                // P0-03 & B03: Block if duplicate retained copy is missing, aliased to same physical file, or tampered with
-                planItemsById.TryGetValue(item.Id, out PlannedItemSummary? plannedItem);
-                if (plannedItem != null && plannedItem.Disposition == PlannedItemDisposition.Blocked)
+                // P0-03 & B03: Independent hard block on retained copies & live verification of retained copy BEFORE generic Blocked disposition
+                if (!planItemsById.TryGetValue(item.Id, out PlannedItemSummary? plannedItem))
                 {
                     totalBlockedItems++;
                     results.Add(new CleanupExecutionItemResult(
                         item.Id, item.Category, guard.NormalizedPath, item.Tier, effectiveMode,
                         item.EstimatedBytes, item.EstimatedBytes, 0L, 0, 0,
-                        "Blocked", plannedItem.Reason));
+                        "BlockedPlanItemMismatch", $"执行器拒绝：条目 '{item.Id}' 未命中已批准计划，已跳过执行。"));
+                    continue;
+                }
+                if (item.SpecialHandler == SpecialHandlerKind.None &&
+                    item.Kind == TargetKind.SingleFile &&
+                    retainedByPath.ContainsKey(guard.NormalizedPath))
+                {
+                    totalBlockedItems++;
+                    results.Add(new CleanupExecutionItemResult(
+                        item.Id, item.Category, guard.NormalizedPath, item.Tier, effectiveMode,
+                        item.EstimatedBytes, item.EstimatedBytes, 0L, 0, 0,
+                        "Blocked", "该文件为重复组指定保留副本，不可执行清理。"));
                     continue;
                 }
 
-                if (dupRetainedByPath.TryGetValue(guard.NormalizedPath, out RetainedDuplicateSnapshot? retainedSnap) &&
-                    !string.Equals(retainedSnap.RetainedCanonicalPath, guard.NormalizedPath, StringComparison.OrdinalIgnoreCase))
+                if (item.SpecialHandler == SpecialHandlerKind.None &&
+                    dupRetainedByPath.TryGetValue(guard.NormalizedPath, out RetainedDuplicateSnapshot? retainedSnap) &&
+                    !string.Equals(ProtectedPathCatalog.CanonicalizePath(retainedSnap.RetainedCanonicalPath), guard.NormalizedPath, StringComparison.OrdinalIgnoreCase))
                 {
+                    if (pausedGroupIds.Contains(retainedSnap.GroupId))
+                    {
+                        totalSkippedItems++;
+                        results.Add(new CleanupExecutionItemResult(
+                            item.Id, item.Category, guard.NormalizedPath, item.Tier, effectiveMode,
+                            item.EstimatedBytes, item.EstimatedBytes, 0L, 0, 1,
+                            "SkippedRetainedCopyChanged", "同组保留副本校验失败，已暂停整组。"));
+                        continue;
+                    }
+
                     (bool retainedValid, string? invalidStatus, string? invalidMsg) = VerifyRetainedDuplicateCopy(
                         guard.NormalizedPath, retainedSnap, _fileMetadataProvider);
                     if (!retainedValid)
                     {
+                        pausedGroupIds.Add(retainedSnap.GroupId);
                         totalSkippedItems++;
                         results.Add(new CleanupExecutionItemResult(
                             item.Id, item.Category, guard.NormalizedPath, item.Tier, effectiveMode,
@@ -279,6 +428,26 @@ public sealed class CleanupExecutor
                             invalidStatus!, invalidMsg!));
                         continue;
                     }
+                }
+
+                if (plannedItem != null &&
+                    plannedItem.Disposition is PlannedItemDisposition.Blocked
+                        or PlannedItemDisposition.PendingConfirmation
+                        or PlannedItemDisposition.ElevationRequired &&
+                    !request.IsDryRun)
+                {
+                    totalBlockedItems++;
+                    string blockCode = plannedItem.Disposition switch
+                    {
+                        PlannedItemDisposition.PendingConfirmation => "BlockedPlanPendingConfirmation",
+                        PlannedItemDisposition.ElevationRequired => "BlockedPlanElevationChanged",
+                        _ => "Blocked"
+                    };
+                    results.Add(new CleanupExecutionItemResult(
+                        item.Id, item.Category, guard.NormalizedPath, item.Tier, effectiveMode,
+                        item.EstimatedBytes, item.EstimatedBytes, 0L, 0, 0,
+                        blockCode, plannedItem.Reason));
+                    continue;
                 }
 
                 long beforeBytes = item.SpecialHandler != SpecialHandlerKind.None
@@ -298,14 +467,77 @@ public sealed class CleanupExecutor
                     continue;
                 }
 
-                // 6. Execute Special Handlers
+                // 6. Execute Special Handlers (WindowsUpdateDownload MUST execute strictly from frozen manifest!)
                 if (item.SpecialHandler != SpecialHandlerKind.None)
                 {
+                    // Fail closed if an unfilterable whole-cache API intersects any user exclusion path
+                    IReadOnlyList<string> exConflicts = CleanupPlanBuilder.FindUnfilterableMaintenanceExclusionConflicts(
+                        item, guard.NormalizedPath, request.Environment);
+                    if (exConflicts.Count > 0)
+                    {
+                        totalBlockedItems++;
+                        string conflictMsg = $"系统维护 API 无法按子路径过滤，与用户排除路径冲突已阻断（零命令）：{string.Join("；", exConflicts)}";
+                        extraGuidance.Add(conflictMsg);
+                        results.Add(new CleanupExecutionItemResult(
+                            item.Id, item.Category, guard.NormalizedPath, item.Tier, effectiveMode,
+                            beforeBytes, beforeBytes, 0L, 0, 0,
+                            "BlockedExclusionConflict", conflictMsg));
+                        continue;
+                    }
+
+                    Func<CancellationToken, Task<CleanupExecutionItemResult>>? frozenCallback = null;
+                    if (item.SpecialHandler == SpecialHandlerKind.WindowsUpdateDownload)
+                    {
+                        IReadOnlyList<PlannedFileEntry> wuFiles = plannedItem?.ExpandedFiles ?? [];
+                        // Empty or non-executable update manifest MUST exit before touching wuauserv!
+                        if (plannedItem == null ||
+                            plannedItem.Disposition != PlannedItemDisposition.ReadyToExecute ||
+                            wuFiles.Count == 0)
+                        {
+                            int skippedCount = Math.Max(1,
+                                (plannedItem?.SkippedInaccessibleCount ?? 0) + (plannedItem?.SkippedLongPathCount ?? 0));
+                            string skipStatus = (plannedItem?.SkippedInaccessibleCount ?? 0) > 0
+                                ? "SkippedLocked"
+                                : (plannedItem?.SkippedLongPathCount ?? 0) > 0
+                                    ? "SkippedLongPath"
+                                    : "SkippedEmptyOrRetained";
+                            totalSkippedItems += skippedCount;
+                            results.Add(new CleanupExecutionItemResult(
+                                item.Id, item.Category, guard.NormalizedPath, item.Tier, DeletionMode.PermanentDelete,
+                                beforeBytes, beforeBytes, 0L, 0, skippedCount,
+                                skipStatus,
+                                "更新缓存冻结清单无可处理文件，未操作 wuauserv 服务。"));
+                            continue;
+                        }
+
+                        frozenCallback = ct =>
+                        {
+                            (CleanupExecutionItemResult r, _, _) = ExecutePlannedFileManifest(
+                                item,
+                                guard.NormalizedPath,
+                                DeletionMode.PermanentDelete,
+                                beforeBytes,
+                                wuFiles,
+                                plannedItem,
+                                request,
+                                retainedByPath,
+                                retainedByPhysId,
+                                dupRetainedByPath,
+                                dupRetainedByPhysId,
+                                dupRetainedByGroupId,
+                                pausedGroupIds,
+                                submittedFileKeys,
+                                ct);
+                            return Task.FromResult(r);
+                        };
+                    }
+
                     CleanupExecutionItemResult specialRes = await _specialHandlers.ExecuteAsync(
                         item with { TargetPath = guard.NormalizedPath },
                         request,
                         beforeBytes,
-                        cancellationToken).ConfigureAwait(false);
+                        cancellationToken,
+                        frozenCallback).ConfigureAwait(false);
 
                     if (item.SpecialHandler == SpecialHandlerKind.WindowsOld)
                     {
@@ -313,8 +545,21 @@ public sealed class CleanupExecutor
                         totalGuidedItems++;
                     }
 
-                    actualItemReclaimedBytes += specialRes.ReclaimedBytes;
-                    actualPermanentDeletedBytes += specialRes.ReclaimedBytes;
+                    if (specialRes.Status.Contains("RestoreWarning", StringComparison.OrdinalIgnoreCase) ||
+                        specialRes.Status.Contains("FailedServiceRestore", StringComparison.OrdinalIgnoreCase))
+                    {
+                        extraGuidance.Add(specialRes.Message);
+                    }
+
+                    if (specialRes.IsReclaimedBytesUnknown)
+                    {
+                        extraGuidance.Add($"维护项 '{item.DisplayName}' 执行后空间查询失败/超时，释放量未知（未计入已确认永久释放字节）。");
+                    }
+                    else
+                    {
+                        actualItemReclaimedBytes += specialRes.ReclaimedBytes;
+                        actualPermanentDeletedBytes += specialRes.ReclaimedBytes;
+                    }
                     totalDeletedFiles += specialRes.DeletedFiles;
                     totalSkippedItems += specialRes.SkippedLockedItems;
                     results.Add(specialRes);
@@ -329,8 +574,15 @@ public sealed class CleanupExecutor
                     effectiveMode,
                     beforeBytes,
                     manifestFiles,
+                    plannedItem,
                     request,
+                    retainedByPath,
+                    retainedByPhysId,
                     dupRetainedByPath,
+                    dupRetainedByPhysId,
+                    dupRetainedByGroupId,
+                    pausedGroupIds,
+                    submittedFileKeys,
                     cancellationToken);
 
                 if (recycledBytes > 0)
@@ -351,9 +603,36 @@ public sealed class CleanupExecutor
 
             progress?.Report(new CleanupProgressUpdate(items.Count, items.Count, "正在生成审计报告..."));
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException ex)
         {
             wasCancelled = true;
+            if (ex is CleanupItemCancelledException itemCancelled)
+            {
+                results.Add(itemCancelled.ItemResult);
+                if (itemCancelled.RecycledBytes > 0)
+                {
+                    anyRecycled = true;
+                    actualRecycledBytes += itemCancelled.RecycledBytes;
+                }
+                if (itemCancelled.PermanentBytes > 0)
+                {
+                    actualPermanentDeletedBytes += itemCancelled.PermanentBytes;
+                }
+                if (!itemCancelled.ItemResult.IsReclaimedBytesUnknown)
+                {
+                    actualItemReclaimedBytes += itemCancelled.ItemResult.ReclaimedBytes;
+                }
+                totalDeletedFiles += itemCancelled.ItemResult.DeletedFiles;
+                totalSkippedItems += itemCancelled.ItemResult.SkippedLockedItems;
+                foreach (string w in itemCancelled.RecoveryWarnings)
+                {
+                    if (!string.IsNullOrWhiteSpace(w))
+                    {
+                        extraGuidance.Add(w);
+                    }
+                }
+            }
+
             // P1-08: Record every item that was not yet started so partial audit report is complete
             var processedIds = results.Select(r => r.ItemId).ToHashSet(StringComparer.OrdinalIgnoreCase);
             foreach (ScanCandidateItem pending in items)
@@ -367,6 +646,8 @@ public sealed class CleanupExecutor
                     "NotStarted", "操作已取消，此项尚未开始处理。"));
             }
 
+            extraGuidance.Add("任务在中途被取消；已处理项目不会自动回滚，请根据明细及回收站状态核实。");
+
             (_, long cancelFreeAfter) = _driveSpaceReader != null
                 ? _driveSpaceReader(envDriveRoot)
                 : TryGetDriveSpace(envDriveRoot);
@@ -378,7 +659,7 @@ public sealed class CleanupExecutor
                 plan.PlannedRecycleBytes, plan.PlannedImmediateReleaseBytes,
                 actualRecycledBytes, actualPermanentDeletedBytes,
                 rawSelectedBytes, anyRecycled, anyWindowsOldGuided, wasCancelled: true,
-                extraGuidance: ["任务在中途被取消；已处理项目不会自动回滚，请根据明细及回收站状态核实。"]);
+                extraGuidance: extraGuidance);
 
             throw;
         }
@@ -394,7 +675,7 @@ public sealed class CleanupExecutor
             plan.PlannedRecycleBytes, plan.PlannedImmediateReleaseBytes,
             actualRecycledBytes, actualPermanentDeletedBytes,
             rawSelectedBytes, anyRecycled, anyWindowsOldGuided, wasCancelled,
-            extraGuidance: null);
+            extraGuidance: extraGuidance.Count > 0 ? extraGuidance : null);
     }
 
     private CleanupAuditReport FinalizeAndWriteReport(
@@ -481,11 +762,16 @@ public sealed class CleanupExecutor
             RawSelectedBytes: rawSelectedBytes);
 
         (string jsonPath, string mdPath) = _auditWriter.Write(draftReport, request.AuditOutputDirectory);
+        string fileStem = Path.GetFileNameWithoutExtension(jsonPath);
+        string batchId = fileStem.StartsWith("audit_", StringComparison.OrdinalIgnoreCase)
+            ? fileStem["audit_".Length..]
+            : fileStem;
 
         CleanupAuditReport finalized = draftReport with
         {
             JsonReportPath = jsonPath,
-            MarkdownReportPath = mdPath
+            MarkdownReportPath = mdPath,
+            AuditBatchId = batchId
         };
         LastAuditReport = finalized;
         return finalized;
@@ -497,21 +783,54 @@ public sealed class CleanupExecutor
         DeletionMode effectiveMode,
         long beforeBytes,
         IReadOnlyList<PlannedFileEntry> manifestFiles,
+        PlannedItemSummary? plannedItem,
         CleanupExecutionRequest request,
+        Dictionary<string, RetainedDuplicateSnapshot> retainedByPath,
+        Dictionary<string, RetainedDuplicateSnapshot> retainedByPhysId,
         Dictionary<string, RetainedDuplicateSnapshot> dupRetainedByPath,
+        Dictionary<string, RetainedDuplicateSnapshot> dupRetainedByPhysId,
+        Dictionary<string, RetainedDuplicateSnapshot> dupRetainedByGroupId,
+        HashSet<string> pausedGroupIds,
+        HashSet<string> submittedFileKeys,
         CancellationToken cancellationToken)
     {
+        int plannedLongPathSkipped = plannedItem?.SkippedLongPathCount ?? 0;
+        int plannedInaccessibleSkipped = plannedItem?.SkippedInaccessibleCount ?? 0;
+        int skipped = plannedLongPathSkipped + plannedInaccessibleSkipped;
+
         if (manifestFiles.Count == 0)
         {
+            string emptyStatus = plannedLongPathSkipped > 0
+                ? "SkippedLongPath"
+                : plannedInaccessibleSkipped > 0
+                    ? "SkippedLocked"
+                    : "SkippedEmptyOrRetained";
+            string emptyMsg = plannedLongPathSkipped > 0
+                ? $"计划阶段已跳过 {plannedLongPathSkipped} 个超过 259 字符回收站上限的文件（未静默永久删除）。"
+                : plannedInaccessibleSkipped > 0
+                    ? $"核对阶段有 {plannedInaccessibleSkipped} 个文件被占用或不可读，已安全跳过。"
+                    : "展开清单中无可处理文件（可能均受保护、为保留副本、在保留期内或已消失）。";
             return (new CleanupExecutionItemResult(
                 item.Id, item.Category, normalizedTarget, item.Tier, effectiveMode,
-                beforeBytes, beforeBytes, 0L, 0, 0,
-                "SkippedEmptyOrRetained", "展开清单中无可处理文件（可能均受保护、在保留期内或已消失）。"), 0L, 0L);
+                beforeBytes, beforeBytes, 0L, 0, skipped,
+                emptyStatus, emptyMsg), 0L, 0L);
         }
 
-        var validatedFiles = new List<PlannedFileEntry>(manifestFiles.Count);
-        int skipped = 0;
+        int retainedFailureCount = 0;
+        int runtimeSkipped = 0;
+        string? firstRetainedFailureStatus = null;
         var notes = new List<string>();
+        if (plannedLongPathSkipped > 0)
+        {
+            notes.Add($"计划阶段已跳过 {plannedLongPathSkipped} 个超过 259 字符路径。");
+        }
+        if (plannedInaccessibleSkipped > 0)
+        {
+            notes.Add($"核对阶段已跳过 {plannedInaccessibleSkipped} 个不可读/锁定文件。");
+        }
+
+        string envDriveRoot = ProtectedPathCatalog.CanonicalizePath(request.Environment.TargetDriveRoot);
+        var retainedPhysIdSet = retainedByPhysId.Keys.ToHashSet(StringComparer.OrdinalIgnoreCase);
         ProtectedPathSet protectedSet = ProtectedPathCatalog.Build(request.Environment, request.InstalledSoftware ?? []);
         CleanupRule? rule = null;
         if (!string.IsNullOrWhiteSpace(item.RuleId))
@@ -521,211 +840,425 @@ public sealed class CleanupExecutor
         bool isExplicitSubException = rule?.IsExplicitSubException == true &&
                                       ProtectedPathCatalog.MatchesExplicitSubException(normalizedTarget, request.Environment);
 
-        // Pre-execution TOCTOU + content hash + active-lock + exclusion check on EVERY single file in manifest
-        foreach (PlannedFileEntry f in manifestFiles)
+        int deleted = 0;
+        int recycledCount = 0;
+        int permanentCount = 0;
+        long recycledBytes = 0L;
+        long permanentBytes = 0L;
+        bool dispatchedRecycle = false;
+        bool dispatchedPermanent = false;
+        var fileDetails = new List<CleanupFileActionDetail>();
+
+        // Just-in-time per-file verification and immediate dispatch:
+        // Always execute recoverable MoveToRecycleBin entries BEFORE irreversible PermanentDelete entries,
+        // so failures or cancellations during the recoverable phase avoid unnecessary permanent deletion.
+        // Note on OS API boundary: Windows Shell IFileOperation accepts IShellItem/path rather than an
+        // exclusive SafeFileHandle, so RecycleBin cannot atomically prevent a swap between check and
+        // Shell submit; per-file JIT verification minimizes that window. PermanentDelete uses
+        // HandleBoundFileDeleter exclusively on a single locked kernel handle (fail-closed if unsupported).
+        try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            string longPath = ProtectedPathCatalog.ToLongIoPath(f.CanonicalPath);
+            IEnumerable<PlannedFileEntry> orderedManifestFiles = manifestFiles
+                .OrderBy(entry => entry.EffectiveMode == DeletionMode.MoveToRecycleBin ? 0 : 1);
+            foreach (PlannedFileEntry f in orderedManifestFiles)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+            string normFile = ProtectedPathCatalog.CanonicalizePath(f.CanonicalPath);
+            string longPath = ProtectedPathCatalog.ToLongIoPath(normFile);
+
+            // 1. Hard block designated retained copy path before touching anything
+            if (retainedByPath.ContainsKey(normFile))
+            {
+                skipped++;
+                notes.Add($"命中指定保留副本，已拒绝提交: {Path.GetFileName(normFile)}");
+                continue;
+            }
 
             if (PathGuard.GetReparsePointState(longPath) != ReparsePointState.Normal)
             {
                 skipped++;
+                runtimeSkipped++;
                 continue;
             }
 
             if (FileManifestExpander.IsExcludedOrProtectedForPruning(
-                f.CanonicalPath, isExplicitSubException, request.Environment, request.InstalledSoftware ?? [], protectedSet, out _))
+                normFile, isExplicitSubException, request.Environment, request.InstalledSoftware ?? [], protectedSet, out _))
             {
                 skipped++;
-                notes.Add($"命中排除或受保护规则，已跳过: {Path.GetFileName(f.CanonicalPath)}");
+                notes.Add($"命中排除或受保护规则，已跳过: {Path.GetFileName(normFile)}");
                 continue;
             }
 
-            if (ReadOnlyAssetPolicy.IsProtectedReadOnlyAssetFile(f.CanonicalPath, f.SizeBytes))
+            if (ReadOnlyAssetPolicy.IsProtectedReadOnlyAssetFile(normFile, f.SizeBytes))
             {
                 skipped++;
-                notes.Add($"只读资产类型不可处理，已跳过: {Path.GetFileName(f.CanonicalPath)}");
+                notes.Add($"只读资产类型不可处理，已跳过: {Path.GetFileName(normFile)}");
                 continue;
             }
 
-            if (!File.Exists(longPath))
+            // Determine dispatch route for THIS file
+            bool routeToPermanent = f.EffectiveMode == DeletionMode.PermanentDelete;
+            if (!routeToPermanent && normFile.Length > RecycleBinService.ShellMaxPath)
             {
-                skipped++;
-                continue;
-            }
-
-            // Risk 3: Strict size + write-time + physical-id + partial-hash TOCTOU check
-            try
-            {
-                var fi = new FileInfo(longPath);
-                if (fi.Length != f.SizeBytes || Math.Abs((fi.LastWriteTimeUtc - f.LastWriteTimeUtc).TotalMilliseconds) > 2000.0)
+                if (request.AllowPermanentFallbackForLongPaths)
+                {
+                    routeToPermanent = true;
+                }
+                else
                 {
                     skipped++;
-                    notes.Add($"计划后文件已变化，已跳过: {Path.GetFileName(f.CanonicalPath)}");
+                    notes.Add($"跳过超过 259 字符回收站上限的文件（AllowPermanentFallbackForLongPaths=false）: {Path.GetFileName(normFile)}");
+                    continue;
+                }
+            }
+
+            // In-batch pre-dedup guard by planned path/physical ID
+            if (submittedFileKeys.Contains($"PATH:{normFile.ToUpperInvariant()}") ||
+                (!string.IsNullOrEmpty(f.PhysicalFileId) && submittedFileKeys.Contains($"PHY:{f.PhysicalFileId.ToUpperInvariant()}")))
+            {
+                skipped++;
+                continue;
+            }
+
+            // 2. PermanentDelete: handle-bound atomic verify & delete on ONE exclusive kernel handle
+            if (routeToPermanent)
+            {
+                RetainedDuplicateSnapshot? permRetainedSnap = null;
+                if (dupRetainedByPath.TryGetValue(normFile, out var permByPath))
+                    permRetainedSnap = permByPath;
+                else if (!string.IsNullOrEmpty(f.DuplicateGroupId) && dupRetainedByGroupId.TryGetValue(f.DuplicateGroupId, out var permByGrp))
+                    permRetainedSnap = permByGrp;
+                else if (!string.IsNullOrEmpty(f.PhysicalFileId) && dupRetainedByPhysId.TryGetValue(f.PhysicalFileId, out var permByPhys))
+                    permRetainedSnap = permByPhys;
+
+                if (permRetainedSnap != null &&
+                    string.Equals(ProtectedPathCatalog.CanonicalizePath(permRetainedSnap.RetainedCanonicalPath), normFile, StringComparison.OrdinalIgnoreCase))
+                {
+                    skipped++;
+                    notes.Add($"命中指定保留副本，已拒绝提交: {Path.GetFileName(normFile)}");
                     continue;
                 }
 
+                if (permRetainedSnap != null && pausedGroupIds.Contains(permRetainedSnap.GroupId))
+                {
+                    skipped++;
+                    runtimeSkipped++;
+                    retainedFailureCount++;
+                    firstRetainedFailureStatus ??= "SkippedRetainedCopyChanged";
+                    notes.Add($"同组保留副本校验失败，已暂停整组: {Path.GetFileName(normFile)}");
+                    continue;
+                }
+
+                HandleBoundDeleteResult delRes = HandleBoundFileDeleter.VerifyAndDeletePermanentlyByHandle(
+                    f,
+                    envDriveRoot,
+                    retainedPhysIdSet,
+                    livePhysId =>
+                    {
+                        RetainedDuplicateSnapshot? snap = permRetainedSnap;
+                        if (snap == null && dupRetainedByPhysId.TryGetValue(livePhysId, out var foundByLive))
+                            snap = foundByLive;
+                        if (snap == null) return (true, null, null);
+                        if (pausedGroupIds.Contains(snap.GroupId))
+                            return (false, "SkippedRetainedCopyChanged", $"同组保留副本校验失败，已暂停整组: {Path.GetFileName(normFile)}");
+
+                        (bool ok, string? status, string? msg) = VerifyRetainedDuplicateCopy(normFile, snap, _fileMetadataProvider);
+                        if (!ok)
+                        {
+                            pausedGroupIds.Add(snap.GroupId);
+                        }
+                        return (ok, status, msg);
+                    });
+
+                if (delRes.Deleted)
+                {
+                    submittedFileKeys.Add($"PATH:{normFile.ToUpperInvariant()}");
+                    string? usedPhys = delRes.LivePhysicalFileId ?? f.PhysicalFileId;
+                    if (!string.IsNullOrEmpty(usedPhys))
+                    {
+                        submittedFileKeys.Add($"PHY:{usedPhys.ToUpperInvariant()}");
+                    }
+                    dispatchedPermanent = true;
+                    deleted++;
+                    permanentCount++;
+                    long fileSize = Math.Max(0L, f.SizeBytes);
+                    permanentBytes += fileSize;
+                    fileDetails.Add(new CleanupFileActionDetail(
+                        normFile, DeletionMode.PermanentDelete, fileSize, "PermanentDeleted", IsRecoverable: false));
+                }
+                else
+                {
+                    skipped++;
+                    runtimeSkipped++;
+                    if (delRes.FailureCode.StartsWith("SkippedRetainedCopy", StringComparison.Ordinal) ||
+                        delRes.FailureCode == "RetainedHardLinkAlias")
+                    {
+                        retainedFailureCount++;
+                        firstRetainedFailureStatus ??= delRes.FailureCode == "RetainedHardLinkAlias"
+                            ? "SkippedRetainedCopyChanged"
+                            : delRes.FailureCode;
+                    }
+                    notes.Add(delRes.Message);
+                }
+
+                continue;
+            }
+
+            // 3. MoveToRecycleBin: JIT verification right before per-file Shell recycle submission
+            if (!File.Exists(longPath))
+            {
+                skipped++;
+                runtimeSkipped++;
+                continue;
+            }
+
+            string? effectivePhysId = f.PhysicalFileId;
+            try
+            {
+                var fi = new FileInfo(longPath);
+                if (fi.Length != f.SizeBytes || fi.LastWriteTimeUtc != f.LastWriteTimeUtc)
+                {
+                    skipped++;
+                    runtimeSkipped++;
+                    notes.Add($"计划后文件已变化，已跳过: {Path.GetFileName(normFile)}");
+                    continue;
+                }
+
+                if (string.IsNullOrEmpty(f.PartialContentHash) && string.IsNullOrEmpty(f.FullContentHash))
+                {
+                    skipped++;
+                    runtimeSkipped++;
+                    notes.Add($"核对阶段缺少内容校验摘要，已跳过: {Path.GetFileName(normFile)}");
+                    continue;
+                }
+
+                FileMetadataSnapshot? liveMeta = _fileMetadataProvider.GetFileMetadata(normFile, isDirectory: false);
                 if (!string.IsNullOrEmpty(f.PhysicalFileId))
                 {
-                    FileMetadataSnapshot? liveMeta = _fileMetadataProvider.GetFileMetadata(f.CanonicalPath, isDirectory: false);
                     if (liveMeta == null || !string.Equals(liveMeta.PhysicalFileId, f.PhysicalFileId, StringComparison.OrdinalIgnoreCase))
                     {
                         skipped++;
-                        notes.Add($"文件物理身份已变化（可能被替换），已跳过: {Path.GetFileName(f.CanonicalPath)}");
+                        runtimeSkipped++;
+                        notes.Add($"文件物理身份已变化（可能被替换），已跳过: {Path.GetFileName(normFile)}");
                         continue;
                     }
                 }
 
-                if (!string.IsNullOrEmpty(f.PartialContentHash))
+                effectivePhysId = liveMeta?.PhysicalFileId ?? f.PhysicalFileId;
+                if ((!string.IsNullOrEmpty(f.PhysicalFileId) && retainedByPhysId.ContainsKey(f.PhysicalFileId)) ||
+                    (!string.IsNullOrEmpty(liveMeta?.PhysicalFileId) && retainedByPhysId.ContainsKey(liveMeta.PhysicalFileId)))
                 {
-                    string? livePartial = FileManifestExpander.ComputePartialHashSync(f.CanonicalPath, fi.Length);
-                    if (livePartial == null || !string.Equals(livePartial, f.PartialContentHash, StringComparison.Ordinal))
+                    skipped++;
+                    runtimeSkipped++;
+                    retainedFailureCount++;
+                    firstRetainedFailureStatus ??= "SkippedRetainedCopyChanged";
+                    notes.Add($"命中保留副本的物理硬链接别名，已拒绝提交: {Path.GetFileName(normFile)}");
+                    continue;
+                }
+
+                if (!string.IsNullOrEmpty(f.FullContentHash))
+                {
+                    string? liveFull = FileManifestExpander.ComputeFullSha256Sync(normFile);
+                    if (liveFull == null || !string.Equals(liveFull, f.FullContentHash, StringComparison.OrdinalIgnoreCase))
                     {
                         skipped++;
-                        notes.Add($"文件内容校验已变化（同大小改写），已跳过: {Path.GetFileName(f.CanonicalPath)}");
+                        runtimeSkipped++;
+                        notes.Add($"文件完整内容哈希已变化，已跳过: {Path.GetFileName(normFile)}");
                         continue;
                     }
                 }
+                else
+                {
+                    string? livePartial = FileManifestExpander.ComputePartialHashSync(normFile, fi.Length);
+                    if (livePartial == null || !string.Equals(livePartial, f.PartialContentHash, StringComparison.Ordinal))
+                    {
+                        skipped++;
+                        runtimeSkipped++;
+                        notes.Add($"文件内容校验已变化，已跳过: {Path.GetFileName(normFile)}");
+                        continue;
+                    }
+                }
+
+                // B03: Re-verify duplicate retained copy integrity right before submitting
+                RetainedDuplicateSnapshot? retainedSnap = null;
+                if (dupRetainedByPath.TryGetValue(normFile, out var byPath))
+                    retainedSnap = byPath;
+                else if (!string.IsNullOrEmpty(f.DuplicateGroupId) && dupRetainedByGroupId.TryGetValue(f.DuplicateGroupId, out var byGrp))
+                    retainedSnap = byGrp;
+                else if (!string.IsNullOrEmpty(effectivePhysId) && dupRetainedByPhysId.TryGetValue(effectivePhysId, out var byPhys))
+                    retainedSnap = byPhys;
+
+                if (retainedSnap != null)
+                {
+                    if (string.Equals(ProtectedPathCatalog.CanonicalizePath(retainedSnap.RetainedCanonicalPath), normFile, StringComparison.OrdinalIgnoreCase))
+                    {
+                        skipped++;
+                        notes.Add($"命中指定保留副本，已拒绝提交: {Path.GetFileName(normFile)}");
+                        continue;
+                    }
+
+                    if (pausedGroupIds.Contains(retainedSnap.GroupId))
+                    {
+                        skipped++;
+                        runtimeSkipped++;
+                        retainedFailureCount++;
+                        firstRetainedFailureStatus ??= "SkippedRetainedCopyChanged";
+                        notes.Add($"同组保留副本校验失败，已暂停整组: {Path.GetFileName(normFile)}");
+                        continue;
+                    }
+
+                    (bool retainedOk, string? retainedStatus, string? retainedErr) = VerifyRetainedDuplicateCopy(
+                        normFile, retainedSnap, _fileMetadataProvider);
+                    if (!retainedOk)
+                    {
+                        pausedGroupIds.Add(retainedSnap.GroupId);
+                        skipped++;
+                        runtimeSkipped++;
+                        retainedFailureCount++;
+                        firstRetainedFailureStatus ??= retainedStatus ?? "SkippedRetainedCopyChanged";
+                        notes.Add(retainedErr ?? $"保留副本校验失败，已跳过: {Path.GetFileName(normFile)}");
+                        continue;
+                    }
+                }
+
+                string submitKey = !string.IsNullOrEmpty(effectivePhysId)
+                    ? $"PHY:{effectivePhysId.ToUpperInvariant()}"
+                    : $"PATH:{normFile.ToUpperInvariant()}";
+                if (!submittedFileKeys.Add(submitKey))
+                {
+                    skipped++;
+                    continue;
+                }
+                submittedFileKeys.Add($"PATH:{normFile.ToUpperInvariant()}");
             }
             catch
             {
                 skipped++;
+                runtimeSkipped++;
                 continue;
             }
 
-            // B03: Re-verify duplicate retained copy integrity (existence, distinct physical ID, size, timestamp, content hash!)
-            if (dupRetainedByPath.TryGetValue(f.CanonicalPath, out RetainedDuplicateSnapshot? retainedSnap) &&
-                !string.Equals(retainedSnap.RetainedCanonicalPath, f.CanonicalPath, StringComparison.OrdinalIgnoreCase))
+            RecycleOperationResult res = _recycleBinService.MoveFilesToRecycleBin([normFile], cancellationToken);
+            deleted += res.MovedCount;
+            skipped += res.FailedCount;
+            bool movedOk = res.MovedCount > 0 && !res.FailedPaths.Any(p => string.Equals(p, normFile, StringComparison.OrdinalIgnoreCase));
+            if (movedOk)
             {
-                (bool retainedOk, _, string? retainedErr) = VerifyRetainedDuplicateCopy(
-                    f.CanonicalPath, retainedSnap, _fileMetadataProvider);
-                if (!retainedOk)
+                dispatchedRecycle = true;
+                recycledCount++;
+                long fileSize = Math.Max(0L, f.SizeBytes);
+                recycledBytes += fileSize;
+                fileDetails.Add(new CleanupFileActionDetail(
+                    normFile, DeletionMode.MoveToRecycleBin, fileSize, "Recycled", IsRecoverable: true));
+            }
+                if (!res.Succeeded && !string.IsNullOrWhiteSpace(res.Message))
                 {
-                    skipped++;
-                    notes.Add(retainedErr ?? $"保留副本校验失败，已跳过: {Path.GetFileName(f.CanonicalPath)}");
-                    continue;
+                    notes.Add(res.Message);
                 }
             }
+        }
+        catch (OperationCanceledException cancelEx)
+        {
+            if (deleted == 0 && !dispatchedRecycle && !dispatchedPermanent)
+            {
+                throw;
+            }
 
-            validatedFiles.Add(f);
+            long partialReclaimed = recycledBytes + permanentBytes;
+            long partialAfter = Math.Max(0L, beforeBytes - partialReclaimed);
+            DeletionMode partialMode = dispatchedRecycle && !dispatchedPermanent
+                ? DeletionMode.MoveToRecycleBin
+                : dispatchedPermanent && !dispatchedRecycle
+                    ? DeletionMode.PermanentDelete
+                    : effectiveMode;
+            string partialStatus = deleted > 0 ? "PartialCancelled" : "Cancelled";
+            string partialMsg = deleted > 0
+                ? $"任务中途取消：已确认处理 {deleted} 个文件（回收 {recycledCount} 个 / {AuditReportWriter.FormatBytes(recycledBytes)}，永久 {permanentCount} 个 / {AuditReportWriter.FormatBytes(permanentBytes)}），其余未处理。"
+                : "任务在处理此项时取消（未确认完成任何文件）。";
+            if (notes.Count > 0)
+            {
+                partialMsg = $"{partialMsg} {string.Join("; ", notes.Take(2))}".Trim();
+            }
+
+            var partialResult = new CleanupExecutionItemResult(
+                item.Id, item.Category, normalizedTarget, item.Tier, partialMode,
+                beforeBytes, partialAfter, partialReclaimed, deleted, skipped,
+                partialStatus, partialMsg,
+                RecycledFiles: recycledCount,
+                RecycledBytes: recycledBytes,
+                PermanentDeletedFiles: permanentCount,
+                PermanentDeletedBytes: permanentBytes,
+                FileDetails: fileDetails);
+            throw new CleanupItemCancelledException(partialResult, recycledBytes, permanentBytes, [], cancelEx);
         }
 
-        if (validatedFiles.Count == 0)
+        if (deleted == 0 && !dispatchedRecycle && !dispatchedPermanent)
         {
+            string skipStatus = retainedFailureCount > 0 && retainedFailureCount == runtimeSkipped && firstRetainedFailureStatus != null
+                ? firstRetainedFailureStatus
+                : "SkippedModifiedOrLocked";
             return (new CleanupExecutionItemResult(
                 item.Id, item.Category, normalizedTarget, item.Tier, effectiveMode,
                 beforeBytes, beforeBytes, 0L, 0, skipped,
-                "SkippedModifiedOrLocked", notes.Count > 0 ? string.Join("; ", notes.Take(3)) : "All files in manifest were skipped or changed."), 0L, 0L);
-        }
-
-        // Risk 2: Dispatch strictly PER-FILE EffectiveMode so PermanentDeleteVerifiedRebuildableOnly never leaks to non-verified files!
-        var toRecycle = validatedFiles.Where(f => f.EffectiveMode == DeletionMode.MoveToRecycleBin).ToList();
-        var toPermanent = validatedFiles.Where(f => f.EffectiveMode == DeletionMode.PermanentDelete).ToList();
-
-        int deleted = 0;
-        long recycledBytes = 0L;
-        long permanentBytes = 0L;
-
-        if (toRecycle.Count > 0)
-        {
-            var shellEligible = new List<PlannedFileEntry>();
-            var longPaths = new List<PlannedFileEntry>();
-            foreach (PlannedFileEntry f in toRecycle)
-            {
-                if (f.CanonicalPath.Length > RecycleBinService.ShellMaxPath)
-                    longPaths.Add(f);
-                else
-                    shellEligible.Add(f);
-            }
-
-            if (shellEligible.Count > 0)
-            {
-                RecycleOperationResult res = _recycleBinService.MoveFilesToRecycleBin(
-                    shellEligible.Select(f => f.CanonicalPath).ToArray(),
-                    cancellationToken);
-                deleted += res.MovedCount;
-                skipped += res.FailedCount;
-                var failedSet = res.FailedPaths.ToHashSet(StringComparer.OrdinalIgnoreCase);
-                recycledBytes += shellEligible
-                    .Where(f => !failedSet.Contains(f.CanonicalPath))
-                    .Sum(f => Math.Max(0L, f.SizeBytes));
-                if (!res.Succeeded) notes.Add(res.Message);
-            }
-
-            if (longPaths.Count > 0)
-            {
-                if (request.AllowPermanentFallbackForLongPaths)
-                {
-                    int permDel = 0;
-                    foreach (PlannedFileEntry lp in longPaths)
-                    {
-                        cancellationToken.ThrowIfCancellationRequested();
-                        if (TryDeleteSingleFilePermanently(lp.CanonicalPath))
-                        {
-                            permDel++;
-                            permanentBytes += Math.Max(0L, lp.SizeBytes);
-                        }
-                        else
-                        {
-                            skipped++;
-                        }
-                    }
-                    deleted += permDel;
-                    notes.Add($"Permanently deleted {permDel}/{longPaths.Count} path(s) exceeding 259 chars (fallback authorized).");
-                }
-                else
-                {
-                    skipped += longPaths.Count;
-                    notes.Add($"Skipped {longPaths.Count} path(s) exceeding 259-char Recycle Bin limit (AllowPermanentFallbackForLongPaths=false).");
-                }
-            }
-        }
-
-        if (toPermanent.Count > 0)
-        {
-            foreach (PlannedFileEntry f in toPermanent)
-            {
-                cancellationToken.ThrowIfCancellationRequested();
-                if (TryDeleteSingleFilePermanently(f.CanonicalPath))
-                {
-                    deleted++;
-                    permanentBytes += Math.Max(0L, f.SizeBytes);
-                }
-                else
-                {
-                    skipped++;
-                }
-            }
+                skipStatus, notes.Count > 0 ? string.Join("; ", notes.Take(3)) : "All files in manifest were skipped or changed."), 0L, 0L);
         }
 
         long reclaimedBytes = recycledBytes + permanentBytes;
-        if (item.Kind is TargetKind.DirectoryContents or TargetKind.SupersededDirectory &&
-            Directory.Exists(ProtectedPathCatalog.ToLongIoPath(normalizedTarget)))
+        if (item.Kind is TargetKind.DirectoryContents or TargetKind.SupersededDirectory ||
+            item.SpecialHandler == SpecialHandlerKind.WindowsUpdateDownload)
         {
             bool removeRoot = item.RemoveContainerIfEmpty && item.Kind == TargetKind.SupersededDirectory;
-            RemoveEmptySubdirectoriesSafe(normalizedTarget, removeRoot: removeRoot);
+            RemoveFrozenEmptyDirectoriesSafe(
+                plannedItem?.FrozenRemovableDirectories,
+                normalizedTarget,
+                removeRoot,
+                isExplicitSubException,
+                request.Environment,
+                request.InstalledSoftware ?? [],
+                protectedSet);
         }
 
         long afterBytes = Math.Max(0L, beforeBytes - reclaimedBytes);
-        DeletionMode reportedMode = toRecycle.Count > 0 && toPermanent.Count == 0
+        DeletionMode reportedMode = dispatchedRecycle && !dispatchedPermanent
             ? DeletionMode.MoveToRecycleBin
-            : toPermanent.Count > 0 && toRecycle.Count == 0
+            : dispatchedPermanent && !dispatchedRecycle
                 ? DeletionMode.PermanentDelete
                 : effectiveMode;
 
-        string status = reportedMode == DeletionMode.MoveToRecycleBin
-            ? (skipped > 0 && deleted == 0 ? "RecycleFailedOrSkipped" : skipped > 0 ? "PartialCleaned" : "Recycled")
-            : (skipped > 0 && deleted == 0 ? "SkippedLocked" : skipped > 0 ? "PartialCleaned" : "Cleaned");
-
-        string message = notes.Count > 0
-            ? string.Join(" ", notes.Take(3))
+        bool isMixed = dispatchedRecycle && dispatchedPermanent;
+        string status = isMixed
+            ? (skipped > 0 ? "PartialMixedCleaned" : "MixedCleaned")
             : reportedMode == DeletionMode.MoveToRecycleBin
-                ? $"Moved {deleted} file(s) to Recycle Bin."
-                : $"Deleted {deleted} file(s).";
+                ? (skipped > 0 && deleted == 0 ? "RecycleFailedOrSkipped" : skipped > 0 ? "PartialCleaned" : "Recycled")
+                : (skipped > 0 && deleted == 0 ? "SkippedLocked" : skipped > 0 ? "PartialCleaned" : "Cleaned");
+
+        string message;
+        if (isMixed)
+        {
+            string baseMixed =
+                $"混合处理完成：移入回收站（可还原）{recycledCount} 个文件 ({AuditReportWriter.FormatBytes(recycledBytes)})，" +
+                $"永久删除（不可恢复）{permanentCount} 个文件 ({AuditReportWriter.FormatBytes(permanentBytes)})";
+            message = notes.Count > 0
+                ? $"{baseMixed}。{string.Join(" ", notes.Take(3))}"
+                : $"{baseMixed}。";
+        }
+        else
+        {
+            message = notes.Count > 0
+                ? string.Join(" ", notes.Take(3))
+                : reportedMode == DeletionMode.MoveToRecycleBin
+                    ? $"Moved {deleted} file(s) to Recycle Bin."
+                    : $"Deleted {deleted} file(s).";
+        }
 
         return (new CleanupExecutionItemResult(
             item.Id, item.Category, normalizedTarget, item.Tier, reportedMode,
-            beforeBytes, afterBytes, reclaimedBytes, deleted, skipped, status, message), recycledBytes, permanentBytes);
+            beforeBytes, afterBytes, reclaimedBytes, deleted, skipped, status, message,
+            RecycledFiles: recycledCount,
+            RecycledBytes: recycledBytes,
+            PermanentDeletedFiles: permanentCount,
+            PermanentDeletedBytes: permanentBytes,
+            FileDetails: fileDetails), recycledBytes, permanentBytes);
     }
 
     private static (bool IsValid, string? Status, string? Message) VerifyRetainedDuplicateCopy(
@@ -737,6 +1270,11 @@ public sealed class CleanupExecutor
         if (!File.Exists(retainedLong))
         {
             return (false, "SkippedRetainedCopyMissing", $"保留副本已不存在 ({retained.RetainedCanonicalPath})，已安全跳过以防止丢失唯一副本。");
+        }
+
+        if (!retained.IsVerified)
+        {
+            return (false, "SkippedRetainedCopyChanged", retained.VerificationError ?? $"保留副本在计划阶段未通过校验 ({retained.RetainedCanonicalPath})，已暂停整组。");
         }
 
         if (PathGuard.GetReparsePointState(retainedLong) != ReparsePointState.Normal)
@@ -792,7 +1330,7 @@ public sealed class CleanupExecutor
                     !string.Equals(liveRetainedFull, retained.ExpectedFullSha256, StringComparison.OrdinalIgnoreCase) ||
                     !string.Equals(liveRetainedFull, liveCandFull, StringComparison.OrdinalIgnoreCase))
                 {
-                    return (false, "SkippedRetainedCopyChanged", "保留副本完整内容哈希已变化或与待删项不一致，已暂停整组。");
+                    return (false, "SkippedRetainedCopyChanged", "保留副本完整内容哈希已变化或无法读取，已暂停整组。");
                 }
             }
         }
@@ -804,33 +1342,71 @@ public sealed class CleanupExecutor
         return (true, null, null);
     }
 
-    private static Dictionary<string, RetainedDuplicateSnapshot> BuildDuplicateRetainedSnapshotMap(
-        IReadOnlyDictionary<string, RetainedDuplicateSnapshot>? planSnapshots,
-        IReadOnlyList<DuplicateGroup>? duplicateGroups,
-        IReadOnlyDictionary<string, string>? retainedCopyOverrides)
+    private static (
+        Dictionary<string, RetainedDuplicateSnapshot> RetainedByPath,
+        Dictionary<string, RetainedDuplicateSnapshot> RetainedByPhysId,
+        Dictionary<string, RetainedDuplicateSnapshot> MemberByPath,
+        Dictionary<string, RetainedDuplicateSnapshot> MemberByPhysId,
+        Dictionary<string, RetainedDuplicateSnapshot> MemberByGroupId)
+        BuildDuplicateRetainedLookupTables(
+            IReadOnlyDictionary<string, RetainedDuplicateSnapshot>? planSnapshots,
+            IReadOnlyList<DuplicateGroup>? duplicateGroups,
+            IReadOnlyDictionary<string, string>? retainedCopyOverrides,
+            IFileMetadataProvider metadataProvider)
     {
-        var map = new Dictionary<string, RetainedDuplicateSnapshot>(StringComparer.OrdinalIgnoreCase);
-        if (duplicateGroups == null) return map;
+        var retainedByPath = new Dictionary<string, RetainedDuplicateSnapshot>(StringComparer.OrdinalIgnoreCase);
+        var retainedByPhysId = new Dictionary<string, RetainedDuplicateSnapshot>(StringComparer.OrdinalIgnoreCase);
+        var memberByPath = new Dictionary<string, RetainedDuplicateSnapshot>(StringComparer.OrdinalIgnoreCase);
+        var memberByPhysId = new Dictionary<string, RetainedDuplicateSnapshot>(StringComparer.OrdinalIgnoreCase);
+        var memberByGroupId = new Dictionary<string, RetainedDuplicateSnapshot>(StringComparer.OrdinalIgnoreCase);
 
         IReadOnlyDictionary<string, RetainedDuplicateSnapshot> source =
             planSnapshots != null && planSnapshots.Count > 0
                 ? planSnapshots
-                : CleanupPlanBuilder.BuildRetainedDuplicateSnapshots(duplicateGroups, retainedCopyOverrides);
+                : CleanupPlanBuilder.BuildRetainedDuplicateSnapshots(duplicateGroups, retainedCopyOverrides, metadataProvider);
 
-        foreach (DuplicateGroup g in duplicateGroups)
+        foreach (RetainedDuplicateSnapshot snap in source.Values)
         {
-            if (g.Files.Count == 0) continue;
-            RetainedDuplicateSnapshot snap = source.TryGetValue(g.Sha256, out var s)
-                ? s
-                : new RetainedDuplicateSnapshot(g.Sha256, ProtectedPathCatalog.CanonicalizePath(g.Files[0].FullPath),
-                    g.FileSizeBytes, g.Files[0].LastWriteTimeUtc, g.Files[0].PhysicalFileId, null, g.Sha256);
-            foreach (DuplicateFileEntry f in g.Files)
+            string normRetained = ProtectedPathCatalog.CanonicalizePath(snap.RetainedCanonicalPath);
+            retainedByPath[normRetained] = snap;
+            memberByGroupId[snap.GroupId] = snap;
+            if (!string.IsNullOrEmpty(snap.PhysicalFileId))
             {
-                map[ProtectedPathCatalog.CanonicalizePath(f.FullPath)] = snap;
+                retainedByPhysId[snap.PhysicalFileId] = snap;
             }
         }
 
-        return map;
+        if (duplicateGroups != null)
+        {
+            foreach (DuplicateGroup g in duplicateGroups)
+            {
+                if (g.Files.Count == 0) continue;
+                RetainedDuplicateSnapshot snap = source.TryGetValue(g.Sha256, out var s)
+                    ? s
+                    : new RetainedDuplicateSnapshot(g.Sha256, ProtectedPathCatalog.CanonicalizePath(g.Files[0].FullPath),
+                        g.FileSizeBytes, g.Files[0].LastWriteTimeUtc, g.Files[0].PhysicalFileId, null, g.Sha256, IsVerified: true);
+
+                string normRetained = ProtectedPathCatalog.CanonicalizePath(snap.RetainedCanonicalPath);
+                retainedByPath.TryAdd(normRetained, snap);
+                memberByGroupId.TryAdd(g.Sha256, snap);
+                if (!string.IsNullOrEmpty(snap.PhysicalFileId))
+                {
+                    retainedByPhysId.TryAdd(snap.PhysicalFileId, snap);
+                }
+
+                foreach (DuplicateFileEntry f in g.Files)
+                {
+                    string normFile = ProtectedPathCatalog.CanonicalizePath(f.FullPath);
+                    memberByPath[normFile] = snap;
+                    if (!string.IsNullOrEmpty(f.PhysicalFileId))
+                    {
+                        memberByPhysId[f.PhysicalFileId] = snap;
+                    }
+                }
+            }
+        }
+
+        return (retainedByPath, retainedByPhysId, memberByPath, memberByPhysId, memberByGroupId);
     }
 
     private static DeletionMode ResolveEffectiveDeletionMode(ScanCandidateItem item, CleanupExecutionRequest request)
@@ -1296,6 +1872,45 @@ public sealed class CleanupExecutor
         }
 
         return files;
+    }
+
+    private static void RemoveFrozenEmptyDirectoriesSafe(
+        IReadOnlyList<string>? frozenSubdirs,
+        string normalizedTarget,
+        bool removeRoot,
+        bool isExplicitSubException,
+        ScanEnvironmentContext env,
+        IReadOnlyList<InstalledSoftwareEntry> apps,
+        ProtectedPathSet protectedSet)
+    {
+        // Only remove subdirectories explicitly frozen during plan review — NEVER re-enumerate disk!
+        if (frozenSubdirs != null)
+        {
+            foreach (string rawDir in frozenSubdirs)
+            {
+                string normDir = ProtectedPathCatalog.CanonicalizePath(rawDir);
+                if (string.IsNullOrEmpty(normDir) ||
+                    string.Equals(normDir, normalizedTarget, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                if (FileManifestExpander.IsExcludedOrProtectedForPruning(
+                    normDir, isExplicitSubException, env, apps, protectedSet, out _))
+                {
+                    continue;
+                }
+
+                TryDeleteEmptyDirectory(normDir);
+            }
+        }
+
+        if (removeRoot &&
+            !FileManifestExpander.IsExcludedOrProtectedForPruning(
+                normalizedTarget, isExplicitSubException, env, apps, protectedSet, out _))
+        {
+            TryDeleteEmptyDirectory(normalizedTarget);
+        }
     }
 
     private static void RemoveEmptySubdirectoriesSafe(string directoryPath, bool removeRoot)

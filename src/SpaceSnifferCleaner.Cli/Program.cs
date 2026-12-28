@@ -81,8 +81,9 @@ internal static class Program
 
         if (options!.ShowVersion)
         {
-            string ver = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.0.0";
-            Console.WriteLine($"SpaceSnifferCleaner.Cli {ver}");
+            string ver = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.5.0";
+            string suffix = ProductBuildPolicy.IsReadOnlyDiagnosticBuild ? " (Read-Only Diagnostic)" : string.Empty;
+            Console.WriteLine($"SpaceSnifferCleaner.Cli {ver}{suffix}");
             return ExitSuccess;
         }
 
@@ -277,7 +278,7 @@ internal static class Program
                     Directory.CreateDirectory(reportDir);
                 }
 
-                string ver = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.0.0";
+                string ver = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.5.0";
                 var envelope = new CliReportEnvelope(
                     ToolVersion: ver,
                     GeneratedAtUtc: DateTime.UtcNow,

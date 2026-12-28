@@ -217,7 +217,8 @@ public sealed record DeadFileCandidate(
     string Reason,
     bool IsDeletable,
     bool IsActiveOrGrowing = false,
-    string? CategoryTag = null
+    string? CategoryTag = null,
+    string? PhysicalFileId = null
 );
 
 public sealed record ScanCandidateItem(

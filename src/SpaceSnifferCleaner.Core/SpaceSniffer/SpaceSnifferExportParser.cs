@@ -100,23 +100,24 @@ public static class SpaceSnifferExportParser
         }
     }
 
-    public static long ParseSizeBytes(string? text)
+    public static bool TryParseSizeBytes(string? text, out long bytes)
     {
+        bytes = 0L;
         if (string.IsNullOrWhiteSpace(text))
         {
-            return 0L;
+            return false;
         }
 
         Match m = SizeValueRegex.Match(text.Trim());
         if (!m.Success)
         {
-            return 0L;
+            return false;
         }
 
         string numText = m.Groups["num"].Value.Replace(",", string.Empty, StringComparison.Ordinal);
         if (!double.TryParse(numText, NumberStyles.Float, CultureInfo.InvariantCulture, out double value) || value < 0)
         {
-            return 0L;
+            return false;
         }
 
         string unit = m.Groups["unit"].Value.ToUpperInvariant();
@@ -131,13 +132,14 @@ public static class SpaceSnifferExportParser
         };
 
         double rawBytes = value * multiplier;
-        if (rawBytes >= long.MaxValue)
-        {
-            return long.MaxValue;
-        }
-
-        return (long)Math.Round(rawBytes, MidpointRounding.AwayFromZero);
+        bytes = rawBytes >= long.MaxValue
+            ? long.MaxValue
+            : (long)Math.Round(rawBytes, MidpointRounding.AwayFromZero);
+        return true;
     }
+
+    public static long ParseSizeBytes(string? text) =>
+        TryParseSizeBytes(text, out long bytes) ? bytes : 0L;
 
     public static IReadOnlyList<SpaceSnifferEntry> ParseGroupedByFolder(string content)
     {
