@@ -385,7 +385,9 @@ public sealed class CleanupExecutor
                     AuditPersistenceFailed: true,
                     AuditPersistenceError: auditWriteErr,
                     ApprovedL1DeletionMode: request.ApprovedPlan?.ApprovedL1DeletionMode,
-                    ApprovedL2DeletionMode: request.ApprovedPlan?.ApprovedL2DeletionMode);
+                    ApprovedL2DeletionMode: request.ApprovedPlan?.ApprovedL2DeletionMode,
+                    OriginalAuditBatchId: blockedBatchId,
+                    InitialAuditPersistenceError: auditWriteErr);
 
                 LastAuditReport = blockedReport;
                 return blockedReport;
@@ -940,27 +942,15 @@ public sealed class CleanupExecutor
             RawSelectedBytes: rawSelectedBytes,
             AuditBatchId: batchId,
             ApprovedL1DeletionMode: request.ApprovedPlan?.ApprovedL1DeletionMode,
-            ApprovedL2DeletionMode: request.ApprovedPlan?.ApprovedL2DeletionMode);
+            ApprovedL2DeletionMode: request.ApprovedPlan?.ApprovedL2DeletionMode,
+            OriginalAuditBatchId: batchId);
 
         // Store in-memory FIRST so completed execution facts NEVER disappear if disk persistence fails
         LastAuditReport = inMemoryReport;
 
         try
         {
-            (string jsonPath, string mdPath) = _auditWriter.Write(inMemoryReport, request.AuditOutputDirectory);
-            string fileStem = Path.GetFileNameWithoutExtension(jsonPath);
-            string persistedBatchId = fileStem.StartsWith("audit_", StringComparison.OrdinalIgnoreCase)
-                ? fileStem["audit_".Length..]
-                : fileStem;
-
-            CleanupAuditReport finalized = inMemoryReport with
-            {
-                JsonReportPath = jsonPath,
-                MarkdownReportPath = mdPath,
-                AuditBatchId = persistedBatchId,
-                AuditPersistenceFailed = false,
-                AuditPersistenceError = null
-            };
+            CleanupAuditReport finalized = _auditWriter.WriteAndFinalize(inMemoryReport, request.AuditOutputDirectory);
             LastAuditReport = finalized;
             return finalized;
         }
@@ -968,13 +958,14 @@ public sealed class CleanupExecutor
         {
             var updatedGuidance = new List<string>(recoveryGuidance)
             {
-                $"警告：审计报告落盘失败（{writeEx.Message}），本次已执行结果已保留在内存中；请使用「补存审计报告」另存至可写目录，切勿重复清理。"
+                $"{AuditReportWriter.PersistenceFailureWarningPrefix}（{writeEx.Message}），本次已执行结果已保留在内存中；请使用「补存审计报告」另存至可写目录，切勿重复清理。"
             };
             CleanupAuditReport memFallback = inMemoryReport with
             {
                 RecoveryGuidance = updatedGuidance,
                 AuditPersistenceFailed = true,
-                AuditPersistenceError = writeEx.Message
+                AuditPersistenceError = writeEx.Message,
+                InitialAuditPersistenceError = writeEx.Message
             };
             LastAuditReport = memFallback;
             return memFallback;

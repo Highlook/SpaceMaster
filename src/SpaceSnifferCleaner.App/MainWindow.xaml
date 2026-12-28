@@ -588,7 +588,18 @@
                                     BorderThickness="1"
                                     CornerRadius="4"
                                     Visibility="{Binding HasAuditRecoveryWarnings, Converter={StaticResource BoolToVis}}">
-                                <TextBlock Text="{Binding AuditRecoveryGuidance}" Foreground="#92400E" FontSize="11.5" TextWrapping="Wrap" />
+                                <DockPanel>
+                                    <Button x:Name="BannerSaveAuditReportButton"
+                                            DockPanel.Dock="Right"
+                                            Content="立即补存审计报告"
+                                            Command="{Binding SaveAuditReportAsCommand}"
+                                            Margin="10,0,0,0"
+                                            Padding="8,3"
+                                            FontSize="11.5"
+                                            VerticalAlignment="Center"
+                                            Visibility="{Binding HasAuditPersistenceFailure, Converter={StaticResource BoolToVis}}" />
+                                    <TextBlock Text="{Binding AuditRecoveryGuidance}" Foreground="#92400E" FontSize="11.5" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                </DockPanel>
                             </Border>
                             <DataGrid x:Name="AuditResultsGrid"
                                       Grid.Row="2"

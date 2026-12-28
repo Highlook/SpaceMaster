@@ -59,11 +59,21 @@ public sealed class AuditReportWriter
         }
     }
 
+    public const string PersistenceFailureWarningPrefix = "警告：审计报告落盘失败";
+
     private static bool IsFileAlreadyExistsException(IOException ex) =>
         ex.HResult is unchecked((int)0x80070050) // ERROR_FILE_EXISTS
             or unchecked((int)0x800700B7);       // ERROR_ALREADY_EXISTS
 
     public (string JsonPath, string MarkdownPath) Write(
+        CleanupAuditReport report,
+        string? outputDirectory = null)
+    {
+        CleanupAuditReport finalized = WriteAndFinalize(report, outputDirectory);
+        return (finalized.JsonReportPath!, finalized.MarkdownReportPath!);
+    }
+
+    public CleanupAuditReport WriteAndFinalize(
         CleanupAuditReport report,
         string? outputDirectory = null)
     {
@@ -77,6 +87,21 @@ public sealed class AuditReportWriter
 
         Directory.CreateDirectory(dir);
 
+        string? historicalError = !string.IsNullOrWhiteSpace(report.InitialAuditPersistenceError)
+            ? report.InitialAuditPersistenceError
+            : (report.AuditPersistenceFailed && !string.IsNullOrWhiteSpace(report.AuditPersistenceError)
+                ? report.AuditPersistenceError
+                : null);
+
+        IReadOnlyList<string> cleanedGuidance = (report.RecoveryGuidance ?? [])
+            .Where(g => !string.IsNullOrWhiteSpace(g) &&
+                        !g.TrimStart().StartsWith(PersistenceFailureWarningPrefix, StringComparison.Ordinal))
+            .ToArray();
+
+        string? originBatchId = !string.IsNullOrWhiteSpace(report.OriginalAuditBatchId)
+            ? report.OriginalAuditBatchId
+            : (!string.IsNullOrWhiteSpace(report.AuditBatchId) ? report.AuditBatchId : null);
+
         var utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
 
         for (int attempt = 0; attempt < 32; attempt++)
@@ -87,7 +112,8 @@ public sealed class AuditReportWriter
             string jsonPath = Path.Combine(dir, $"audit_{batchId}.json");
             string mdPath = Path.Combine(dir, $"audit_{batchId}.md");
 
-            if (File.Exists(jsonPath) || File.Exists(mdPath))
+            if (File.Exists(jsonPath) || Directory.Exists(jsonPath) ||
+                File.Exists(mdPath) || Directory.Exists(mdPath))
             {
                 continue;
             }
@@ -96,7 +122,12 @@ public sealed class AuditReportWriter
             {
                 JsonReportPath = jsonPath,
                 MarkdownReportPath = mdPath,
-                AuditBatchId = batchId
+                AuditBatchId = batchId,
+                OriginalAuditBatchId = originBatchId ?? batchId,
+                AuditPersistenceFailed = false,
+                AuditPersistenceError = null,
+                InitialAuditPersistenceError = historicalError,
+                RecoveryGuidance = cleanedGuidance
             };
 
             string json = JsonSerializer.Serialize(finalized, JsonOptions);
@@ -115,7 +146,7 @@ public sealed class AuditReportWriter
                 {
                     File.Move(tmpMd, mdPath, overwrite: false);
                 }
-                catch (IOException mdEx) when (IsFileAlreadyExistsException(mdEx) || File.Exists(mdPath))
+                catch (IOException mdEx) when (IsFileAlreadyExistsException(mdEx) || File.Exists(mdPath) || Directory.Exists(mdPath))
                 {
                     try { File.Delete(jsonPath); } catch { }
                     continue;
@@ -126,9 +157,9 @@ public sealed class AuditReportWriter
                     throw;
                 }
 
-                return (jsonPath, mdPath);
+                return finalized;
             }
-            catch (IOException ex) when (IsFileAlreadyExistsException(ex) || File.Exists(jsonPath))
+            catch (IOException ex) when (IsFileAlreadyExistsException(ex) || File.Exists(jsonPath) || Directory.Exists(jsonPath))
             {
                 // Genuine collision on jsonPath; retry with a fresh nonce
             }
@@ -161,6 +192,15 @@ public sealed class AuditReportWriter
         if (!string.IsNullOrWhiteSpace(report.AuditBatchId))
         {
             sb.AppendLine($"- **审计批次 ID**: `{report.AuditBatchId}`");
+        }
+        if (!string.IsNullOrWhiteSpace(report.OriginalAuditBatchId) &&
+            !string.Equals(report.OriginalAuditBatchId, report.AuditBatchId, StringComparison.OrdinalIgnoreCase))
+        {
+            sb.AppendLine($"- **原始执行批次 ID**: `{report.OriginalAuditBatchId}`（因目标目录已存在同名报告，已自动避让并保留原文件）");
+        }
+        if (!string.IsNullOrWhiteSpace(report.InitialAuditPersistenceError))
+        {
+            sb.AppendLine("- **历史首次落盘记录**: 首次自动落盘曾失败，当前报告已通过补存成功保存（未重复执行清理）");
         }
         sb.AppendLine($"- **时间 (UTC)**: {report.TimestampUtc:yyyy-MM-dd HH:mm:ss}Z");
         sb.AppendLine($"- **目标盘符**: `{report.TargetDriveRoot}`");

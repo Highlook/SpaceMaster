@@ -113,7 +113,7 @@ public sealed class MainViewModel : ObservableObject
         _planBuilder = new CleanupPlanBuilder(_pathGuard);
 
         IsElevated = ElevationHelper.IsProcessElevated();
-        string rawVer = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.5.1";
+        string rawVer = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.5.2";
         AppVersion = $"v{rawVer}";
         WindowTitle = IsReadOnlyDiagnosticBuild
             ? $"SpaceSniffer Cleaner {AppVersion}（只读诊断版） — 技师级磁盘深度诊断与报告"
@@ -175,6 +175,7 @@ public sealed class MainViewModel : ObservableObject
     public Action<string, string>? NotifyInfoCallback { get; set; }
     public Action<string, string>? NotifyErrorCallback { get; set; }
     public Action<string>? CopyTextCallback { get; set; }
+    public Action<string>? OpenFileCallback { get; set; }
     public Action? RequestShutdownCallback { get; set; }
 
     public UnifiedSelectionStore SelectionStore => _selectionStore;
@@ -411,6 +412,7 @@ public sealed class MainViewModel : ObservableObject
     public bool ShowEmptyHome => !HasReport && !IsBusy;
     public bool HasAuditReport => _lastAuditReport != null;
     public bool HasAuditLogFile => !string.IsNullOrEmpty(_lastAuditReport?.MarkdownReportPath) || !string.IsNullOrEmpty(_lastAuditReport?.JsonReportPath);
+    public bool HasAuditPersistenceFailure => _lastAuditReport?.AuditPersistenceFailed == true;
     public bool HasUnfinishedSpaceAnalysis
     {
         get => _hasUnfinishedSpaceAnalysis;
@@ -1831,7 +1833,7 @@ public sealed class MainViewModel : ObservableObject
         _lastAuditReport = audit;
         ApplyAuditFilter();
         AuditSummaryText =
-            $"{(audit.IsDryRun ? "[只读预览]" : "[执行报告]")}{(audit.WasCancelled ? " [已取消]" : string.Empty)} {audit.TargetDriveRoot} | " +
+            $"{(audit.IsDryRun ? "[只读预览]" : "[执行报告]")}{(audit.WasCancelled ? " [已取消]" : string.Empty)}{(audit.AuditPersistenceFailed ? " [审计待补存]" : string.Empty)} {audit.TargetDriveRoot} | " +
             $"移入回收站 {AuditReportWriter.FormatBytes(audit.ActualRecycledBytes)} | 永久删除 {AuditReportWriter.FormatBytes(audit.ActualPermanentDeletedBytes)} | " +
             $"盘可用净变化 {(audit.ActualDriveDeltaBytes < 0 ? "-" : "+")}{AuditReportWriter.FormatBytes(Math.Abs(audit.ActualDriveDeltaBytes))} | " +
             $"已处理 {audit.TotalDeletedFiles} | 跳过 {audit.TotalSkippedItems} | 拦截 {audit.TotalBlockedItems} | 未开始 {audit.TotalNotStartedItems}";
@@ -1855,6 +1857,7 @@ public sealed class MainViewModel : ObservableObject
 
         OnPropertyChanged(nameof(HasAuditReport));
         OnPropertyChanged(nameof(HasAuditLogFile));
+        OnPropertyChanged(nameof(HasAuditPersistenceFailure));
         RaiseCommandStates();
     }
 
@@ -1868,20 +1871,14 @@ public sealed class MainViewModel : ObservableObject
         try
         {
             var writer = new AuditReportWriter();
-            (string jsonPath, string mdPath) = writer.Write(_lastAuditReport, targetDirectory);
-            CleanupAuditReport saved = _lastAuditReport with
-            {
-                JsonReportPath = jsonPath,
-                MarkdownReportPath = mdPath,
-                AuditPersistenceFailed = false,
-                AuditPersistenceError = null
-            };
-            ApplyAuditReport(saved);
-            StatusMessage = $"审计报告已补存至：{mdPath}";
+            CleanupAuditReport finalized = writer.WriteAndFinalize(_lastAuditReport, targetDirectory);
+            ApplyAuditReport(finalized);
+            StatusMessage = $"审计报告已补存（批次 {finalized.AuditBatchId}）：{finalized.MarkdownReportPath}（未重复执行清理）";
             return (true, null);
         }
         catch (Exception ex)
         {
+            StatusMessage = $"补存审计报告失败：{ex.Message}。本批执行结果仍保留在内存中，请更换可写目录后重试「补存审计报告」（切勿重复执行清理）。";
             return (false, ex.Message);
         }
     }
@@ -1895,11 +1892,15 @@ public sealed class MainViewModel : ObservableObject
         (bool ok, string? err) = SaveAuditReportToDirectory(fallbackDir);
         if (ok)
         {
-            NotifyInfoCallback?.Invoke("审计报告已补存", $"报告已保存至：{_lastAuditReport?.MarkdownReportPath}");
+            NotifyInfoCallback?.Invoke(
+                "审计报告已补存",
+                $"批次 ID：{_lastAuditReport?.AuditBatchId}\nMarkdown：{_lastAuditReport?.MarkdownReportPath}\nJSON：{_lastAuditReport?.JsonReportPath}\n（仅重新导出审计报告，未重复执行清理。）");
         }
         else
         {
-            NotifyErrorCallback?.Invoke("补存审计报告失败", err ?? "未知写入错误");
+            NotifyErrorCallback?.Invoke(
+                "补存审计报告失败",
+                $"原因：{err ?? "未知写入错误"}\n下一步：请检查目录权限或同名文件冲突，更换可写目录后重试「补存审计报告」。本批执行结果已保留在内存中，切勿重复执行清理。");
         }
     }
 
@@ -2000,6 +2001,7 @@ public sealed class MainViewModel : ObservableObject
         HasAuditRecoveryWarnings = false;
         OnPropertyChanged(nameof(HasAuditReport));
         OnPropertyChanged(nameof(HasAuditLogFile));
+        OnPropertyChanged(nameof(HasAuditPersistenceFailure));
     }
 
     public Task PrepareAndRunCleanupAsync(bool defaultDryRun) =>
@@ -2213,7 +2215,17 @@ public sealed class MainViewModel : ObservableObject
             NotifyInfoCallback?.Invoke("审计日志不存在", "请先执行预览或清理以生成报告。");
             return;
         }
-        try { Process.Start(new ProcessStartInfo { FileName = target, UseShellExecute = true }); }
+        try
+        {
+            if (OpenFileCallback != null)
+            {
+                OpenFileCallback(target);
+            }
+            else
+            {
+                Process.Start(new ProcessStartInfo { FileName = target, UseShellExecute = true });
+            }
+        }
         catch (Exception ex) { NotifyErrorCallback?.Invoke("打开审计日志失败", ex.Message); }
     }
 

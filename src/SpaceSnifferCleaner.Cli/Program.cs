@@ -81,7 +81,7 @@ internal static class Program
 
         if (options!.ShowVersion)
         {
-            string ver = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.5.1";
+            string ver = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.5.2";
             string suffix = ProductBuildPolicy.IsReadOnlyDiagnosticBuild ? " (Read-Only Diagnostic)" : string.Empty;
             Console.WriteLine($"SpaceSnifferCleaner.Cli {ver}{suffix}");
             return ExitSuccess;
@@ -278,7 +278,7 @@ internal static class Program
                     Directory.CreateDirectory(reportDir);
                 }
 
-                string ver = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.5.1";
+                string ver = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.5.2";
                 ScanReport outScan = options.IncludeFullPaths ? scanReport : DiagnosticReportExporter.RedactScanReport(scanReport);
                 CleanupAuditReport? outAudit = options.IncludeFullPaths ? dryRunAudit : DiagnosticReportExporter.RedactAuditReport(dryRunAudit);
                 CleanupPlan? outPlan = options.IncludeFullPaths ? planSummary : DiagnosticReportExporter.RedactPlan(planSummary);

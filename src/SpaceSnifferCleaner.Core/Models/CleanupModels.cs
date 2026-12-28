@@ -281,5 +281,7 @@ public sealed record CleanupAuditReport(
     bool AuditPersistenceFailed = false,
     string? AuditPersistenceError = null,
     DeletionMode? ApprovedL1DeletionMode = null,
-    DeletionMode? ApprovedL2DeletionMode = null
+    DeletionMode? ApprovedL2DeletionMode = null,
+    string? OriginalAuditBatchId = null,
+    string? InitialAuditPersistenceError = null
 );

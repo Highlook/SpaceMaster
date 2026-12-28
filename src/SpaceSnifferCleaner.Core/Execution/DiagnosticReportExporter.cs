@@ -394,6 +394,8 @@ public static class DiagnosticReportExporter
             TargetDriveRoot = RedactPlainText(report.TargetDriveRoot),
             JsonReportPath = report.JsonReportPath != null ? RedactPlainText(report.JsonReportPath) : null,
             MarkdownReportPath = report.MarkdownReportPath != null ? RedactPlainText(report.MarkdownReportPath) : null,
+            AuditPersistenceError = report.AuditPersistenceError != null ? RedactPlainText(report.AuditPersistenceError) : null,
+            InitialAuditPersistenceError = report.InitialAuditPersistenceError != null ? RedactPlainText(report.InitialAuditPersistenceError) : null,
             RecoveryGuidance = report.RecoveryGuidance.Select(RedactPlainText).ToArray(),
             Items = report.Items.Select(i => i with
             {
@@ -553,7 +555,7 @@ public static class DiagnosticReportExporter
     {
         ArgumentNullException.ThrowIfNull(scanReport);
         string resolvedToolVersion = string.IsNullOrWhiteSpace(toolVersion)
-            ? (typeof(DiagnosticReportExporter).Assembly.GetName().Version?.ToString(3) ?? "2.5.1")
+            ? (typeof(DiagnosticReportExporter).Assembly.GetName().Version?.ToString(3) ?? "2.5.2")
             : toolVersion;
 
         ScanReport effectiveScan = redactPersonalInfo ? RedactScanReport(scanReport) : scanReport;

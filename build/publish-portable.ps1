@@ -90,7 +90,7 @@ Get-ChildItem -Path $OutputDir -Filter "*.pdb" -Recurse -ErrorAction SilentlyCon
 
 Write-Host "`n[4/4] Writing PORTABLE_README.txt and verifying outputs..." -ForegroundColor Yellow
 $buildPropsPath = Join-Path $repoRoot "Directory.Build.props"
-$pkgVersion = "2.5.1"
+$pkgVersion = "2.5.2"
 if (Test-Path $buildPropsPath) {
     [xml]$propsXml = Get-Content -Path $buildPropsPath -Raw
     $verNode = @($propsXml.Project.PropertyGroup) | ForEach-Object { $_.Version } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1
