@@ -162,6 +162,34 @@ powershell -ExecutionPolicy Bypass -File .\build\publish-portable.ps1 -Configura
 
 ---
 
+## 版本备份自动化
+
+版本备份由 `build/backup-release.ps1` 完成，并已注册为 Windows 计划任务 `SpaceMaster-AutoBackup`（每 30 分钟检查一次，登录时也检查）。脚本自动读取 `Directory.Build.props` 的版本号，按三档判定，不会重复上传、不会强推、不改写历史：
+
+| 判定 | 触发条件 | 动作 |
+|---|---|---|
+| 新版本 | 远端还没有 `v<版本>` 标签 | 过构建门禁 → 提交 → 打标签 → 建 Release（标为 Latest）→ 上传标准便携包 |
+| 修订版本 | 版本号未变但 `src/` 有变化 | 用 `v<版本>-r<n>` 独立发布，原版本保持不动（Pre-release） |
+| 仅备份源码 | 只动了构建脚本、测试或文档 | 只提交并推送源码，不制造新版本 |
+
+手动用法：
+
+```powershell
+# 只检测，不写任何东西
+powershell -ExecutionPolicy Bypass -File .\build\backup-release.ps1 -Check
+
+# 立即执行一次（可加 -RunTests 追加测试门禁）
+powershell -ExecutionPolicy Bypass -File .\build\backup-release.ps1
+
+# 临时停用 / 恢复自动备份
+schtasks /Change /TN "SpaceMaster-AutoBackup" /DISABLE
+schtasks /Change /TN "SpaceMaster-AutoBackup" /ENABLE
+```
+
+日志写在 `%LOCALAPPDATA%\SpaceMasterBackup\logs\backup-yyyyMMdd.log`，保留 30 天。构建门禁未通过的改动不会被自动提交，避免把半成品状态推上仓库。
+
+---
+
 ## 命令行（严格只读）
 
 ```powershell
@@ -274,3 +302,8 @@ Exit codes: `0` success ｜ `1` runtime/I/O failure ｜ `2` invalid arguments �
 ### Safety invariants
 
 Never traverses symlinks/junctions; never passes `/ResetBase` to DISM or `/all` to `vssadmin`; never mutates the registry; never force-uninstalls software. Default action is move-to-recycle-bin, and recycle and empty-recycle-bin are mutually exclusive within one batch.
+
+### Automated version backup
+
+`build/backup-release.ps1` (scheduled as `SpaceMaster-AutoBackup`, every 30 minutes) reads the version from `Directory.Build.props`, gates on a Release build, then commits the source, tags the version and publishes a Release with the standard portable package. Changes that do not touch `src/` are pushed as source-only commits, so the release list stays limited to real versions. Run with `-Check` to preview without writing anything.
+
