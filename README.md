@@ -196,6 +196,7 @@ SpaceSnifferCleaner.Cli.exe --scan --drive C --profile deep --dry-run --report C
 
 | 版本 | 日期 | 备份内容 |
 | --- | --- | --- |
+| [v2.5.3](https://github.com/Highlook/SpaceMaster/releases/tag/v2.5.3) | 2026-12-28 | 源码快照 + 软件包（过渡版：已通过验收，非稳定版） |
 | [v2.5.2](https://github.com/Highlook/SpaceMaster/releases/tag/v2.5.2) | 2026-12-28 | 源码快照 + 软件包（过渡版：已通过验收，非稳定版） |
 | [v2.5.1](https://github.com/Highlook/SpaceMaster/releases/tag/v2.5.1) | 2026-12-28 | 源码快照 + 软件包 + 更新日志（当前 Latest） |
 | [v2.5.0](https://github.com/Highlook/SpaceMaster/releases/tag/v2.5.0) | 2026-12-28 | 源码快照 + 软件包 + 更新日志 |
