@@ -73,6 +73,17 @@ public sealed class MainViewModel : ObservableObject
     private string _auditRecoveryGuidance = string.Empty;
     private bool _hasAuditRecoveryWarnings;
     private int _selectedTabIndex;
+    private int _selectedDiagnosticsSubTabIndex;
+    private readonly ReadOnlySelfCheckService _selfCheckService = new();
+    private CancellationTokenSource? _selfCheckCts;
+    private SelfCheckProfile _selectedSelfCheckProfile = SelfCheckProfile.Basic;
+    private bool _selfCheckIncludeDeepScan;
+    private bool _selfCheckIncludeExhaustiveScan;
+    private bool _isSelfCheckRunning;
+    private int _selfCheckProgressPercent;
+    private string _selfCheckStatusText = "点击「开始只读自检」可验证当前电脑运行环境、隐私脱敏与只读隔离（不修改任何用户文件）。";
+    private SelfCheckRunReport? _lastSelfCheckReport;
+    private string? _lastAcceptanceZipPath;
     private CandidateRowViewModel? _selectedDetailCandidate;
     private string _detailExplanationText = string.Empty;
     private string _sessionBannerText = string.Empty;
@@ -113,7 +124,7 @@ public sealed class MainViewModel : ObservableObject
         _planBuilder = new CleanupPlanBuilder(_pathGuard);
 
         IsElevated = ElevationHelper.IsProcessElevated();
-        string rawVer = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.5.2";
+        string rawVer = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.5.3";
         AppVersion = $"v{rawVer}";
         WindowTitle = IsReadOnlyDiagnosticBuild
             ? $"SpaceSniffer Cleaner {AppVersion}（只读诊断版） — 技师级磁盘深度诊断与报告"
@@ -164,6 +175,21 @@ public sealed class MainViewModel : ObservableObject
         SaveTechnicianProfileCommand = new RelayCommand(SaveTechnicianProfile);
         ResetTechnicianProfileCommand = new RelayCommand(ResetTechnicianProfile);
 
+        OpenSelfCheckTabCommand = new RelayCommand(() =>
+        {
+            SelectedTabIndex = 7;
+            SelectedDiagnosticsSubTabIndex = 3;
+        });
+        StartSelfCheckCommand = new RelayCommand(() => _ = RunSelfCheckAsync(), () => !IsSelfCheckRunning && !IsBusy);
+        CancelSelfCheckCommand = new RelayCommand(() => _selfCheckCts?.Cancel(), () => IsSelfCheckRunning);
+        ExportAiAcceptanceBundleCommand = new RelayCommand(ExportAiAcceptanceBundleInteractive, () => _lastSelfCheckReport != null && !IsSelfCheckRunning);
+        OpenAcceptanceBundleFolderCommand = new RelayCommand(OpenAcceptanceBundleFolder, () => !string.IsNullOrWhiteSpace(_lastAcceptanceZipPath));
+
+        foreach (ManualCheckItem m in ReadOnlySelfCheckService.CreateDefaultManualChecklist())
+        {
+            ManualChecklist.Add(new ManualCheckItemViewModel(m));
+        }
+
         RefreshSpaceSnifferAvailability();
         if (autoRefreshDrives)
         {
@@ -177,6 +203,9 @@ public sealed class MainViewModel : ObservableObject
     public Action<string>? CopyTextCallback { get; set; }
     public Action<string>? OpenFileCallback { get; set; }
     public Action? RequestShutdownCallback { get; set; }
+    public Func<(double? WindowWidthDip, double? WindowHeightDip, double? DpiScalePercent, double? ScreenWidthPx, double? ScreenHeightPx)>? UiMetricsProvider { get; set; }
+    public Func<Task<double?>>? UiResponsivenessProbe { get; set; }
+    public string? SelfCheckExportFolderOverride { get; set; }
 
     public UnifiedSelectionStore SelectionStore => _selectionStore;
     public ScanReport? CurrentReport => _lastScanReport;
@@ -209,6 +238,52 @@ public sealed class MainViewModel : ObservableObject
     public ObservableCollection<AuditItemRowViewModel> AuditItemDisplayRows { get; } = [];
     public IReadOnlyList<string> AuditFilterOptions { get; } = ["全部", "已处理", "跳过/失败", "安全拦截", "未开始", "需人工恢复"];
     public ObservableCollection<AuditHistoryEntry> AuditHistory { get; } = [];
+    public ObservableCollection<SelfCheckTestResult> SelfCheckResults { get; } = [];
+    public ObservableCollection<ManualCheckItemViewModel> ManualChecklist { get; } = [];
+    public IReadOnlyList<SelfCheckProfile> SelfCheckProfileOptions { get; } = [SelfCheckProfile.Basic, SelfCheckProfile.StandardReadOnly, SelfCheckProfile.DeepPerformance];
+    public SelfCheckRunReport? LastSelfCheckReport => _lastSelfCheckReport;
+    public string? LastAcceptanceZipPath => _lastAcceptanceZipPath;
+    public int SelectedDiagnosticsSubTabIndex
+    {
+        get => _selectedDiagnosticsSubTabIndex;
+        set => SetProperty(ref _selectedDiagnosticsSubTabIndex, value);
+    }
+    public SelfCheckProfile SelectedSelfCheckProfile
+    {
+        get => _selectedSelfCheckProfile;
+        set => SetProperty(ref _selectedSelfCheckProfile, value);
+    }
+    public bool SelfCheckIncludeDeepScan
+    {
+        get => _selfCheckIncludeDeepScan;
+        set => SetProperty(ref _selfCheckIncludeDeepScan, value);
+    }
+    public bool SelfCheckIncludeExhaustiveScan
+    {
+        get => _selfCheckIncludeExhaustiveScan;
+        set => SetProperty(ref _selfCheckIncludeExhaustiveScan, value);
+    }
+    public bool IsSelfCheckRunning
+    {
+        get => _isSelfCheckRunning;
+        private set
+        {
+            if (SetProperty(ref _isSelfCheckRunning, value))
+            {
+                RaiseCommandStates();
+            }
+        }
+    }
+    public int SelfCheckProgressPercent
+    {
+        get => _selfCheckProgressPercent;
+        private set => SetProperty(ref _selfCheckProgressPercent, value);
+    }
+    public string SelfCheckStatusText
+    {
+        get => _selfCheckStatusText;
+        private set => SetProperty(ref _selfCheckStatusText, value);
+    }
 
     public string AppVersion { get; }
     public string WindowTitle { get; }
@@ -575,6 +650,11 @@ public sealed class MainViewModel : ObservableObject
     public RelayCommand CompareWithBaselineCommand { get; }
     public RelayCommand SaveTechnicianProfileCommand { get; }
     public RelayCommand ResetTechnicianProfileCommand { get; }
+    public RelayCommand OpenSelfCheckTabCommand { get; }
+    public RelayCommand StartSelfCheckCommand { get; }
+    public RelayCommand CancelSelfCheckCommand { get; }
+    public RelayCommand ExportAiAcceptanceBundleCommand { get; }
+    public RelayCommand OpenAcceptanceBundleFolderCommand { get; }
 
     public void RefreshSpaceSnifferAvailability()
     {
@@ -2096,9 +2176,12 @@ public sealed class MainViewModel : ObservableObject
         CopyPathCommand.RaiseCanExecuteChanged();
         ExcludeItemCommand.RaiseCanExecuteChanged();
         ExcludeParentDirCommand.RaiseCanExecuteChanged();
-        OnPropertyChanged(nameof(CanSubmitPlan));
-        OnPropertyChanged(nameof(HasValidReport));
-        OnPropertyChanged(nameof(ShowEmptyHome));
+        SaveTechnicianProfileCommand.RaiseCanExecuteChanged();
+        ResetTechnicianProfileCommand.RaiseCanExecuteChanged();
+        StartSelfCheckCommand?.RaiseCanExecuteChanged();
+        CancelSelfCheckCommand?.RaiseCanExecuteChanged();
+        ExportAiAcceptanceBundleCommand?.RaiseCanExecuteChanged();
+        OpenAcceptanceBundleFolderCommand?.RaiseCanExecuteChanged();
     }
 
     private static string MapFriendlyStageStatus(string stage, string fallback) => stage switch
@@ -2431,4 +2514,176 @@ public sealed class MainViewModel : ObservableObject
 
     private static string FormatNullableBytes(long? bytes) =>
         bytes.HasValue ? AuditReportWriter.FormatBytes(bytes.Value) : "未知";
+
+    public async Task<SelfCheckRunReport?> RunSelfCheckAsync(
+        SelfCheckProfile? profileOverride = null,
+        bool isSyntheticFixture = false)
+    {
+        if (IsSelfCheckRunning) return _lastSelfCheckReport;
+        _selfCheckCts?.Dispose();
+        _selfCheckCts = new CancellationTokenSource();
+        CancellationToken ct = _selfCheckCts.Token;
+
+        IsSelfCheckRunning = true;
+        SelfCheckProgressPercent = 5;
+        SelfCheckStatusText = "正在启动只读自检（不修改任何用户文件）...";
+        SelfCheckResults.Clear();
+
+        try
+        {
+            SelfCheckProfile profile = profileOverride ?? SelectedSelfCheckProfile;
+            (double? wDip, double? hDip, double? dpiPct, double? swPx, double? shPx) =
+                UiMetricsProvider != null ? UiMetricsProvider() : (null, null, null, null, null);
+            string targetDrive = SelectedDrive?.DriveRoot
+                                 ?? Path.GetPathRoot(Environment.SystemDirectory)
+                                 ?? @"C:\";
+            var opts = new SelfCheckOptions(
+                Profile: profile,
+                TargetDriveRoot: targetDrive,
+                IncludeDeepScan: SelfCheckIncludeDeepScan || profile == SelfCheckProfile.DeepPerformance,
+                IncludeExhaustiveScan: SelfCheckIncludeExhaustiveScan,
+                IsSyntheticFixture: isSyntheticFixture,
+                ScreenWidthPx: swPx,
+                ScreenHeightPx: shPx,
+                DpiScalePercent: dpiPct,
+                WindowWidthDip: wDip,
+                WindowHeightDip: hDip,
+                UiResponsivenessProbe: UiResponsivenessProbe);
+
+            var progress = new Progress<(int Percent, string Stage, string Message)>(p =>
+            {
+                SelfCheckProgressPercent = p.Percent;
+                SelfCheckStatusText = $"[{p.Stage}] {p.Message}";
+            });
+
+            SelfCheckRunReport report = await Task.Run(() => _selfCheckService.RunAsync(opts, progress, ct), ct);
+            _lastSelfCheckReport = report;
+            foreach (SelfCheckTestResult r in report.Results)
+            {
+                SelfCheckResults.Add(r);
+            }
+
+            int passCount = report.Results.Count(r => r.Status == SelfCheckItemStatus.PASS);
+            int warnCount = report.Results.Count(r => r.Status == SelfCheckItemStatus.WARNING);
+            int failCount = report.Results.Count(r => r.Status == SelfCheckItemStatus.FAIL);
+            SelfCheckProgressPercent = 100;
+            SelfCheckStatusText = $"只读自检完成：PASS {passCount} / WARNING {warnCount} / FAIL {failCount}。可点击「导出 AI 验收包」生成脱敏证据压缩包。";
+            return report;
+        }
+        catch (OperationCanceledException)
+        {
+            SelfCheckProgressPercent = 0;
+            SelfCheckStatusText = "只读自检已取消（未修改任何文件）。";
+            return _lastSelfCheckReport;
+        }
+        catch (Exception ex)
+        {
+            SelfCheckProgressPercent = 0;
+            SelfCheckStatusText = $"只读自检出现异常：{DiagnosticPrivacySanitizer.RedactFreeText(ex.Message)}";
+            return _lastSelfCheckReport;
+        }
+        finally
+        {
+            IsSelfCheckRunning = false;
+            RaiseCommandStates();
+        }
+    }
+
+    public AiAcceptanceExportResult ExportAiAcceptanceBundleToDirectory(
+        string targetDirectory,
+        IReadOnlyList<string>? extraForbiddenTokens = null,
+        CancellationToken cancellationToken = default)
+    {
+        if (_lastSelfCheckReport == null)
+        {
+            return new AiAcceptanceExportResult(false, null, "尚未运行只读自检，请先完成检测后再导出。", null, false, 0, null);
+        }
+
+        // Sync latest user-entered manual checklist selections without re-running self-check or scanning!
+        IReadOnlyList<ManualCheckItem> syncedManual = ManualChecklist.Select(m => m.ToModel()).ToArray();
+        SelfCheckRunReport reportToExport = _lastSelfCheckReport with { ManualChecklist = syncedManual };
+
+        var exporter = new AiAcceptanceBundleExporter();
+        AiAcceptanceExportResult res = exporter.ExportAndVerify(reportToExport, targetDirectory, extraForbiddenTokens, cancellationToken);
+        if (res.Succeeded && res.UpdatedReport != null)
+        {
+            _lastSelfCheckReport = res.UpdatedReport;
+            _lastAcceptanceZipPath = res.ZipPath;
+            SelfCheckResults.Clear();
+            foreach (SelfCheckTestResult r in res.UpdatedReport.Results)
+            {
+                SelfCheckResults.Add(r);
+            }
+            SelfCheckStatusText = $"AI 验收包已导出并完成回读校验（{res.VerifiedFileCount} 个文件）：{Path.GetFileName(res.ZipPath)}（未重复扫描）。";
+        }
+        else
+        {
+            // Keep existing _lastSelfCheckReport intact so user can fix path or retry without re-running!
+            SelfCheckStatusText = $"导出 AI 验收包未完成：{res.ErrorMessage}（已保留本次自检结果，可更换目录重试）。";
+        }
+
+        RaiseCommandStates();
+        return res;
+    }
+
+    private void ExportAiAcceptanceBundleInteractive()
+    {
+        string targetDir = !string.IsNullOrWhiteSpace(SelfCheckExportFolderOverride)
+            ? SelfCheckExportFolderOverride!
+            : Path.Combine(AuditReportWriter.GetDefaultLogDirectory(), "AcceptanceBundles");
+        AiAcceptanceExportResult res = ExportAiAcceptanceBundleToDirectory(targetDir);
+        if (res.Succeeded)
+        {
+            NotifyInfoCallback?.Invoke(
+                "AI 验收包导出成功",
+                $"已生成并通过隐私检查与回读校验：\n{res.ZipPath}\n可将此 ZIP 交给第三方审核或 AI 模型分析（未自动上传）。");
+        }
+        else
+        {
+            NotifyErrorCallback?.Invoke(
+                "AI 验收包导出失败",
+                $"{res.ErrorMessage}\n已保留本次检测结果，无需重新扫描；请更换可写目录后重试导出。");
+        }
+    }
+
+    private void OpenAcceptanceBundleFolder()
+    {
+        if (string.IsNullOrWhiteSpace(_lastAcceptanceZipPath)) return;
+        OpenContainingFolder(_lastAcceptanceZipPath);
+    }
+}
+
+public sealed class ManualCheckItemViewModel : ObservableObject
+{
+    private readonly ManualCheckItem _base;
+    private ManualCheckStatus _status;
+    private string _note;
+
+    public ManualCheckItemViewModel(ManualCheckItem model)
+    {
+        _base = model;
+        _status = model.Status;
+        _note = model.Note;
+    }
+
+    public string Id => _base.Id;
+    public string Category => _base.Category;
+    public string Prompt => _base.Prompt;
+
+    public IReadOnlyList<ManualCheckStatus> StatusOptions { get; } =
+        [ManualCheckStatus.Unchecked, ManualCheckStatus.Normal, ManualCheckStatus.Abnormal];
+
+    public ManualCheckStatus Status
+    {
+        get => _status;
+        set => SetProperty(ref _status, value);
+    }
+
+    public string Note
+    {
+        get => _note;
+        set => SetProperty(ref _note, value);
+    }
+
+    public ManualCheckItem ToModel() => _base with { Status = _status, Note = _note };
 }

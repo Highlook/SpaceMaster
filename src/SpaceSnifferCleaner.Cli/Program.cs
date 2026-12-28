@@ -46,6 +46,9 @@ internal static class Program
         public bool NoDism { get; set; }
         public bool RequireElevation { get; set; }
         public bool IncludeFullPaths { get; set; }
+        public bool SelfCheck { get; set; }
+        public string? SelfCheckProfile { get; set; }
+        public string? ExportAcceptanceDir { get; set; }
         public bool ShowVersion { get; set; }
         public bool ShowHelp { get; set; }
     }
@@ -81,7 +84,7 @@ internal static class Program
 
         if (options!.ShowVersion)
         {
-            string ver = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.5.2";
+            string ver = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.5.3";
             string suffix = ProductBuildPolicy.IsReadOnlyDiagnosticBuild ? " (Read-Only Diagnostic)" : string.Empty;
             Console.WriteLine($"SpaceSnifferCleaner.Cli {ver}{suffix}");
             return ExitSuccess;
@@ -91,6 +94,46 @@ internal static class Program
         {
             PrintUsage();
             return ExitSuccess;
+        }
+
+        if (options.SelfCheck)
+        {
+            SelfCheckProfile scProf = (options.SelfCheckProfile ?? "basic").Trim().ToLowerInvariant() switch
+            {
+                "standard" => SelfCheckProfile.StandardReadOnly,
+                "deep" => SelfCheckProfile.DeepPerformance,
+                _ => SelfCheckProfile.Basic
+            };
+            string scDrive = string.IsNullOrWhiteSpace(options.Drive) ? (Path.GetPathRoot(Environment.SystemDirectory) ?? "C:\\") : options.Drive!;
+            if (!TryNormalizeDriveRoot(scDrive, out string normDrive))
+            {
+                Console.Error.WriteLine($"Error: Invalid --drive value '{options.Drive}'.");
+                return ExitInvalidArguments;
+            }
+
+            var svc = new ReadOnlySelfCheckService();
+            SelfCheckRunReport scReport = await svc.RunAsync(new SelfCheckOptions(
+                Profile: scProf,
+                TargetDriveRoot: normDrive,
+                IncludeDeepScan: scProf == SelfCheckProfile.DeepPerformance),
+                progress: new Progress<(int Percent, string Stage, string Message)>(p => Console.WriteLine($"[{p.Percent,3}%] [{p.Stage}] {p.Message}")))
+                .ConfigureAwait(false);
+
+            Console.WriteLine($"Self-check complete: PASS={scReport.Results.Count(r => r.Status == SelfCheckItemStatus.PASS)} WARN={scReport.Results.Count(r => r.Status == SelfCheckItemStatus.WARNING)} FAIL={scReport.Results.Count(r => r.Status == SelfCheckItemStatus.FAIL)}");
+
+            if (!string.IsNullOrWhiteSpace(options.ExportAcceptanceDir))
+            {
+                var exporter = new AiAcceptanceBundleExporter();
+                AiAcceptanceExportResult exp = exporter.ExportAndVerify(scReport, options.ExportAcceptanceDir);
+                if (!exp.Succeeded)
+                {
+                    Console.Error.WriteLine($"Acceptance bundle export failed: {exp.ErrorMessage}");
+                    return ExitRuntimeError;
+                }
+                Console.WriteLine($"Acceptance bundle exported and verified ({exp.VerifiedFileCount} files): {exp.ZipPath}");
+            }
+
+            return scReport.Results.Any(r => r.Status == SelfCheckItemStatus.FAIL) ? ExitRuntimeError : ExitSuccess;
         }
 
         if (!options.Scan)
@@ -278,7 +321,7 @@ internal static class Program
                     Directory.CreateDirectory(reportDir);
                 }
 
-                string ver = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.5.2";
+                string ver = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.5.3";
                 ScanReport outScan = options.IncludeFullPaths ? scanReport : DiagnosticReportExporter.RedactScanReport(scanReport);
                 CleanupAuditReport? outAudit = options.IncludeFullPaths ? dryRunAudit : DiagnosticReportExporter.RedactAuditReport(dryRunAudit);
                 CleanupPlan? outPlan = options.IncludeFullPaths ? planSummary : DiagnosticReportExporter.RedactPlan(planSummary);
@@ -377,6 +420,31 @@ internal static class Program
                     break;
                 case "--include-full-paths":
                     options.IncludeFullPaths = true;
+                    break;
+                case "--self-check":
+                    options.SelfCheck = true;
+                    break;
+                case "--self-check-profile":
+                    if (i + 1 >= args.Length || args[i + 1].StartsWith("--", StringComparison.Ordinal))
+                    {
+                        error = "Missing value for --self-check-profile (expected basic, standard, or deep).";
+                        return false;
+                    }
+                    string scp = args[++i].Trim().ToLowerInvariant();
+                    if (scp is not ("basic" or "standard" or "deep"))
+                    {
+                        error = $"Invalid --self-check-profile value '{scp}'. Expected basic, standard, or deep.";
+                        return false;
+                    }
+                    options.SelfCheckProfile = scp;
+                    break;
+                case "--export-acceptance":
+                    if (i + 1 >= args.Length || args[i + 1].StartsWith("--", StringComparison.Ordinal))
+                    {
+                        error = "Missing value for --export-acceptance.";
+                        return false;
+                    }
+                    options.ExportAcceptanceDir = args[++i];
                     break;
                 case "--version":
                 case "-v":
@@ -591,6 +659,9 @@ Options:
   --no-dead-files          Skip stale/old-file heuristics scan.
   --no-dism                Skip DISM /AnalyzeComponentStore check.
   --require-elevation      Exit with code 3 if process is not running as Administrator.
+  --self-check             Run non-destructive read-only self-check (A01-A23).
+  --self-check-profile <m> Self-check mode: basic | standard | deep (default: basic).
+  --export-acceptance <d>  Export redacted & verified AI acceptance ZIP into directory <d>.
   --version, -v            Show CLI version and exit.
   --help, -h               Show this help message and exit.
 

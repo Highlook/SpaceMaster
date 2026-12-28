@@ -42,6 +42,10 @@
                 </StackPanel>
 
                 <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                    <Button x:Name="HeaderSelfCheckButton"
+                            Content="只读自检"
+                            Command="{Binding OpenSelfCheckTabCommand}"
+                            Background="#0F766E" Foreground="#FFFFFF" BorderBrush="#115E59" Padding="10,4" Margin="0,2,6,2" />
                     <Button Content="高级设置"
                             Command="{Binding ToggleAdvancedSettingsCommand}"
                             Background="#1E293B" Foreground="#E2E8F0" BorderBrush="#334155" Padding="10,4" />
@@ -644,7 +648,7 @@
                     </TabItem>
                     <!-- Tab 7: Diagnostics, External Tools, Installed Software & Protected Paths (restores all legacy features!) -->
                     <TabItem Header="诊断与保护">
-                        <TabControl Margin="2">
+                        <TabControl x:Name="DiagnosticsSubTabControl" Margin="2" SelectedIndex="{Binding SelectedDiagnosticsSubTabIndex, Mode=TwoWay}">
                             <TabItem Header="外部工具">
                                 <DataGrid ItemsSource="{Binding ExternalTools}" AutoGenerateColumns="False" IsReadOnly="True" EnableRowVirtualization="True" GridLinesVisibility="Horizontal">
                                     <DataGrid.Columns>
@@ -677,6 +681,66 @@
                             </TabItem>
                             <TabItem Header="受保护路径禁区">
                                 <ListBox ItemsSource="{Binding ProtectedPathsSummary}" FontSize="11.5" />
+                            </TabItem>
+                            <TabItem Header="只读自检与 AI 验收">
+                                <Grid Margin="6">
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="*" />
+                                        <RowDefinition Height="180" />
+                                    </Grid.RowDefinitions>
+                                    <Border Grid.Row="0" Background="#ECFEFF" BorderBrush="#06B6D4" BorderThickness="1" CornerRadius="6" Padding="8,6" Margin="0,0,0,6">
+                                        <TextBlock Text="只读安全说明：自检不会删除或移动真实用户文件、不清空回收站、不启停系统服务、不修改注册表、不自动上传数据。导出 AI 验收包默认执行隐私脱敏与回读完整性校验。"
+                                                   FontSize="11.5" Foreground="#155E75" TextWrapping="Wrap" />
+                                    </Border>
+                                    <DockPanel Grid.Row="1" Margin="0,0,0,6">
+                                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                            <Button x:Name="StartSelfCheckButton" Content="开始只读自检" Command="{Binding StartSelfCheckCommand}"
+                                                    Background="#0F766E" Foreground="#FFFFFF" BorderBrush="#115E59" Padding="10,4" Margin="4,0" />
+                                            <Button Content="取消自检" Command="{Binding CancelSelfCheckCommand}" Padding="8,4" Margin="2,0" />
+                                            <Button x:Name="ExportAiAcceptanceButton" Content="导出 AI 验收包" Command="{Binding ExportAiAcceptanceBundleCommand}"
+                                                    Background="#0284C7" Foreground="#FFFFFF" BorderBrush="#0369A1" Padding="10,4" Margin="4,0" />
+                                            <Button Content="定位验收包" Command="{Binding OpenAcceptanceBundleFolderCommand}" Padding="8,4" Margin="2,0" />
+                                        </StackPanel>
+                                        <WrapPanel VerticalAlignment="Center">
+                                            <TextBlock Text="检测档位：" VerticalAlignment="Center" Margin="0,0,4,0" />
+                                            <ComboBox Width="150" ItemsSource="{Binding SelfCheckProfileOptions}" SelectedItem="{Binding SelectedSelfCheckProfile, Mode=TwoWay}" Margin="0,0,10,0" />
+                                            <CheckBox Content="包含深度扫描" IsChecked="{Binding SelfCheckIncludeDeepScan}" VerticalAlignment="Center" Margin="0,0,10,0" />
+                                            <CheckBox Content="包含穷举扫描" IsChecked="{Binding SelfCheckIncludeExhaustiveScan}" VerticalAlignment="Center" Margin="0,0,10,0" />
+                                            <TextBlock Text="{Binding SelfCheckStatusText}" FontSize="11.5" Foreground="#334155" VerticalAlignment="Center" TextWrapping="Wrap" />
+                                        </WrapPanel>
+                                    </DockPanel>
+                                    <DataGrid x:Name="SelfCheckResultsGrid" Grid.Row="2" ItemsSource="{Binding SelfCheckResults}"
+                                              AutoGenerateColumns="False" IsReadOnly="True" EnableRowVirtualization="True" GridLinesVisibility="Horizontal">
+                                        <DataGrid.Columns>
+                                            <DataGridTextColumn Header="编号" Binding="{Binding TestId}" Width="55" />
+                                            <DataGridTextColumn Header="状态" Binding="{Binding Status}" Width="115" />
+                                            <DataGridTextColumn Header="检查项" Binding="{Binding Name}" Width="210" />
+                                            <DataGridTextColumn Header="耗时(ms)" Binding="{Binding DurationMs}" Width="75" />
+                                            <DataGridTextColumn Header="错误码" Binding="{Binding ErrorCode}" Width="165" />
+                                            <DataGridTextColumn Header="实际结果" Binding="{Binding Actual}" Width="*" />
+                                        </DataGrid.Columns>
+                                    </DataGrid>
+                                    <GroupBox Grid.Row="3" Header="人工体验检查清单（导出前可填写；不自动截图）" Margin="0,6,0,0">
+                                        <DataGrid x:Name="ManualChecklistGrid" ItemsSource="{Binding ManualChecklist}"
+                                                  AutoGenerateColumns="False" CanUserAddRows="False" GridLinesVisibility="Horizontal">
+                                            <DataGrid.Columns>
+                                                <DataGridTextColumn Header="编号" Binding="{Binding Id}" Width="50" IsReadOnly="True" />
+                                                <DataGridTextColumn Header="类别" Binding="{Binding Category}" Width="95" IsReadOnly="True" />
+                                                <DataGridTextColumn Header="检查内容" Binding="{Binding Prompt}" Width="*" IsReadOnly="True" />
+                                                <DataGridTemplateColumn Header="结果" Width="100">
+                                                    <DataGridTemplateColumn.CellTemplate>
+                                                        <DataTemplate>
+                                                            <ComboBox ItemsSource="{Binding StatusOptions}" SelectedItem="{Binding Status, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                                                        </DataTemplate>
+                                                    </DataGridTemplateColumn.CellTemplate>
+                                                </DataGridTemplateColumn>
+                                                <DataGridTextColumn Header="备注（勿填私人信息）" Binding="{Binding Note, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Width="180" />
+                                            </DataGrid.Columns>
+                                        </DataGrid>
+                                    </GroupBox>
+                                </Grid>
                             </TabItem>
                         </TabControl>
                     </TabItem>

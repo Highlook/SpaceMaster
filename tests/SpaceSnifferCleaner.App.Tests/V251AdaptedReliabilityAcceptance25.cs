@@ -1,5 +1,5 @@
 // Traceable v2.5.1/v2.5.2 adapted copy of frozen ReliabilityAcceptance25.cs (original untouched on disk).
-// Diff: (1) class renamed to V251AdaptedReliabilityAcceptance25; (2) assembly version assertion updated from "2.5.0" to "2.5.2" (v2.5.1 was "2.5.1"). All 50 behavioral assertions preserved verbatim.
+// Diff: (1) class renamed to V251AdaptedReliabilityAcceptance25; (2) assembly version assertion updated from "2.5.0" to "2.5.3" (v2.5.1 was "2.5.1", v2.5.2 was "2.5.2"). All 50 behavioral assertions preserved verbatim.
 using System.IO;
 using SpaceSnifferCleaner.App.ViewModels;
 using SpaceSnifferCleaner.Core.Analyzers;
@@ -94,7 +94,7 @@ public sealed class V251AdaptedReliabilityAcceptance25(ITestOutputHelper log)
         {
             string h=Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(lib.Location)));
             log.WriteLine($"LOAD {lib.Location} sha256={h} readonly={ProductBuildPolicy.IsReadOnlyDiagnosticBuild}");
-            Assert.Equal("2.5.2",lib.GetName().Version!.ToString(3));
+            Assert.Equal("2.5.3",lib.GetName().Version!.ToString(3));
         }
         Assert.Equal(ExpectRO,ProductBuildPolicy.IsReadOnlyDiagnosticBuild);
     }

@@ -5,6 +5,7 @@ using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using SpaceSnifferCleaner.Core.Models;
+using SpaceSnifferCleaner.Core.Safety;
 
 namespace SpaceSnifferCleaner.Core.Execution;
 
@@ -71,36 +72,29 @@ public static class DiagnosticReportExporter
         return RedactPlainText(input);
     }
 
-    private static string RedactPlainText(string? input)
+    private static string RedactPlainText(string? input, IReadOnlyList<string>? extraProtectedRoots = null)
     {
         if (string.IsNullOrEmpty(input))
         {
             return input ?? string.Empty;
         }
 
-        string result = UsersPathRegex.Replace(input, m =>
-        {
-            string user = m.Groups["user"].Value;
-            if (user.Equals("Public", StringComparison.OrdinalIgnoreCase) ||
-                user.Equals("Default", StringComparison.OrdinalIgnoreCase) ||
-                user.Equals(RedactedUserPlaceholder, StringComparison.Ordinal))
-            {
-                return m.Value;
-            }
-            return $"{m.Groups["prefix"].Value}{RedactedUserPlaceholder}";
-        });
+        return DiagnosticPrivacySanitizer.RedactFreeText(input, extraProtectedRoots);
+    }
 
-        // Redact personal folder subpaths & filenames (handles both single and JSON-escaped double backslashes)
-        foreach (string folder in PersonalFolderNames)
+    private static IReadOnlyList<string> CollectExtraProtectedRoots(ScanReport? scanReport)
+    {
+        if (scanReport?.IndexedEntries == null || scanReport.IndexedEntries.Count == 0)
         {
-            result = Regex.Replace(
-                result,
-                $@"(\\\\?{Regex.Escape(folder)}\\\\?)(?:[^|\r\n`""]+)",
-                $"$1{RedactedContentPlaceholder}",
-                RegexOptions.IgnoreCase);
+            return [];
         }
 
-        return result;
+        return scanReport.IndexedEntries
+            .Where(e => e.IsProtected && !IsSystemInstallOrOsPath(e.CanonicalPath) && !IsPersonalOrUserSensitivePath(e.CanonicalPath))
+            .Select(e => e.IsDirectory ? e.CanonicalPath : (string.IsNullOrWhiteSpace(e.ParentPath) ? e.CanonicalPath : e.ParentPath))
+            .Where(p => !string.IsNullOrWhiteSpace(p) && p.Length >= 4)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
     }
 
     private static bool IsPersonalProtectionReason(string? reason)
@@ -270,9 +264,10 @@ public static class DiagnosticReportExporter
         }
     }
 
-    public static ScanReport RedactScanReport(ScanReport report)
+    public static ScanReport RedactScanReport(ScanReport report, IReadOnlyList<string>? extraProtectedRoots = null)
     {
         ArgumentNullException.ThrowIfNull(report);
+        IReadOnlyList<string> roots = extraProtectedRoots ?? CollectExtraProtectedRoots(report);
 
         IndexedVolumeEntry[]? redactedIndexed = report.IndexedEntries?.Select(e =>
         {
@@ -280,38 +275,42 @@ public static class DiagnosticReportExporter
             bool redactNameAndPath = IsPersonalProtectionReason(e.ProtectionReason) ||
                                      IsPersonalOrUserSensitivePath(e.CanonicalPath) ||
                                      IsPersonalOrUserSensitivePath(e.ParentPath) ||
+                                     DiagnosticPrivacySanitizer.IsUnderAnyRoot(e.CanonicalPath, roots) ||
                                      (e.IsProtected && !isSys);
             return e with
             {
-                CanonicalPath = redactNameAndPath ? RedactProtectedPath(e.CanonicalPath, e.IsDirectory) : RedactPlainText(e.CanonicalPath),
-                Name = redactNameAndPath ? (e.IsDirectory ? RedactedDirPlaceholder : RedactedFilePlaceholder) : RedactPlainText(e.Name),
-                ParentPath = redactNameAndPath ? RedactProtectedPath(e.ParentPath, isDirectory: true) : RedactPlainText(e.ParentPath),
-                OwnerEvidence = RedactPlainText(e.OwnerEvidence)
+                CanonicalPath = redactNameAndPath ? RedactProtectedPath(e.CanonicalPath, e.IsDirectory) : RedactPlainText(e.CanonicalPath, roots),
+                Name = redactNameAndPath ? (e.IsDirectory ? RedactedDirPlaceholder : RedactedFilePlaceholder) : RedactPlainText(e.Name, roots),
+                ParentPath = redactNameAndPath ? RedactProtectedPath(e.ParentPath, isDirectory: true) : RedactPlainText(e.ParentPath, roots),
+                OwnerEvidence = RedactPlainText(e.OwnerEvidence, roots)
             };
         }).ToArray();
 
         SmallFileCluster[]? redactedClusters = report.SmallFileClusters?.Select(c =>
         {
-            bool sensitive = c.IsProtectedOrReadOnly && !IsSystemInstallOrOsPath(c.RootPath) || IsPersonalOrUserSensitivePath(c.RootPath);
+            bool sensitive = c.IsProtectedOrReadOnly && !IsSystemInstallOrOsPath(c.RootPath) ||
+                             IsPersonalOrUserSensitivePath(c.RootPath) ||
+                             DiagnosticPrivacySanitizer.IsUnderAnyRoot(c.RootPath, roots);
             return c with
             {
-                RootPath = sensitive ? RedactProtectedPath(c.RootPath, isDirectory: true) : RedactPlainText(c.RootPath),
-                DisplayName = sensitive ? RedactedDirPlaceholder : RedactPlainText(c.DisplayName),
-                OwnerEvidence = RedactPlainText(c.OwnerEvidence),
-                SamplePaths = c.SamplePaths.Select(p => sensitive ? RedactProtectedPath(p, isDirectory: false) : RedactPlainText(p)).ToArray(),
-                Explanation = RedactPlainText(c.Explanation)
+                RootPath = sensitive ? RedactProtectedPath(c.RootPath, isDirectory: true) : RedactPlainText(c.RootPath, roots),
+                DisplayName = sensitive ? RedactedDirPlaceholder : RedactPlainText(c.DisplayName, roots),
+                OwnerEvidence = RedactPlainText(c.OwnerEvidence, roots),
+                SamplePaths = c.SamplePaths.Select(p => sensitive ? RedactProtectedPath(p, isDirectory: false) : RedactPlainText(p, roots)).ToArray(),
+                Explanation = RedactPlainText(c.Explanation, roots)
             };
         }).ToArray();
 
         ScanCandidateItem RedactCandidate(ScanCandidateItem c)
         {
-            bool sensitive = IsPersonalOrUserSensitivePath(c.TargetPath);
+            bool sensitive = IsPersonalOrUserSensitivePath(c.TargetPath) ||
+                             DiagnosticPrivacySanitizer.IsUnderAnyRoot(c.TargetPath, roots);
             return c with
             {
-                TargetPath = sensitive ? RedactProtectedPath(c.TargetPath, c.Kind != TargetKind.SingleFile) : RedactPlainText(c.TargetPath),
-                DisplayName = sensitive ? RedactedFilePlaceholder : RedactPlainText(c.DisplayName),
-                Evidence = RedactPlainText(c.Evidence),
-                StatusNote = RedactPlainText(c.StatusNote)
+                TargetPath = sensitive ? RedactProtectedPath(c.TargetPath, c.Kind != TargetKind.SingleFile) : RedactPlainText(c.TargetPath, roots),
+                DisplayName = sensitive ? RedactedFilePlaceholder : RedactPlainText(c.DisplayName, roots),
+                Evidence = RedactPlainText(c.Evidence, roots),
+                StatusNote = RedactPlainText(c.StatusNote, roots)
             };
         }
 
@@ -319,57 +318,62 @@ public static class DiagnosticReportExporter
         {
             Files = g.Files.Select(f =>
             {
-                bool sensitive = f.IsInProtectedPersonalPath || IsPersonalOrUserSensitivePath(f.FullPath);
+                bool sensitive = f.IsInProtectedPersonalPath ||
+                                 IsPersonalOrUserSensitivePath(f.FullPath) ||
+                                 DiagnosticPrivacySanitizer.IsUnderAnyRoot(f.FullPath, roots);
                 return f with
                 {
-                    FullPath = sensitive ? RedactProtectedPath(f.FullPath, isDirectory: false) : RedactPlainText(f.FullPath)
+                    FullPath = sensitive ? RedactProtectedPath(f.FullPath, isDirectory: false) : RedactPlainText(f.FullPath, roots)
                 };
             }).ToArray()
         }).ToArray();
 
         DeadFileCandidate[] redactedDead = report.DeadFileCandidates.Select(d =>
         {
-            bool sensitive = IsPersonalOrUserSensitivePath(d.FullPath);
+            bool sensitive = IsPersonalOrUserSensitivePath(d.FullPath) ||
+                             DiagnosticPrivacySanitizer.IsUnderAnyRoot(d.FullPath, roots);
             return d with
             {
-                FullPath = sensitive ? RedactProtectedPath(d.FullPath, isDirectory: false) : RedactPlainText(d.FullPath),
-                Reason = RedactPlainText(d.Reason)
+                FullPath = sensitive ? RedactProtectedPath(d.FullPath, isDirectory: false) : RedactPlainText(d.FullPath, roots),
+                Reason = RedactPlainText(d.Reason, roots)
             };
         }).ToArray();
 
         SpaceSnifferEntry[] redactedSs = report.SpaceSnifferEntries.Select(s =>
         {
-            bool sensitive = IsPersonalOrUserSensitivePath(s.Path) || IsPersonalOrUserSensitivePath(s.ParentPath);
+            bool sensitive = IsPersonalOrUserSensitivePath(s.Path) ||
+                             IsPersonalOrUserSensitivePath(s.ParentPath) ||
+                             DiagnosticPrivacySanitizer.IsUnderAnyRoot(s.Path, roots);
             return s with
             {
-                Path = sensitive ? RedactProtectedPath(s.Path, s.IsDirectory) : RedactPlainText(s.Path),
-                ParentPath = s.ParentPath != null ? RedactPlainText(s.ParentPath) : null
+                Path = sensitive ? RedactProtectedPath(s.Path, s.IsDirectory) : RedactPlainText(s.Path, roots),
+                ParentPath = s.ParentPath != null ? RedactPlainText(s.ParentPath, roots) : null
             };
         }).ToArray();
 
         AppSpaceBreakdown[]? redactedApps = report.AppBreakdowns?.Select(a => a with
         {
-            AppName = RedactPlainText(a.AppName),
-            Roots = a.Roots.Select(RedactPlainText).ToArray()
+            AppName = RedactPlainText(a.AppName, roots),
+            Roots = a.Roots.Select(r => RedactPlainText(r, roots)).ToArray()
         }).ToArray();
 
         InstalledSoftwareEntry[] redactedInstalled = report.InstalledSoftware.Select(sw => sw with
         {
-            InstallLocation = RedactPlainText(sw.InstallLocation)
+            InstallLocation = RedactPlainText(sw.InstallLocation, roots)
         }).ToArray();
 
         VolumeInventorySummary? redactedSummary = report.InventorySummary == null ? null : report.InventorySummary with
         {
             SkippedRegions = report.InventorySummary.SkippedRegions.Select(sr => sr with
             {
-                Path = RedactPlainText(sr.Path),
-                Detail = RedactPlainText(sr.Detail)
+                Path = RedactPlainText(sr.Path, roots),
+                Detail = RedactPlainText(sr.Detail, roots)
             }).ToArray()
         };
 
         return report with
         {
-            TargetDriveRoot = RedactPlainText(report.TargetDriveRoot),
+            TargetDriveRoot = RedactPlainText(report.TargetDriveRoot, roots),
             CleanupCandidates = report.CleanupCandidates.Select(RedactCandidate).ToArray(),
             LargeSuspiciousItems = report.LargeSuspiciousItems.Select(RedactCandidate).ToArray(),
             UnknownPlugins = report.UnknownPlugins.Select(RedactCandidate).ToArray(),
@@ -382,29 +386,77 @@ public static class DiagnosticReportExporter
             SmallFileClusters = redactedClusters,
             InventorySummary = redactedSummary,
             SnapshotDiff = RedactSnapshotDiff(report.SnapshotDiff),
-            Warnings = report.Warnings.Select(RedactPlainText).ToArray()
+            Warnings = report.Warnings.Select(w => RedactPlainText(w, roots)).ToArray()
         };
     }
 
-    public static CleanupAuditReport? RedactAuditReport(CleanupAuditReport? report)
+    public static CleanupAuditReport? RedactAuditReport(CleanupAuditReport? report, IReadOnlyList<string>? extraProtectedRoots = null)
     {
         if (report == null) return null;
+
+        bool isPreflightBlock = report.Items.Any(i =>
+            string.Equals(i.Status, "BlockedAuditDestinationUnavailable", StringComparison.OrdinalIgnoreCase));
+
+        string? safeCurrentErr = report.AuditPersistenceError != null
+            ? DiagnosticPrivacySanitizer.ClassifyAuditPersistenceError(report.AuditPersistenceError, isPreflight: isPreflightBlock).SafeCurrentMessage
+            : null;
+
+        string? safeHistoricalErr = report.InitialAuditPersistenceError != null
+            ? DiagnosticPrivacySanitizer.ClassifyAuditPersistenceError(report.InitialAuditPersistenceError, isPreflight: isPreflightBlock).SafeHistoricalMessage
+            : null;
+
+        string? safeJsonPath = DiagnosticPrivacySanitizer.SanitizeAuditReportPath(report.JsonReportPath, report.AuditBatchId, "json");
+        string? safeMdPath = DiagnosticPrivacySanitizer.SanitizeAuditReportPath(report.MarkdownReportPath, report.AuditBatchId, "md");
+
+        string[] safeGuidance = (report.RecoveryGuidance ?? []).Select(line =>
+        {
+            string trimmed = (line ?? string.Empty).TrimStart();
+            if (trimmed.StartsWith(AuditReportWriter.PersistenceFailureWarningPrefix, StringComparison.Ordinal))
+            {
+                return DiagnosticPrivacySanitizer.ClassifyAuditPersistenceError(
+                    report.AuditPersistenceError ?? report.InitialAuditPersistenceError ?? trimmed,
+                    isPreflight: false).SafeGuidanceLine;
+            }
+            if (trimmed.StartsWith("审计目录不可写", StringComparison.Ordinal))
+            {
+                return DiagnosticPrivacySanitizer.ClassifyAuditPersistenceError(
+                    report.AuditPersistenceError ?? report.InitialAuditPersistenceError ?? trimmed,
+                    isPreflight: true).SafeGuidanceLine;
+            }
+            return RedactPlainText(line, extraProtectedRoots);
+        }).ToArray();
+
         return report with
         {
-            TargetDriveRoot = RedactPlainText(report.TargetDriveRoot),
-            JsonReportPath = report.JsonReportPath != null ? RedactPlainText(report.JsonReportPath) : null,
-            MarkdownReportPath = report.MarkdownReportPath != null ? RedactPlainText(report.MarkdownReportPath) : null,
-            AuditPersistenceError = report.AuditPersistenceError != null ? RedactPlainText(report.AuditPersistenceError) : null,
-            InitialAuditPersistenceError = report.InitialAuditPersistenceError != null ? RedactPlainText(report.InitialAuditPersistenceError) : null,
-            RecoveryGuidance = report.RecoveryGuidance.Select(RedactPlainText).ToArray(),
-            Items = report.Items.Select(i => i with
+            TargetDriveRoot = RedactPlainText(report.TargetDriveRoot, extraProtectedRoots),
+            JsonReportPath = safeJsonPath,
+            MarkdownReportPath = safeMdPath,
+            AuditPersistenceError = safeCurrentErr,
+            InitialAuditPersistenceError = safeHistoricalErr,
+            RecoveryGuidance = safeGuidance,
+            Items = report.Items.Select(i =>
             {
-                TargetPath = IsPersonalOrUserSensitivePath(i.TargetPath) ? RedactProtectedPath(i.TargetPath, isDirectory: true) : RedactPlainText(i.TargetPath),
-                Message = RedactPlainText(i.Message),
-                FileDetails = i.FileDetails?.Select(fd => fd with
+                bool sensitive = IsPersonalOrUserSensitivePath(i.TargetPath) ||
+                                 DiagnosticPrivacySanitizer.IsUnderAnyRoot(i.TargetPath, extraProtectedRoots);
+                string safeMsg = string.Equals(i.Status, "BlockedAuditDestinationUnavailable", StringComparison.OrdinalIgnoreCase)
+                    ? DiagnosticPrivacySanitizer.ClassifyAuditPersistenceError(
+                        report.AuditPersistenceError ?? report.InitialAuditPersistenceError ?? i.Message,
+                        isPreflight: true).SafeCurrentMessage
+                    : RedactPlainText(i.Message, extraProtectedRoots);
+                return i with
                 {
-                    CanonicalPath = IsPersonalOrUserSensitivePath(fd.CanonicalPath) ? RedactProtectedPath(fd.CanonicalPath, isDirectory: false) : RedactPlainText(fd.CanonicalPath)
-                }).ToArray()
+                    TargetPath = sensitive ? RedactProtectedPath(i.TargetPath, isDirectory: true) : RedactPlainText(i.TargetPath, extraProtectedRoots),
+                    Message = safeMsg,
+                    FileDetails = i.FileDetails?.Select(fd =>
+                    {
+                        bool fdSensitive = IsPersonalOrUserSensitivePath(fd.CanonicalPath) ||
+                                           DiagnosticPrivacySanitizer.IsUnderAnyRoot(fd.CanonicalPath, extraProtectedRoots);
+                        return fd with
+                        {
+                            CanonicalPath = fdSensitive ? RedactProtectedPath(fd.CanonicalPath, isDirectory: false) : RedactPlainText(fd.CanonicalPath, extraProtectedRoots)
+                        };
+                    }).ToArray()
+                };
             }).ToArray()
         };
     }
@@ -416,19 +468,19 @@ public static class DiagnosticReportExporter
         {
             TargetDriveRoot = RedactPlainText(plan.TargetDriveRoot),
             RejectionMessage = plan.RejectionMessage != null ? RedactPlainText(plan.RejectionMessage) : null,
-            Warnings = plan.Warnings.Select(RedactPlainText).ToArray(),
-            FrozenExcludedPaths = plan.FrozenExcludedPaths?.Select(RedactPlainText).ToArray(),
+            Warnings = plan.Warnings.Select(w => RedactPlainText(w)).ToArray(),
+            FrozenExcludedPaths = plan.FrozenExcludedPaths?.Select(p => RedactPlainText(p)).ToArray(),
             Items = plan.Items.Select(i => i with
             {
                 DisplayName = IsPersonalOrUserSensitivePath(i.TargetPath) ? RedactedFilePlaceholder : RedactPlainText(i.DisplayName),
                 TargetPath = IsPersonalOrUserSensitivePath(i.TargetPath) ? RedactProtectedPath(i.TargetPath, i.Kind != TargetKind.SingleFile) : RedactPlainText(i.TargetPath),
                 Reason = RedactPlainText(i.Reason),
-                PrunedProtectedPaths = i.PrunedProtectedPaths.Select(RedactPlainText).ToArray(),
+                PrunedProtectedPaths = i.PrunedProtectedPaths.Select(p => RedactPlainText(p)).ToArray(),
                 ExpandedFiles = i.ExpandedFiles.Select(f => f with
                 {
                     CanonicalPath = IsPersonalOrUserSensitivePath(f.CanonicalPath) ? RedactProtectedPath(f.CanonicalPath, isDirectory: false) : RedactPlainText(f.CanonicalPath)
                 }).ToArray(),
-                SkippedLongPathEntries = i.SkippedLongPathEntries?.Select(RedactPlainText).ToArray() ?? [],
+                SkippedLongPathEntries = i.SkippedLongPathEntries?.Select(p => RedactPlainText(p)).ToArray() ?? [],
                 SkippedLongPathRecords = i.SkippedLongPathRecords?.Select(r => r with
                 {
                     CanonicalPath = RedactPlainText(r.CanonicalPath),
@@ -459,8 +511,9 @@ public static class DiagnosticReportExporter
         bool redactPersonalInfo = true)
     {
         ArgumentNullException.ThrowIfNull(scanReport);
-        ScanReport effectiveScan = redactPersonalInfo ? RedactScanReport(scanReport) : scanReport;
-        CleanupAuditReport? effectiveAudit = redactPersonalInfo ? RedactAuditReport(auditReport) : auditReport;
+        IReadOnlyList<string> extraRoots = redactPersonalInfo ? CollectExtraProtectedRoots(scanReport) : [];
+        ScanReport effectiveScan = redactPersonalInfo ? RedactScanReport(scanReport, extraRoots) : scanReport;
+        CleanupAuditReport? effectiveAudit = redactPersonalInfo ? RedactAuditReport(auditReport, extraRoots) : auditReport;
 
         var sb = new StringBuilder();
         sb.AppendLine("# 磁盘空间诊断与清理简明报告（客户版）");
@@ -555,11 +608,12 @@ public static class DiagnosticReportExporter
     {
         ArgumentNullException.ThrowIfNull(scanReport);
         string resolvedToolVersion = string.IsNullOrWhiteSpace(toolVersion)
-            ? (typeof(DiagnosticReportExporter).Assembly.GetName().Version?.ToString(3) ?? "2.5.2")
+            ? (typeof(DiagnosticReportExporter).Assembly.GetName().Version?.ToString(3) ?? "2.5.3")
             : toolVersion;
 
-        ScanReport effectiveScan = redactPersonalInfo ? RedactScanReport(scanReport) : scanReport;
-        CleanupAuditReport? effectiveAudit = redactPersonalInfo ? RedactAuditReport(auditReport) : auditReport;
+        IReadOnlyList<string> extraRoots = redactPersonalInfo ? CollectExtraProtectedRoots(scanReport) : [];
+        ScanReport effectiveScan = redactPersonalInfo ? RedactScanReport(scanReport, extraRoots) : scanReport;
+        CleanupAuditReport? effectiveAudit = redactPersonalInfo ? RedactAuditReport(auditReport, extraRoots) : auditReport;
 
         var payload = new
         {

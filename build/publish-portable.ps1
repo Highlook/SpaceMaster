@@ -3,6 +3,8 @@ param(
     [string]$Configuration = "Release",
     [string]$Runtime = "win-x64",
     [string]$OutputDir = "",
+    [string]$BuildId = "",
+    [string]$TestEvidenceBatchId = "",
     [switch]$ReadOnlyCandidate
 )
 
@@ -90,7 +92,7 @@ Get-ChildItem -Path $OutputDir -Filter "*.pdb" -Recurse -ErrorAction SilentlyCon
 
 Write-Host "`n[4/4] Writing PORTABLE_README.txt and verifying outputs..." -ForegroundColor Yellow
 $buildPropsPath = Join-Path $repoRoot "Directory.Build.props"
-$pkgVersion = "2.5.2"
+$pkgVersion = "2.5.3"
 if (Test-Path $buildPropsPath) {
     [xml]$propsXml = Get-Content -Path $buildPropsPath -Raw
     $verNode = @($propsXml.Project.PropertyGroup) | ForEach-Object { $_.Version } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1
@@ -120,7 +122,8 @@ SpaceMaster (SpaceSniffer Cleaner) v$pkgVersion（只读诊断候选版 / Read-O
 2. 双击 SpaceSnifferCleaner.exe 启动（无需提前安装 .NET 运行库；窗口标题标注「只读诊断版」）。
 3. 选择目标磁盘卡片，点击「快速扫描」或「深度分析」（可按需开启「技师穷举模式」）。
 4. 完成后查看占用明细、或点击「核对计划」进行只读评估（执行按钮在只读版中已禁用）。
-5. 点击「导出客户版报告」保存脱敏摘要报告，分享前请人工复核路径与文件名。
+5. 点击顶部「只读自检」可运行 A01–A23 非破坏性自检并点击「导出 AI 验收包」生成脱敏 ZIP。
+6. 点击「导出客户版报告」保存脱敏摘要报告，分享前请人工复核路径与文件名。
 
 允许的本地写入位置：
 - 仅限用户显式指定的报告导出路径，以及模拟/只读审计日志目录 %LocalAppData%\SpaceSnifferCleaner\Logs\。
@@ -152,7 +155,8 @@ Steps:
 2. Double-click SpaceSnifferCleaner.exe (no .NET runtime pre-installation required; title shows Read-Only).
 3. Select a drive card and run Quick Scan or Deep Analysis (optionally enabling Exhaustive Mode).
 4. Inspect disk usage or open Review Plan for a read-only summary (execution button is disabled).
-5. Export the redacted client report and review it before sharing externally.
+5. Click Read-Only Self-Check in the header to run A01-A23 checks and export a redacted AI acceptance ZIP.
+6. Export the redacted client report and review it before sharing externally.
 
 Allowed Local Writes:
 - Only user-specified report export files and dry-run/read-only audit logs under %LocalAppData%\SpaceSnifferCleaner\Logs\.
@@ -243,20 +247,84 @@ foreach ($req in $requiredFiles) {
     }
 }
 
-$totalFiles = (Get-ChildItem -Path $OutputDir -Recurse -File).Count
-$totalSizeMb = [Math]::Round(((Get-ChildItem -Path $OutputDir -Recurse -File | Measure-Object -Property Length -Sum).Sum / 1MB), 2)
+$allFiles = Get-ChildItem -Path $OutputDir -Recurse -File | Where-Object { $_.Name -ne "manifest.json" } | Sort-Object FullName
+$totalFiles = $allFiles.Count
+$totalBytes = ($allFiles | Measure-Object -Property Length -Sum).Sum
+$totalSizeMb = [Math]::Round(($totalBytes / 1MB), 2)
+
+# Generate manifest.json (excludes manifest.json itself to avoid circular hash)
+$manifestPath = Join-Path $OutputDir "manifest.json"
+$resolvedBuildId = if ([string]::IsNullOrWhiteSpace($BuildId)) { "build-" + (Get-Date -Format "yyyyMMdd-HHmmss") + "-" + ([guid]::NewGuid().ToString("N").Substring(0, 6)) } else { $BuildId }
+$gitCommit = try { (git -C $repoRoot rev-parse HEAD 2>$null).Trim() } catch { "unknown" }
+$gitDirty = try { (git -C $repoRoot status --short 2>$null) } catch { @() }
+$wtState = if ($gitDirty) { "dirty ($($gitDirty.Count) modified/untracked)" } else { "clean" }
+
+$srcInputFiles = Get-ChildItem -Path (Join-Path $repoRoot "src"), (Join-Path $repoRoot "tests"), (Join-Path $repoRoot "build") -Recurse -File |
+    Where-Object { $_.FullName -notmatch '\\(bin|obj|dist)\\' } | Sort-Object FullName
+$srcHashLines = @()
+foreach ($sf in $srcInputFiles) {
+    $relS = $sf.FullName.Substring($repoRoot.Length + 1).Replace('\', '/')
+    $srcHashLines += "$relS|$((Get-FileHash -LiteralPath $sf.FullName -Algorithm SHA256).Hash)"
+}
+$sha256Obj = [System.Security.Cryptography.SHA256]::Create()
+$srcManifestHash = [BitConverter]::ToString($sha256Obj.ComputeHash([System.Text.Encoding]::UTF8.GetBytes(($srcHashLines -join "`n")))).Replace("-", "")
+$sha256Obj.Dispose()
+
+$keyAssemblies = @()
+foreach ($bin in @("SpaceSnifferCleaner.exe","SpaceSnifferCleaner.dll","SpaceSnifferCleaner.Core.dll","SpaceSnifferCleaner.Cli.exe","SpaceSnifferCleaner.Cli.dll","tools\SpaceSniffer.exe")) {
+    $binPath = Join-Path $OutputDir $bin
+    if (Test-Path $binPath) {
+        $keyAssemblies += [ordered]@{
+            Name = [System.IO.Path]::GetFileName($bin)
+            RelativePath = $bin.Replace('\', '/')
+            Version = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($binPath).ProductVersion
+            SizeBytes = (Get-Item -LiteralPath $binPath).Length
+            Sha256 = (Get-FileHash -LiteralPath $binPath -Algorithm SHA256).Hash
+        }
+    }
+}
+
+$manifestFiles = @()
+foreach ($f in $allFiles) {
+    $rel = $f.FullName.Substring($OutputDir.Length + 1).Replace('\', '/')
+    $manifestFiles += [ordered]@{
+        RelativePath = $rel
+        SizeBytes = $f.Length
+        Sha256 = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash
+    }
+}
+
+$manifestObj = [ordered]@{
+    ProductName = "SpaceMaster (SpaceSniffer Cleaner)"
+    ProductVersion = $pkgVersion
+    BuildId = $resolvedBuildId
+    BuildTimeUtc = (Get-Date).ToUniversalTime().ToString("o")
+    GitCommit = $gitCommit
+    WorkingTreeState = $wtState
+    SourceInputManifest = [ordered]@{
+        FileCount = $srcInputFiles.Count
+        CombinedSha256 = $srcManifestHash
+    }
+    RuntimeVersion = (dotnet --version)
+    TargetFramework = "net8.0-windows"
+    Architecture = $Runtime
+    BuildConfiguration = $Configuration
+    ReadOnlyDiagnosticBuild = $ReadOnlyCandidate.IsPresent
+    FileCount = $totalFiles
+    TotalBytes = $totalBytes
+    TestEvidenceBatchId = $TestEvidenceBatchId
+    KeyAssemblies = $keyAssemblies
+    Files = $manifestFiles
+}
+[System.IO.File]::WriteAllText($manifestPath, ($manifestObj | ConvertTo-Json -Depth 6), [System.Text.UTF8Encoding]::new($false))
 
 Write-Host "`nPortable bundle published successfully!" -ForegroundColor Green
 Write-Host "Version    : $pkgVersion"
+Write-Host "BuildId    : $resolvedBuildId"
 Write-Host "Location   : $OutputDir"
-Write-Host "File Count : $totalFiles"
-Write-Host "Total Size : $totalSizeMb MB"
+Write-Host "File Count : $totalFiles (+ manifest.json)"
+Write-Host "Total Size : $totalSizeMb MB ($totalBytes bytes)"
 Write-Host "`nAssembly SHA-256 Checksums:" -ForegroundColor Cyan
-foreach ($bin in @("SpaceSnifferCleaner.exe","SpaceSnifferCleaner.dll","SpaceSnifferCleaner.Core.dll","SpaceSnifferCleaner.Cli.exe","SpaceSnifferCleaner.Cli.dll")) {
-    $binPath = Join-Path $OutputDir $bin
-    if (Test-Path $binPath) {
-        $hash = (Get-FileHash -Path $binPath -Algorithm SHA256).Hash
-        $ver = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($binPath).ProductVersion
-        Write-Host ("  {0} ({1}) : {2}" -f $bin, $ver, $hash)
-    }
+foreach ($ka in $keyAssemblies) {
+    Write-Host ("  {0} ({1}) : {2}" -f $ka.RelativePath, $ka.Version, $ka.Sha256)
 }
