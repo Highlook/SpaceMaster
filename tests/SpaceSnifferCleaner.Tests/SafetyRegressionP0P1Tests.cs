@@ -178,6 +178,10 @@ public sealed class SafetyRegressionP0P1Tests : IDisposable
         Assert.Equal(1, plan.BlockedCount);
 
         // Executor also skips if retained copy disappeared before execution
+        CleanupPlan betaPlan = new CleanupPlanBuilder(new PathGuard()).BuildPlan(
+            env, [candDupBeta], [],
+            DeletionMode.MoveToRecycleBin, DeletionMode.MoveToRecycleBin,
+            explicitHighRiskConfirmed: true, session: session, duplicateGroups: [dupGroup]);
         File.Delete(alpha);
         var recycleMock = new MockRecycleBinService();
         var executor = new CleanupExecutor(new PathGuard(), recycleMock, new MockCommandRunner());
@@ -185,7 +189,7 @@ public sealed class SafetyRegressionP0P1Tests : IDisposable
             env, [candDupBeta], [], DeletionMode.MoveToRecycleBin, DeletionMode.MoveToRecycleBin,
             false, true, IsDryRun: false,
             AuditOutputDirectory: Path.Combine(_fx.RootTempDir, "P003"),
-            Session: session, DuplicateGroups: [dupGroup]));
+            Session: session, ApprovedPlan: betaPlan, DuplicateGroups: [dupGroup]));
 
         Assert.Equal(0, report.TotalDeletedFiles);
         Assert.Empty(recycleMock.Requests);
@@ -354,12 +358,18 @@ public sealed class SafetyRegressionP0P1Tests : IDisposable
             }
         });
 
+        var env = _fx.CreateEnvironment();
+        var builder = new CleanupPlanBuilder(new PathGuard());
+        var preview = builder.BuildPlan(env, items, [], DeletionMode.MoveToRecycleBin, DeletionMode.MoveToRecycleBin, explicitHighRiskConfirmed: false);
+        var approved = builder.ApplyConfirmedPolicyToFrozenPlan(preview, env, items, [], DeletionMode.MoveToRecycleBin, DeletionMode.MoveToRecycleBin, explicitHighRiskConfirmed: false, permanentVerifiedRebuildableOnly: false);
+
         var executor = new CleanupExecutor(new PathGuard(), new MockRecycleBinService(), new MockCommandRunner());
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => executor.ExecuteAsync(
             new CleanupExecutionRequest(
-                _fx.CreateEnvironment(), items, [],
+                env, items, [],
                 DeletionMode.MoveToRecycleBin, DeletionMode.MoveToRecycleBin,
-                false, false, IsDryRun: false, AuditOutputDirectory: auditDir),
+                false, false, IsDryRun: false, AuditOutputDirectory: auditDir,
+                ApprovedPlan: approved),
             syncProgress,
             cts.Token));
 
@@ -415,7 +425,7 @@ public sealed class SafetyRegressionP0P1Tests : IDisposable
         string winTemp = Path.Combine(_fx.WindowsRoot, "Temp");
         string sys32 = Path.Combine(_fx.WindowsRoot, "System32");
 
-        _fx.CreateFile(Path.Combine(chromeCache, "perm.bin"), 100 * 1024);
+        _fx.CreateFile(Path.Combine(chromeCache, "f_000001"), 100 * 1024);
         _fx.CreateFile(Path.Combine(edgeCache, "rec.bin"), 500 * 1024);
         _fx.CreateStaleDeadFile(Path.Combine(winTemp, "admin.tmp"), ageDays: 10, sizeBytes: 50 * 1024);
 
@@ -437,6 +447,11 @@ public sealed class SafetyRegressionP0P1Tests : IDisposable
             false, false, false, false, false, "System", "Blocked");
 
         ScanEnvironmentContext env = _fx.CreateEnvironment(isElevated: false);
+        var builder = new CleanupPlanBuilder(new PathGuard());
+        var preview = builder.BuildPlan(env, [permItem, recycleItem, elevItem, blockedItem], [],
+            DeletionMode.PermanentDelete, DeletionMode.MoveToRecycleBin, explicitHighRiskConfirmed: false);
+        var approved = builder.ApplyConfirmedPolicyToFrozenPlan(preview, env, [permItem, recycleItem, elevItem, blockedItem], [],
+            DeletionMode.PermanentDelete, DeletionMode.MoveToRecycleBin, explicitHighRiskConfirmed: false, permanentVerifiedRebuildableOnly: false);
         var recycleMock = new MockRecycleBinService();
         var executor = new CleanupExecutor(new PathGuard(), recycleMock, new MockCommandRunner());
 
@@ -447,7 +462,8 @@ public sealed class SafetyRegressionP0P1Tests : IDisposable
             AllowPermanentFallbackForLongPaths: false,
             ExplicitHighRiskConfirmed: false,
             IsDryRun: false,
-            AuditOutputDirectory: Path.Combine(_fx.RootTempDir, "T11_Audit")));
+            AuditOutputDirectory: Path.Combine(_fx.RootTempDir, "T11_Audit"),
+            ApprovedPlan: approved));
 
         Assert.Equal(100L * 1024, report.ActualPermanentDeletedBytes);
         Assert.Equal(500L * 1024, report.ActualRecycledBytes);

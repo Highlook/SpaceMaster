@@ -23,6 +23,18 @@ public sealed class RecycleBinService : IRecycleBinService
         IReadOnlyList<string> filePaths,
         CancellationToken cancellationToken = default)
     {
+        if (ProductBuildPolicy.IsReadOnlyDiagnosticBuild)
+        {
+            string[] blocked = filePaths?.ToArray() ?? [];
+            return new RecycleOperationResult(
+                Succeeded: false,
+                HResult: unchecked((int)0x80070005),
+                MovedCount: 0,
+                FailedCount: blocked.Length,
+                FailedPaths: blocked,
+                Message: "BlockedReadOnlyDiagnosticBuild: 只读诊断候选版禁止移入回收站。");
+        }
+
         if (filePaths == null || filePaths.Count == 0)
         {
             return new RecycleOperationResult(true, 0, 0, 0, [], "No files supplied for Recycle Bin.");

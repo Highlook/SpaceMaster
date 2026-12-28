@@ -22,8 +22,14 @@ public static class SpaceSnifferExportParser
         RegexOptions.Compiled);
 
     private static readonly Regex SizeValueRegex = new(
-        @"^\s*(?<num>[\d,]+(?:\.\d+)?)\s*(?<unit>bytes?|b|kb|mb|gb|tb)\s*$",
+        @"^\s*(?<num>[0-9][0-9.,]*)\s*(?<unit>bytes?|b|kb|mb|gb|tb)\s*$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
+
+    private static readonly Regex PlainDecimalRegex = new(@"^\d+(?:\.\d+)?$", RegexOptions.Compiled);
+    private static readonly Regex UsThousandsRegex = new(@"^[1-9]\d{0,2}(?:,\d{3})+(?:\.\d+)?$", RegexOptions.Compiled);
+    private static readonly Regex EuThousandsRegex = new(@"^[1-9]\d{0,2}(?:\.\d{3})+(?:,\d+)?$", RegexOptions.Compiled);
+    private static readonly Regex UsIntThousandsRegex = new(@"^[1-9]\d{0,2}(?:,\d{3})+$", RegexOptions.Compiled);
+    private static readonly Regex EuDecimalCommaRegex = new(@"^(?:0,\d+|\d+,\d{1,2})$", RegexOptions.Compiled);
 
     private static readonly Regex SummaryTotalSizeRegex = new(
         @"^\s*Total\s+size\s*:\s*(?<size>.+?)\s*$",
@@ -114,8 +120,50 @@ public static class SpaceSnifferExportParser
             return false;
         }
 
-        string numText = m.Groups["num"].Value.Replace(",", string.Empty, StringComparison.Ordinal);
-        if (!double.TryParse(numText, NumberStyles.Float, CultureInfo.InvariantCulture, out double value) || value < 0)
+        string rawNum = m.Groups["num"].Value;
+        string normalizedNum;
+        bool hasComma = rawNum.Contains(',', StringComparison.Ordinal);
+        bool hasDot = rawNum.Contains('.', StringComparison.Ordinal);
+        if (!hasComma)
+        {
+            if (!PlainDecimalRegex.IsMatch(rawNum))
+            {
+                return false;
+            }
+            normalizedNum = rawNum;
+        }
+        else if (hasComma && hasDot)
+        {
+            if (UsThousandsRegex.IsMatch(rawNum))
+            {
+                normalizedNum = rawNum.Replace(",", string.Empty, StringComparison.Ordinal);
+            }
+            else if (EuThousandsRegex.IsMatch(rawNum))
+            {
+                normalizedNum = rawNum.Replace(".", string.Empty, StringComparison.Ordinal).Replace(',', '.');
+            }
+            else
+            {
+                return false;
+            }
+        }
+        else
+        {
+            if (UsIntThousandsRegex.IsMatch(rawNum))
+            {
+                normalizedNum = rawNum.Replace(",", string.Empty, StringComparison.Ordinal);
+            }
+            else if (EuDecimalCommaRegex.IsMatch(rawNum))
+            {
+                normalizedNum = rawNum.Replace(',', '.');
+            }
+            else
+            {
+                return false;
+            }
+        }
+
+        if (!double.TryParse(normalizedNum, NumberStyles.Float, CultureInfo.InvariantCulture, out double value) || value < 0)
         {
             return false;
         }

@@ -277,5 +277,9 @@ public sealed record CleanupAuditReport(
     string? SessionId = null,
     string? VolumeId = null,
     long RawSelectedBytes = 0,
-    string? AuditBatchId = null
+    string? AuditBatchId = null,
+    bool AuditPersistenceFailed = false,
+    string? AuditPersistenceError = null,
+    DeletionMode? ApprovedL1DeletionMode = null,
+    DeletionMode? ApprovedL2DeletionMode = null
 );

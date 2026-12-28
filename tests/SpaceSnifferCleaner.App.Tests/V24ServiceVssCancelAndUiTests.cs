@@ -81,9 +81,10 @@ public sealed class V24ServiceVssCancelAndUiTests
                 ? new CommandExecutionResult(5, "", "access denied", false)
                 : new CommandExecutionResult(0, "", "", false));
 
+        CleanupPlan vssPlan = new CleanupPlanBuilder().BuildPlan(env, [vss], [], Recycle, Recycle, explicitHighRiskConfirmed: true);
         var exec = new CleanupExecutor(new PathGuard(), RecordOnly(), cmd, new SpecialCleanupHandlers(cmd, (_, _) => false, TimeSpan.Zero));
         CleanupAuditReport audit = await exec.ExecuteAsync(new CleanupExecutionRequest(
-            env, [vss], [], Recycle, Recycle, false, true, false, Path.Combine(fx.RootTempDir, "audit")));
+            env, [vss], [], Recycle, Recycle, false, true, false, Path.Combine(fx.RootTempDir, "audit"), ApprovedPlan: vssPlan));
 
         CleanupExecutionItemResult item = Assert.Single(audit.Items);
         Assert.True(item.IsAfterBytesUnknown);
@@ -120,9 +121,12 @@ public sealed class V24ServiceVssCancelAndUiTests
         });
 
         ScanEnvironmentContext env = fx.CreateEnvironment(isElevated: false);
+        var builder = new CleanupPlanBuilder();
+        var preview = builder.BuildPlan(env, [itemA, itemB], [], Recycle, Recycle, false);
+        var approved = builder.ApplyConfirmedPolicyToFrozenPlan(preview, env, [itemA, itemB], [], Recycle, Recycle, false, false);
         var exec = new CleanupExecutor(new PathGuard(), bin, new MockCommandRunner());
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => exec.ExecuteAsync(new CleanupExecutionRequest(
-            env, [itemA, itemB], [], Recycle, Recycle, false, false, false, Path.Combine(fx.RootTempDir, "audit")), cancellationToken: cts.Token));
+            env, [itemA, itemB], [], Recycle, Recycle, false, false, false, Path.Combine(fx.RootTempDir, "audit"), ApprovedPlan: approved), cancellationToken: cts.Token));
 
         CleanupAuditReport audit = Assert.IsType<CleanupAuditReport>(exec.LastAuditReport);
         Assert.True(audit.WasCancelled);

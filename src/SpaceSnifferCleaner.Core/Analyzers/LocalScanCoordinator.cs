@@ -13,7 +13,7 @@ public sealed class LocalScanCoordinator
     private const long DefaultLargeSuspiciousThresholdBytes = 500L * 1024 * 1024;
 
     private static readonly Regex VssUsedRegex = new(
-        @"(?:Used\s+Shadow\s+Copy\s+Storage\s+space|已使用的卷影副本存储空间|Used)\s*[:：]\s*(?<val>[\d.,]+\s*(?:bytes?|b|kb|mb|gb|tb))",
+        @"(?:Used\s+Shadow\s+Copy\s+Storage\s+space|已使用的卷影副本存储空间|Used)\s*[:：]\s*(?<val>[^\r\n(]+)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static long _globalGenerationCounter;

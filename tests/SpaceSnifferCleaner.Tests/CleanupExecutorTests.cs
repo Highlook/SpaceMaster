@@ -20,7 +20,7 @@ public sealed class CleanupExecutorTests : IDisposable
         string chromeCache = Path.Combine(_fx.PrimaryUserProfile, "AppData", "Local", "Google", "Chrome", "User Data", "Default", "Cache");
         string subCache = _fx.EnsureDir(Path.Combine(chromeCache, "Code"));
         string unlocked1 = _fx.CreateFile(Path.Combine(chromeCache, "data_0"), 4096);
-        string unlocked2 = _fx.CreateFile(Path.Combine(subCache, "ro.bin"), 2048, readOnly: true);
+        string unlocked2 = _fx.CreateFile(Path.Combine(subCache, "f_000002"), 2048, readOnly: true);
         string locked = Path.Combine(chromeCache, "in_use.lock");
         _fx.CreateFile(locked, 1024);
 
@@ -80,8 +80,15 @@ public sealed class CleanupExecutorTests : IDisposable
         CleanupAuditReport report;
         using (FileStream _ = _fx.LockFile(locked))
         {
+            var env = _fx.CreateEnvironment();
+            var builder = new CleanupPlanBuilder(new PathGuard());
+            var preview = builder.BuildPlan(env, items, Array.Empty<InstalledSoftwareEntry>(),
+                DeletionMode.PermanentDelete, DeletionMode.PermanentDelete, explicitHighRiskConfirmed: true);
+            var approved = builder.ApplyConfirmedPolicyToFrozenPlan(preview, env, items, Array.Empty<InstalledSoftwareEntry>(),
+                DeletionMode.PermanentDelete, DeletionMode.PermanentDelete, explicitHighRiskConfirmed: true, permanentVerifiedRebuildableOnly: false);
+
             var req = new CleanupExecutionRequest(
-                Environment: _fx.CreateEnvironment(),
+                Environment: env,
                 SelectedItems: items,
                 InstalledSoftware: Array.Empty<InstalledSoftwareEntry>(),
                 L1DeletionMode: DeletionMode.PermanentDelete,
@@ -89,7 +96,8 @@ public sealed class CleanupExecutorTests : IDisposable
                 AllowPermanentFallbackForLongPaths: false,
                 ExplicitHighRiskConfirmed: true,
                 IsDryRun: false,
-                AuditOutputDirectory: auditDir);
+                AuditOutputDirectory: auditDir,
+                ApprovedPlan: approved);
 
             report = await executor.ExecuteAsync(req);
         }
@@ -191,8 +199,12 @@ public sealed class CleanupExecutorTests : IDisposable
             false, true, true, false, false, "Stale", "Confirm");
 
         // 1. Without AllowPermanentFallbackForLongPaths -> >259-char file is skipped, NOT deleted
+        var env1 = _fx.CreateEnvironment();
+        var planBuilder = new CleanupPlanBuilder(new PathGuard());
+        var plan1 = planBuilder.BuildPlan(env1, [longItem], Array.Empty<InstalledSoftwareEntry>(),
+            DeletionMode.PermanentDelete, DeletionMode.MoveToRecycleBin, explicitHighRiskConfirmed: true);
         CleanupAuditReport skippedReport = await executor.ExecuteAsync(new CleanupExecutionRequest(
-            Environment: _fx.CreateEnvironment(),
+            Environment: env1,
             SelectedItems: [longItem],
             InstalledSoftware: Array.Empty<InstalledSoftwareEntry>(),
             L1DeletionMode: DeletionMode.PermanentDelete,
@@ -200,7 +212,8 @@ public sealed class CleanupExecutorTests : IDisposable
             AllowPermanentFallbackForLongPaths: false,
             ExplicitHighRiskConfirmed: true,
             IsDryRun: false,
-            AuditOutputDirectory: Path.Combine(_fx.RootTempDir, "Audit1")));
+            AuditOutputDirectory: Path.Combine(_fx.RootTempDir, "Audit1"),
+            ApprovedPlan: plan1));
 
         Assert.Equal(0, skippedReport.TotalDeletedFiles);
         Assert.Equal(1, skippedReport.TotalSkippedItems);
@@ -213,8 +226,10 @@ public sealed class CleanupExecutorTests : IDisposable
             RiskTier.L2_SystemOrConfirm, "DeadFile", "ShortDead", shortFile, null, 2048,
             false, true, true, false, false, "Stale", "Confirm");
 
+        var plan2 = planBuilder.BuildPlan(env1, [shortItem, longItem], Array.Empty<InstalledSoftwareEntry>(),
+            DeletionMode.PermanentDelete, DeletionMode.MoveToRecycleBin, explicitHighRiskConfirmed: true, allowPermanentFallbackForLongPaths: true);
         CleanupAuditReport recycledAndFallbackReport = await executor.ExecuteAsync(new CleanupExecutionRequest(
-            Environment: _fx.CreateEnvironment(),
+            Environment: env1,
             SelectedItems: [shortItem, longItem],
             InstalledSoftware: Array.Empty<InstalledSoftwareEntry>(),
             L1DeletionMode: DeletionMode.PermanentDelete,
@@ -222,7 +237,8 @@ public sealed class CleanupExecutorTests : IDisposable
             AllowPermanentFallbackForLongPaths: true,
             ExplicitHighRiskConfirmed: true,
             IsDryRun: false,
-            AuditOutputDirectory: Path.Combine(_fx.RootTempDir, "Audit2")));
+            AuditOutputDirectory: Path.Combine(_fx.RootTempDir, "Audit2"),
+            ApprovedPlan: plan2));
 
         Assert.Single(recycleMock.Requests);
         Assert.Equal([shortFile], recycleMock.Requests[0]);
@@ -238,6 +254,7 @@ public sealed class CleanupExecutorTests : IDisposable
         _fx.CreateFile(Path.Combine(wuDownload, "update1.cab"), 1024);
 
         var commands = new List<string>();
+        bool stopCalled = false;
         using var cts = new CancellationTokenSource();
 
         var cmdRunner = new MockCommandRunner((fileName, args, _, _) =>
@@ -245,12 +262,17 @@ public sealed class CleanupExecutorTests : IDisposable
             commands.Add($"{Path.GetFileName(fileName)} {args}");
             if (args.Equals("query wuauserv", StringComparison.OrdinalIgnoreCase))
             {
-                return new CommandExecutionResult(0, "STATE              : 4  RUNNING", string.Empty, false);
+                return new CommandExecutionResult(
+                    0,
+                    stopCalled ? "STATE              : 1  STOPPED" : "STATE              : 4  RUNNING",
+                    string.Empty,
+                    false);
             }
 
             if (args.Equals("stop wuauserv", StringComparison.OrdinalIgnoreCase))
             {
-                // Cancel immediately after stop wuauserv to verify finally STILL restarts wuauserv
+                stopCalled = true;
+                // Cancel immediately after stop wuauserv; post-cancel query confirms STOPPED so finally MUST restart wuauserv
                 cts.Cancel();
                 return new CommandExecutionResult(0, "STOP_PENDING", string.Empty, false);
             }
@@ -263,9 +285,12 @@ public sealed class CleanupExecutorTests : IDisposable
             RiskTier.L2_SystemOrConfirm, "WindowsUpdate", "WU Download", wuDownload, null, 1024,
             true, false, true, true, false, "Rule", "Ready", CleanupRuleCatalog.WindowsUpdateDownloadRuleId);
 
+        var envWu = _fx.CreateEnvironment(isElevated: true);
+        var wuPlan = new CleanupPlanBuilder(new PathGuard()).BuildPlan(envWu, [wuItem], Array.Empty<InstalledSoftwareEntry>(),
+            DeletionMode.PermanentDelete, DeletionMode.MoveToRecycleBin, explicitHighRiskConfirmed: true);
         var executor = new CleanupExecutor(new PathGuard(), new MockRecycleBinService(), cmdRunner);
         var req = new CleanupExecutionRequest(
-            Environment: _fx.CreateEnvironment(isElevated: true),
+            Environment: envWu,
             SelectedItems: [wuItem],
             InstalledSoftware: Array.Empty<InstalledSoftwareEntry>(),
             L1DeletionMode: DeletionMode.PermanentDelete,
@@ -273,7 +298,8 @@ public sealed class CleanupExecutorTests : IDisposable
             AllowPermanentFallbackForLongPaths: false,
             ExplicitHighRiskConfirmed: true,
             IsDryRun: false,
-            AuditOutputDirectory: Path.Combine(_fx.RootTempDir, "AuditWu"));
+            AuditOutputDirectory: Path.Combine(_fx.RootTempDir, "AuditWu"),
+            ApprovedPlan: wuPlan);
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => executor.ExecuteAsync(req, cancellationToken: cts.Token));
 
@@ -306,8 +332,11 @@ public sealed class CleanupExecutorTests : IDisposable
         // Note: SecondaryDriveRoot has drive letter matching RootTempDir's actual drive letter (C:\...)
         char expectedDriveLetter = char.ToUpperInvariant(_fx.SecondaryDriveRoot[0]);
 
+        var envD = _fx.CreateEnvironment(targetDriveRoot: _fx.SecondaryDriveRoot, isElevated: true);
+        var planD = new CleanupPlanBuilder(new PathGuard()).BuildPlan(envD, itemsD, Array.Empty<InstalledSoftwareEntry>(),
+            DeletionMode.PermanentDelete, DeletionMode.MoveToRecycleBin, explicitHighRiskConfirmed: true);
         CleanupAuditReport reportD = await executor2.ExecuteAsync(new CleanupExecutionRequest(
-            Environment: _fx.CreateEnvironment(targetDriveRoot: _fx.SecondaryDriveRoot, isElevated: true),
+            Environment: envD,
             SelectedItems: itemsD,
             InstalledSoftware: Array.Empty<InstalledSoftwareEntry>(),
             L1DeletionMode: DeletionMode.PermanentDelete,
@@ -315,7 +344,8 @@ public sealed class CleanupExecutorTests : IDisposable
             AllowPermanentFallbackForLongPaths: false,
             ExplicitHighRiskConfirmed: true,
             IsDryRun: false,
-            AuditOutputDirectory: Path.Combine(_fx.RootTempDir, "AuditD")));
+            AuditOutputDirectory: Path.Combine(_fx.RootTempDir, "AuditD"),
+            ApprovedPlan: planD));
 
         Assert.Contains(runner2.Invocations, i =>
             i.Arguments.Contains($"Clear-RecycleBin -DriveLetter '{expectedDriveLetter}' -Force", StringComparison.OrdinalIgnoreCase));

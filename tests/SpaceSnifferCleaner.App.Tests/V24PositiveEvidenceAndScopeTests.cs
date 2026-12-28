@@ -65,14 +65,16 @@ public sealed class V24PositiveEvidenceAndScopeTests
             fx.CreateFile(Path.Combine(chromeDir, "~$temp.bin"), 2048),
             fx.CreateFile(Path.Combine(chromeDir, "backup_data.bin"), 2048),
             fx.CreateFile(Path.Combine(chromeDir, "autorecover.tmp"), 2048),
-            fx.CreateFile(Path.Combine(chromeDir, "notes.wps"), 2048)
+            fx.CreateFile(Path.Combine(chromeDir, "notes.wps"), 2048),
+            fx.CreateFile(Path.Combine(chromeDir, "cache.bin"), 2048),
+            fx.CreateFile(Path.Combine(chromeDir, "safe.tmp"), 2048)
         ];
         string[] shouldQualifyPermanent =
         [
-            fx.CreateFile(Path.Combine(chromeDir, "cache.bin"), 2048),
             fx.CreateFile(Path.Combine(chromeDir, "f_000001"), 2048),
             fx.CreateFile(Path.Combine(chromeDir, "data_0"), 2048),
-            fx.CreateFile(Path.Combine(chromeDir, "safe.tmp"), 2048)
+            fx.CreateFile(Path.Combine(chromeDir, "bundle.v8cache"), 2048),
+            fx.CreateFile(Path.Combine(chromeDir, "0123456789abcdef_0"), 2048)
         ];
         string thumbOk = fx.CreateFile(Path.Combine(thumbDir, "thumbcache_256.db"), 4096);
         string thumbBad = fx.CreateFile(Path.Combine(thumbDir, "thumbcache_notes.xyz"), 4096);
@@ -144,7 +146,7 @@ public sealed class V24PositiveEvidenceAndScopeTests
         var cmd = new MockCommandRunner();
         var exec = new CleanupExecutor(new PathGuard(), RecordOnly(), cmd, new SpecialCleanupHandlers(cmd, (_, _) => false, TimeSpan.Zero));
         CleanupAuditReport audit = await exec.ExecuteAsync(new CleanupExecutionRequest(
-            env, [item], [], Recycle, Recycle, false, true, false, Path.Combine(fx.RootTempDir, "audit_" + handler)));
+            env, [item], [], Recycle, Recycle, false, true, false, Path.Combine(fx.RootTempDir, "audit_" + handler), ApprovedPlan: blockedPlan));
         Assert.Empty(cmd.Invocations);
         Assert.Equal("Blocked", Assert.Single(audit.Items).Status);
 
@@ -170,10 +172,11 @@ public sealed class V24PositiveEvidenceAndScopeTests
             false, true, true, true, false, "Rule", "Confirm", CleanupRuleCatalog.DeliveryOptimizationRuleId);
 
         ScanEnvironmentContext env = fx.CreateEnvironment(isElevated: true);
+        CleanupPlan plan = new CleanupPlanBuilder().BuildPlan(env, [item], [], Recycle, Recycle, explicitHighRiskConfirmed: true);
         var cmd = new MockCommandRunner();
         var exec = new CleanupExecutor(new PathGuard(), RecordOnly(), cmd, new SpecialCleanupHandlers(cmd, (_, _) => false, TimeSpan.Zero));
         CleanupAuditReport audit = await exec.ExecuteAsync(new CleanupExecutionRequest(
-            env, [item], [], Recycle, Recycle, false, true, false, Path.Combine(fx.RootTempDir, "audit_ok")));
+            env, [item], [], Recycle, Recycle, false, true, false, Path.Combine(fx.RootTempDir, "audit_ok"), ApprovedPlan: plan));
         Assert.Single(cmd.Invocations);
         Assert.Equal("Cleaned", Assert.Single(audit.Items).Status);
     }

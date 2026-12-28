@@ -257,6 +257,14 @@ public static class HandleBoundFileDeleter
         Func<string, (bool Ok, string? Status, string? Message)>? verifyRetainedCopy = null)
     {
         ArgumentNullException.ThrowIfNull(expected);
+        if (ProductBuildPolicy.IsReadOnlyDiagnosticBuild)
+        {
+            return new HandleBoundDeleteResult(
+                false,
+                "BlockedReadOnlyDiagnosticBuild",
+                "只读诊断候选版禁止永久删除文件。",
+                null);
+        }
         string normFile = ProtectedPathCatalog.CanonicalizePath(expected.CanonicalPath);
         string normDriveRoot = ProtectedPathCatalog.CanonicalizePath(expectedTargetDriveRoot);
         if (string.IsNullOrEmpty(normFile) || string.IsNullOrEmpty(normDriveRoot))

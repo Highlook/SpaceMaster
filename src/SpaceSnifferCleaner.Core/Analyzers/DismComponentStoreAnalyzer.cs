@@ -278,6 +278,15 @@ public sealed class DismComponentStoreAnalyzer
     {
         ArgumentNullException.ThrowIfNull(env);
 
+        if (ProductBuildPolicy.IsReadOnlyDiagnosticBuild)
+        {
+            return new CommandExecutionResult(
+                -1,
+                string.Empty,
+                "BlockedReadOnlyDiagnosticBuild: 只读诊断候选版禁止执行 DISM 清理。",
+                false);
+        }
+
         if (!IsSupportedTargetDrive(env))
         {
             return new CommandExecutionResult(

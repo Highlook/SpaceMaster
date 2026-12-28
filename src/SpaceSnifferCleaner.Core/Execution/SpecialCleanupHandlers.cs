@@ -10,16 +10,22 @@ public sealed class SpecialCleanupHandlers
     private readonly ICommandRunner _commandRunner;
     private readonly Func<string, string, bool> _shellLauncher;
     private readonly TimeSpan _servicePollDelay;
+    private readonly bool _enforceReadOnlyDiagnosticMode;
 
     public SpecialCleanupHandlers(
         ICommandRunner? commandRunner = null,
         Func<string, string, bool>? shellLauncher = null,
-        TimeSpan? servicePollDelay = null)
+        TimeSpan? servicePollDelay = null,
+        bool enforceReadOnlyDiagnosticMode = false)
     {
         _commandRunner = commandRunner ?? new ProcessCommandRunner();
         _shellLauncher = shellLauncher ?? DefaultShellLaunch;
         _servicePollDelay = servicePollDelay ?? TimeSpan.FromMilliseconds(200);
+        _enforceReadOnlyDiagnosticMode = enforceReadOnlyDiagnosticMode;
     }
+
+    public bool IsReadOnlyDiagnosticMode =>
+        ProductBuildPolicy.IsReadOnlyDiagnosticBuild || _enforceReadOnlyDiagnosticMode;
 
     public async Task<CleanupExecutionItemResult> ExecuteAsync(
         ScanCandidateItem item,
@@ -28,6 +34,17 @@ public sealed class SpecialCleanupHandlers
         CancellationToken cancellationToken,
         Func<CancellationToken, Task<CleanupExecutionItemResult>>? executeFrozenManifest = null)
     {
+        ArgumentNullException.ThrowIfNull(item);
+
+        // G0 defense-in-depth: block ALL system maintenance handlers at component entry in read-only builds
+        if (IsReadOnlyDiagnosticMode)
+        {
+            return new CleanupExecutionItemResult(
+                item.Id, item.Category, item.TargetPath, item.Tier, DeletionMode.PermanentDelete,
+                beforeBytes, beforeBytes, 0L, 0, 0,
+                "BlockedReadOnlyDiagnosticBuild",
+                "当前版本为只读诊断候选版，底层维护组件已硬性阻断该操作（零命令、零外部启动、零数据更改）。");
+        }
         return item.SpecialHandler switch
         {
             SpecialHandlerKind.WindowsUpdateDownload => await ExecuteWindowsUpdateDownloadAsync(item, request, beforeBytes, executeFrozenManifest, cancellationToken).ConfigureAwait(false),
@@ -74,31 +91,32 @@ public sealed class SpecialCleanupHandlers
             return ServiceQueryState.Unknown;
         }
 
-        if (output.Contains("STOPPED", StringComparison.OrdinalIgnoreCase) ||
-            output.Contains("1  STOPPED", StringComparison.OrdinalIgnoreCase))
+        var matchedStates = new HashSet<ServiceQueryState>();
+        bool sawUnsupportedState = false;
+        string[] lines = output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+        foreach (string line in lines)
         {
-            return ServiceQueryState.Stopped;
+            if (line.Contains("STOP_PENDING", StringComparison.OrdinalIgnoreCase))
+                matchedStates.Add(ServiceQueryState.StopPending);
+            else if (line.Contains("START_PENDING", StringComparison.OrdinalIgnoreCase))
+                matchedStates.Add(ServiceQueryState.StartPending);
+            else if (line.Contains("PAUSE_PENDING", StringComparison.OrdinalIgnoreCase) ||
+                     line.Contains("CONTINUE_PENDING", StringComparison.OrdinalIgnoreCase) ||
+                     System.Text.RegularExpressions.Regex.IsMatch(line, @"\bPAUSED\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                sawUnsupportedState = true;
+            else if (System.Text.RegularExpressions.Regex.IsMatch(line, @"\bSTOPPED\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                matchedStates.Add(ServiceQueryState.Stopped);
+            else if (System.Text.RegularExpressions.Regex.IsMatch(line, @"\bRUNNING\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase))
+                matchedStates.Add(ServiceQueryState.Running);
         }
 
-        if (output.Contains("STOP_PENDING", StringComparison.OrdinalIgnoreCase) ||
-            output.Contains("3  STOP_PENDING", StringComparison.OrdinalIgnoreCase))
+        // Fail closed on missing, unsupported, or conflicting state lines (e.g. both RUNNING and STOPPED)!
+        if (sawUnsupportedState || matchedStates.Count != 1)
         {
-            return ServiceQueryState.StopPending;
+            return ServiceQueryState.Unknown;
         }
 
-        if (output.Contains("START_PENDING", StringComparison.OrdinalIgnoreCase) ||
-            output.Contains("2  START_PENDING", StringComparison.OrdinalIgnoreCase))
-        {
-            return ServiceQueryState.StartPending;
-        }
-
-        if (output.Contains("RUNNING", StringComparison.OrdinalIgnoreCase) ||
-            output.Contains("4  RUNNING", StringComparison.OrdinalIgnoreCase))
-        {
-            return ServiceQueryState.Running;
-        }
-
-        return ServiceQueryState.Unknown;
+        return matchedStates.First();
     }
 
     private async Task<CleanupExecutionItemResult> ExecuteWindowsUpdateDownloadAsync(
@@ -438,22 +456,50 @@ public sealed class SpecialCleanupHandlers
                 try
                 {
                     bool alreadyRunning = false;
-                    if (stopTimedOut)
+                    bool abortBlindStart = false;
+                    if (stopOutcome == ServiceStopOutcome.StopAcceptedOrUncertain || stopTimedOut)
                     {
-                        CommandExecutionResult checkRes = await _commandRunner.RunAsync(
-                            scExe,
-                            "query wuauserv",
-                            TimeSpan.FromSeconds(10),
-                            CancellationToken.None).ConfigureAwait(false);
-                        if (!checkRes.TimedOut && checkRes.ExitCode == 0 &&
-                            ParseServiceState(checkRes.StandardOutput) == ServiceQueryState.Running)
+                        // Stop outcome is uncertain (timeout, cancellation during stop, or poll failure/cancel):
+                        // ALWAYS perform a bounded independent query first before deciding to start!
+                        ServiceQueryState observed = ServiceQueryState.Unknown;
+                        for (int q = 0; q < 5; q++)
+                        {
+                            CommandExecutionResult checkRes = await _commandRunner.RunAsync(
+                                scExe,
+                                "query wuauserv",
+                                TimeSpan.FromSeconds(10),
+                                CancellationToken.None).ConfigureAwait(false);
+                            if (checkRes.TimedOut || checkRes.ExitCode != 0)
+                            {
+                                observed = ServiceQueryState.Unknown;
+                                break;
+                            }
+
+                            observed = ParseServiceState(checkRes.StandardOutput);
+                            if (observed is ServiceQueryState.Running or ServiceQueryState.Stopped or ServiceQueryState.Unknown)
+                            {
+                                break;
+                            }
+
+                            if (_servicePollDelay > TimeSpan.Zero)
+                            {
+                                await Task.Delay(_servicePollDelay, CancellationToken.None).ConfigureAwait(false);
+                            }
+                        }
+
+                        if (observed == ServiceQueryState.Running)
                         {
                             alreadyRunning = true;
                             serviceConfirmedRestored = true;
                         }
+                        else if (observed != ServiceQueryState.Stopped)
+                        {
+                            abortBlindStart = true;
+                            restoreWarning = $"警告：停止 wuauserv 结果不确定且复查未能确认状态（当前：{observed}），未盲目执行启动；请以管理员身份手动执行 sc query wuauserv 核实并在需要时执行 sc start wuauserv。";
+                        }
                     }
 
-                    if (!alreadyRunning)
+                    if (!alreadyRunning && !abortBlindStart)
                     {
                         CommandExecutionResult startRes = await _commandRunner.RunAsync(
                             scExe,
@@ -702,6 +748,24 @@ public sealed class SpecialCleanupHandlers
                     ["卷影最旧还原点删除命令已完成，但后续空间查询被取消；释放量未知，请先手动执行 vssadmin list shadowstorage 核实后再决定是否继续。"],
                     cancelEx);
             }
+            catch (Exception queryEx)
+            {
+                return new CleanupExecutionItemResult(
+                    ItemId: item.Id,
+                    Category: item.Category,
+                    TargetPath: item.TargetPath,
+                    Tier: item.Tier,
+                    EffectiveMode: DeletionMode.PermanentDelete,
+                    BeforeBytes: beforeBytes,
+                    AfterBytes: -1L,
+                    ReclaimedBytes: 0L,
+                    DeletedFiles: 0,
+                    SkippedLockedItems: 0,
+                    Status: "CleanedAfterQueryFailed",
+                    Message: $"已执行 vssadmin delete shadows /oldest ({driveLetter}:)，但后续查询异常（{queryEx.Message}），释放量未知（未计入已确认永久释放字节；请勿自动重试以免删除额外还原点）。",
+                    IsAfterBytesUnknown: true,
+                    IsReclaimedBytesUnknown: true);
+            }
 
             long? parsedAfter = (!queryAfter.TimedOut && queryAfter.ExitCode == 0)
                 ? LocalScanCoordinator.ParseVssShadowStorageUsedBytes(
@@ -871,6 +935,24 @@ public sealed class SpecialCleanupHandlers
                     0L,
                     ["DISM 组件清理命令已完成，但后续空间查询被取消；释放量未知，请手动执行 Dism /Online /Cleanup-Image /AnalyzeComponentStore 核实。"],
                     cancelEx);
+            }
+            catch (Exception queryEx)
+            {
+                return new CleanupExecutionItemResult(
+                    ItemId: item.Id,
+                    Category: item.Category,
+                    TargetPath: item.TargetPath,
+                    Tier: item.Tier,
+                    EffectiveMode: DeletionMode.PermanentDelete,
+                    BeforeBytes: beforeBytes,
+                    AfterBytes: -1L,
+                    ReclaimedBytes: 0L,
+                    DeletedFiles: 0,
+                    SkippedLockedItems: 0,
+                    Status: "CleanedAfterQueryFailed",
+                    Message: $"已执行 DISM /StartComponentCleanup，但后续组件存储查询异常（{queryEx.Message}），释放量未知（未计入已确认永久释放字节；请勿重复执行）。",
+                    IsAfterBytesUnknown: true,
+                    IsReclaimedBytesUnknown: true);
             }
 
             if (postStatus.Succeeded)

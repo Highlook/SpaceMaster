@@ -572,6 +572,7 @@
                                               ItemsSource="{Binding AuditFilterOptions}"
                                               SelectedItem="{Binding AuditFilterStatus, Mode=TwoWay}" />
                                     <Button Content="导出客户版报告" Command="{Binding ExportClientReportCommand}" Padding="8,3" FontSize="11.5" />
+                                    <Button Content="补存审计报告" Command="{Binding SaveAuditReportAsCommand}" Padding="8,3" FontSize="11.5" />
                                     <Button Content="打开回收站" Command="{Binding OpenRecycleBinCommand}" Padding="8,3" FontSize="11.5" />
                                     <Button Content="打开审计日志" Command="{Binding OpenAuditLogCommand}" Padding="8,3" FontSize="11.5" />
                                     <Button Content="日志目录" Command="{Binding OpenLogFolderCommand}" Padding="8,3" FontSize="11.5" />

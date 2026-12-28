@@ -29,18 +29,17 @@ public static class FileManifestExpander
 
     private static readonly HashSet<string> PositiveGpuCacheExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
-        ".bin", ".toc", ".nvph", ".nvch", ".dxbc", ".cso", ".cache", ".tmp", ".dat"
+        ".nvph", ".nvch", ".dxbc", ".cso", ".toc"
     };
 
     private static readonly HashSet<string> PositiveBrowserCacheExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
-        ".bin", ".tmp", ".cache", ".crx", ".wasm", ".pak", ".idx", ".toc", ".v8cache",
-        ".gz", ".br", ".webp", ".png", ".jpg", ".jpeg", ".gif", ".ico", ".woff", ".woff2", ".css", ".js"
+        ".v8cache", ".crx", ".pak", ".wasm", ".idx", ".toc"
     };
 
     private static readonly HashSet<string> PositiveDevCacheExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
-        ".tgz", ".whl", ".bin", ".tmp", ".cache", ".idx"
+        ".tgz", ".whl", ".nupkg", ".idx"
     };
 
     private static readonly string[] RecoveryOrWorkingCopyKeywords =
@@ -127,7 +126,7 @@ public static class FileManifestExpander
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex ChromiumCacheObjectRegex = new(
-        @"^(f_[0-9a-f]{6}|data_[0-9]+|index|[0-9a-f]{16}_[0-9]+)$",
+        @"^(f_[0-9a-f]{6}|data_[0-9]+|index|the-real-index|[0-9a-f]{16}_[0-9]+)$",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     private static readonly Regex PureHexHashObjectRegex = new(
@@ -253,12 +252,21 @@ public static class FileManifestExpander
                 return (true, "正向证据：浏览器/WebView 专用缓存对象命名。");
             }
 
-            if (!string.IsNullOrEmpty(ext) && PositiveBrowserCacheExtensions.Contains(ext))
+            bool knownEngineCompound = KnownEngineCompoundSuffixes.Any(sfx =>
+                fileName.EndsWith(sfx, StringComparison.OrdinalIgnoreCase));
+            if (knownEngineCompound && !ContainsNonAscii(fileName))
             {
-                return (true, $"正向证据：浏览器/WebView 缓存格式白名单 ({ext})。");
+                return (true, "正向证据：浏览器/WebView 引擎专用复合缓存产物。");
             }
 
-            return (false, "未知或非白名单格式，未获永久删除资格，保持移入回收站。");
+            if (!string.IsNullOrEmpty(ext) &&
+                !ContainsNonAscii(fileName) &&
+                PositiveBrowserCacheExtensions.Contains(ext))
+            {
+                return (true, $"正向证据：浏览器/WebView 专属缓存格式 ({ext})。");
+            }
+
+            return (false, "缺少引擎专属命名或格式证据（通用后缀不足以证明可重建），保持移入回收站。");
         }
 
         if (catalogRule.Category == "DevCache")
@@ -1430,7 +1438,15 @@ public sealed class CleanupPlanBuilder
                 "执行器拒绝：该计划仍处于待确认预览状态，未获得最终批准，请重新完成确认流程。");
         }
 
-        // Execution request must NEVER escalate approved deletion modes, permanent flags, or long-path fallback!
+        // Live execution REQUIRES a FinalApproved plan (ReadOnlyPreview must never be executed directly)
+        if (!request.IsDryRun && approvedPlan.AuthorizationStage != PlanAuthorizationStage.FinalApproved)
+        {
+            return (false, "BlockedPlanNotApproved",
+                "执行器拒绝：该计划仍处于只读预览阶段，未获得最终执行批准，请先完成执行确认。");
+        }
+
+        // Execution request must NEVER escalate approved deletion modes, permanent flags, or long-path fallback,
+        // and must match the approved policy identically (no silent downgrade mismatch between audit & execution)!
         if (!request.IsDryRun)
         {
             if (request.L1DeletionMode == DeletionMode.PermanentDelete &&
@@ -1459,6 +1475,15 @@ public sealed class CleanupPlanBuilder
             {
                 return (false, "BlockedPlanActionEscalation",
                     "执行器拒绝：请求试图开启超长路径永久删除回退，超出已批准计划范围。");
+            }
+
+            if (request.L1DeletionMode != approvedPlan.ApprovedL1DeletionMode ||
+                request.L2DeletionMode != approvedPlan.ApprovedL2DeletionMode ||
+                request.PermanentDeleteVerifiedRebuildableOnly != approvedPlan.ApprovedPermanentDeleteVerifiedRebuildableOnly ||
+                request.AllowPermanentFallbackForLongPaths != approvedPlan.ApprovedAllowPermanentFallbackForLongPaths)
+            {
+                return (false, "BlockedPlanPolicyMismatch",
+                    "执行器拒绝：请求的处理模式/策略标记与已批准计划不一致，整批已取消（零命令），请重新核对确认。");
             }
         }
 
@@ -1876,6 +1901,45 @@ public sealed class CleanupPlanBuilder
             incrementRevision: false,
             allowPermanentFallbackForLongPaths: allowPermanentFallbackForLongPaths,
             shrinkOnly: false);
+    }
+
+    /// <summary>
+    /// Computes a read-only policy preview on an ALREADY FROZEN plan for display inside the review/confirmation dialog.
+    /// NEVER grants FinalApproved authorization — always stamps ReadOnlyPreview.
+    /// </summary>
+    public CleanupPlan PreviewPolicyOnFrozenPlan(
+        CleanupPlan frozenPlan,
+        ScanEnvironmentContext latestEnv,
+        IReadOnlyList<ScanCandidateItem> selectedItems,
+        IReadOnlyList<InstalledSoftwareEntry> installedApps,
+        DeletionMode l1Mode,
+        DeletionMode l2Mode,
+        bool explicitHighRiskConfirmed,
+        bool permanentVerifiedRebuildableOnly,
+        IReadOnlyList<DuplicateGroup>? duplicateGroups = null,
+        bool allowPermanentFallbackForLongPaths = false)
+    {
+        CleanupPlan computed = ApplyConfirmedPolicyToFrozenPlan(
+            frozenPlan,
+            latestEnv,
+            selectedItems,
+            installedApps,
+            l1Mode,
+            l2Mode,
+            explicitHighRiskConfirmed,
+            permanentVerifiedRebuildableOnly,
+            duplicateGroups,
+            allowPermanentFallbackForLongPaths);
+
+        if (!computed.IsValid)
+        {
+            return computed;
+        }
+
+        return computed with
+        {
+            AuthorizationStage = PlanAuthorizationStage.ReadOnlyPreview
+        };
     }
 
     /// <summary>

@@ -45,7 +45,7 @@ public sealed class V24ObjectIdentityAndCredentialsTests
         using var fx = new SyntheticWorkspaceFixture();
         string dir = Cache(fx);
         string recycleFile = fx.CreateFile(Path.Combine(dir, "notes.txt"), 1024);
-        string target = fx.CreateFile(Path.Combine(dir, "payload.bin"), 4096);
+        string target = fx.CreateFile(Path.Combine(dir, "f_000001"), 4096);
         DateTime origStamp = File.GetLastWriteTimeUtc(target);
         if (scenario == "readonly-control")
         {
@@ -146,8 +146,11 @@ public sealed class V24ObjectIdentityAndCredentialsTests
 
         ScanEnvironmentContext env = fx.CreateEnvironment(isElevated: false);
         var item = CacheItem(dir, 3072);
+        var builder = new CleanupPlanBuilder();
+        var preview = builder.BuildPlan(env, [item], [], Recycle, Recycle, false);
+        var approved = builder.ApplyConfirmedPolicyToFrozenPlan(preview, env, [item], [], Recycle, Recycle, false, false);
         CleanupAuditReport audit = await Executor(bin).ExecuteAsync(new CleanupExecutionRequest(
-            env, [item], [], Recycle, Recycle, false, false, false, Path.Combine(fx.RootTempDir, "audit")));
+            env, [item], [], Recycle, Recycle, false, false, false, Path.Combine(fx.RootTempDir, "audit"), ApprovedPlan: approved));
 
         Assert.Equal(1024L, audit.ActualRecycledBytes);
         Assert.Equal(1, audit.TotalDeletedFiles);
@@ -163,7 +166,7 @@ public sealed class V24ObjectIdentityAndCredentialsTests
     {
         using var fx = new SyntheticWorkspaceFixture();
         string dir = Cache(fx);
-        string file = fx.CreateFile(Path.Combine(dir, "boundary.bin"), sizeBytes);
+        string file = fx.CreateFile(Path.Combine(dir, "f_000002"), sizeBytes);
 
         ScanEnvironmentContext env = fx.CreateEnvironment(isElevated: false);
         var item = CacheItem(dir, sizeBytes);

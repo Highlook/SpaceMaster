@@ -88,7 +88,7 @@ public sealed class AcceptanceGapClosureTests : IDisposable
     {
         string chromeCache = Path.Combine(_fx.PrimaryUserProfile, "AppData", "Local", "Google", "Chrome", "User Data", "Default", "Cache");
         string scratch = _fx.EnsureDir(Path.Combine(_fx.SystemDriveRoot, "Scratch", "PerFileMode"));
-        string l1File = _fx.CreateFile(Path.Combine(chromeCache, "verified_cache.bin"), 4096);
+        string l1File = _fx.CreateFile(Path.Combine(chromeCache, "f_000001"), 4096);
         string l2File = _fx.CreateFile(Path.Combine(scratch, "manual_review.bin"), 8192);
 
         var l1Item = new ScanCandidateItem("l1", TargetOrigin.CatalogRule, TargetKind.DirectoryContents, SpecialHandlerKind.None,
@@ -125,7 +125,7 @@ public sealed class AcceptanceGapClosureTests : IDisposable
         const long mib = 1024L * 1024L;
         string chromeCache = Path.Combine(_fx.PrimaryUserProfile, "AppData", "Local", "Google", "Chrome", "User Data", "Default", "Cache");
         string edgeCache = Path.Combine(_fx.PrimaryUserProfile, "AppData", "Local", "Microsoft", "Edge", "User Data", "Default", "Cache");
-        _fx.CreateFile(Path.Combine(chromeCache, "p.bin"), 1024);
+        _fx.CreateFile(Path.Combine(chromeCache, "f_000001"), 1024);
         _fx.CreateFile(Path.Combine(edgeCache, "r.bin"), 2048);
 
         int readCall = 0;
@@ -140,10 +140,16 @@ public sealed class AcceptanceGapClosureTests : IDisposable
         var recItem = new ScanCandidateItem("r", TargetOrigin.CatalogRule, TargetKind.DirectoryContents, SpecialHandlerKind.None,
             RiskTier.L2_SystemOrConfirm, "BrowserCache", "Edge", edgeCache, null, 500 * mib, false, false, true, false, false, "Rule", "Ready", "browser-edge-cache");
 
+        var env = _fx.CreateEnvironment();
+        var builder = new CleanupPlanBuilder(new PathGuard());
+        var preview = builder.BuildPlan(env, [permItem, recItem], [], DeletionMode.PermanentDelete, DeletionMode.MoveToRecycleBin, explicitHighRiskConfirmed: false);
+        var approved = builder.ApplyConfirmedPolicyToFrozenPlan(preview, env, [permItem, recItem], [], DeletionMode.PermanentDelete, DeletionMode.MoveToRecycleBin, explicitHighRiskConfirmed: false, permanentVerifiedRebuildableOnly: false);
+
         CleanupAuditReport audit = await exec.ExecuteAsync(new CleanupExecutionRequest(
-            _fx.CreateEnvironment(), [permItem, recItem], [],
+            env, [permItem, recItem], [],
             DeletionMode.PermanentDelete, DeletionMode.MoveToRecycleBin,
-            false, false, false, Path.Combine(_fx.RootTempDir, "T11Exact")));
+            false, false, false, Path.Combine(_fx.RootTempDir, "T11Exact"),
+            ApprovedPlan: approved));
 
         Assert.Equal(80 * mib, audit.ActualDriveDeltaBytes);
         Assert.Equal(1024L, audit.ActualPermanentDeletedBytes);
@@ -338,13 +344,17 @@ public sealed class AcceptanceGapClosureTests : IDisposable
             SpecialHandlerKind.None, RiskTier.L2_SystemOrConfirm, "DuplicateLargeFile", "beta.bin", beta, null,
             dupSize, false, true, true, false, false, "dup", "Manual", DuplicateGroupId: sha);
 
+        var env = _fx.CreateEnvironment();
         var samePhysProvider = new FixedPhysicalIdProvider("VOL1", "IDX999");
+        var hlPlan = new CleanupPlanBuilder(new PathGuard(), samePhysProvider).BuildPlan(
+            env, [cand], [], DeletionMode.MoveToRecycleBin, DeletionMode.MoveToRecycleBin,
+            explicitHighRiskConfirmed: true, duplicateGroups: [grp]);
         var recycle = new MockRecycleBinService();
         var exec = new CleanupExecutor(new PathGuard(), recycle, new MockCommandRunner(), fileMetadataProvider: samePhysProvider);
         CleanupAuditReport audit = await exec.ExecuteAsync(new CleanupExecutionRequest(
-            _fx.CreateEnvironment(), [cand], [], DeletionMode.MoveToRecycleBin, DeletionMode.MoveToRecycleBin,
+            env, [cand], [], DeletionMode.MoveToRecycleBin, DeletionMode.MoveToRecycleBin,
             false, true, false, Path.Combine(_fx.RootTempDir, "HardLinkAudit"),
-            DuplicateGroups: [grp]));
+            ApprovedPlan: hlPlan, DuplicateGroups: [grp]));
 
         Assert.Empty(recycle.Requests);
         Assert.Equal("SkippedRetainedCopyChanged", audit.Items[0].Status);

@@ -156,8 +156,11 @@ public sealed class ExecutionBoundaryComprehensiveTests
         Assert.All(mixedAudit.Items, r => Assert.Equal("BlockedConflict", r.Status));
 
         // Removing the maintenance item allows legal ordinary cache recycle to succeed
+        var okBuilder = new CleanupPlanBuilder();
+        var okPreview = okBuilder.BuildPlan(env, [cacheItem], [], Recycle, Recycle, explicitHighRiskConfirmed: false);
+        var okApproved = okBuilder.ApplyConfirmedPolicyToFrozenPlan(okPreview, env, [cacheItem], [], Recycle, Recycle, explicitHighRiskConfirmed: false, permanentVerifiedRebuildableOnly: false);
         CleanupAuditReport okAudit = await exec.ExecuteAsync(new CleanupExecutionRequest(
-            env, [cacheItem], [], Recycle, Recycle, false, false, false, Path.Combine(fx.RootTempDir, "auditOk")));
+            env, [cacheItem], [], Recycle, Recycle, false, false, false, Path.Combine(fx.RootTempDir, "auditOk"), ApprovedPlan: okApproved));
         Assert.Contains(cacheFile, bin.Requests.SelectMany(r => r));
         Assert.Equal("Recycled", okAudit.Items[0].Status);
     }
@@ -269,7 +272,9 @@ public sealed class ExecutionBoundaryComprehensiveTests
                 Assert.True(File.Exists(pkg));
                 break;
             case "stop-incomplete":
-                Assert.Equal("FailedServiceStopIncomplete", status);
+                Assert.StartsWith("FailedServiceStopIncomplete", status, StringComparison.Ordinal);
+                Assert.Contains("RestoreWarning", status, StringComparison.Ordinal);
+                Assert.DoesNotContain(calls, c => c.StartsWith("start wuauserv", StringComparison.OrdinalIgnoreCase));
                 Assert.True(File.Exists(pkg));
                 break;
         }
@@ -306,11 +311,13 @@ public sealed class ExecutionBoundaryComprehensiveTests
             RiskTier.L2_SystemOrConfirm, "Maint", kind.ToString(), target, null, 8192, false, true, true,
             kind != SpecialHandlerKind.RecycleBin, false, "Rule", "Confirm", RuleId: ruleId);
         var cmd = new MockCommandRunner((_, _, _, _) => new CommandExecutionResult(timedOut ? -1 : 1, "", "err", timedOut));
+        var env = fx.CreateEnvironment(isElevated: true, includeDism: true);
+        var plan = new CleanupPlanBuilder().BuildPlan(env, [item], [], Recycle, Recycle, explicitHighRiskConfirmed: true);
         var handlers = new SpecialCleanupHandlers(cmd, (_, _) => false, TimeSpan.Zero);
         var exec = new CleanupExecutor(new PathGuard(), RecordOnly(), cmd, handlers);
         CleanupAuditReport audit = await exec.ExecuteAsync(new CleanupExecutionRequest(
-            fx.CreateEnvironment(isElevated: true, includeDism: true), [item], [], Recycle, Recycle,
-            false, true, false, Path.Combine(fx.RootTempDir, "audit")));
+            env, [item], [], Recycle, Recycle,
+            false, true, false, Path.Combine(fx.RootTempDir, "audit"), ApprovedPlan: plan));
 
         Assert.Equal(expectedStatus, audit.Items[0].Status);
         Assert.Equal(0L, audit.Items[0].ReclaimedBytes);
@@ -327,10 +334,12 @@ public sealed class ExecutionBoundaryComprehensiveTests
             RiskTier.L2_SystemOrConfirm, "WindowsUpdate", "WU Download", wuDir, null, 8192, false, true, true, true, false, "Rule", "Confirm", CleanupRuleCatalog.WindowsUpdateDownloadRuleId);
 
         // Standard user: skipped without calling sc.exe
+        var envStd = fx.CreateEnvironment(isElevated: false);
+        var stdPlan = new CleanupPlanBuilder().BuildPlan(envStd, [wuItem], [], Recycle, Recycle, explicitHighRiskConfirmed: true);
         var cmdStd = new MockCommandRunner();
         var execStd = new CleanupExecutor(new PathGuard(), RecordOnly(), cmdStd, new SpecialCleanupHandlers(cmdStd, (_, _) => false, TimeSpan.Zero));
         CleanupAuditReport stdAudit = await execStd.ExecuteAsync(new CleanupExecutionRequest(
-            fx.CreateEnvironment(isElevated: false), [wuItem], [], Recycle, Recycle, false, true, false, Path.Combine(fx.RootTempDir, "auditStd")));
+            envStd, [wuItem], [], Recycle, Recycle, false, true, false, Path.Combine(fx.RootTempDir, "auditStd"), ApprovedPlan: stdPlan));
         Assert.Equal("SkippedElevationRequired", stdAudit.Items[0].Status);
         Assert.Empty(cmdStd.Invocations);
         Assert.True(File.Exists(fOk));
@@ -359,7 +368,7 @@ public sealed class ExecutionBoundaryComprehensiveTests
         using var fx = new SyntheticWorkspaceFixture();
         string cache = Path.Combine(fx.PrimaryUserProfile, "AppData", "Local", "Google", "Chrome", "User Data", "Default", "Cache");
         string outside = fx.EnsureDir(Path.Combine(fx.SystemDriveRoot, "Copies"));
-        string safe = fx.CreateFile(Path.Combine(cache, "safe.bin"), 4096);
+        string safe = fx.CreateFile(Path.Combine(cache, "f_000001"), 4096);
         (string keep, string copy) = fx.CreateDuplicateLargeFiles(Path.Combine(outside, "keep.bin"), Path.Combine(cache, "copy.bin"), 12 * 1024 * 1024);
         File.SetLastWriteTimeUtc(keep, DateTime.UtcNow.AddDays(-3));
 
@@ -409,7 +418,9 @@ public sealed class ExecutionBoundaryComprehensiveTests
             RiskTier.L1_SafeCleanup, "BrowserCache", "Chrome Cache", cache, null, 4096, true, false, true, false, false, "Rule", "Ready", "browser-chrome-cache", IsRebuildable: true);
 
         ScanEnvironmentContext env = fx.CreateEnvironment(isElevated: false);
-        CleanupPlan plan = new CleanupPlanBuilder().BuildPlan(env, [item], [], Recycle, Recycle, false);
+        var builder = new CleanupPlanBuilder();
+        CleanupPlan preview = builder.BuildPlan(env, [item], [], Recycle, Recycle, false);
+        CleanupPlan plan = builder.ApplyConfirmedPolicyToFrozenPlan(preview, env, [item], [], Recycle, Recycle, false, false);
 
         // Exclude the empty dir AFTER plan freeze!
         ScanEnvironmentContext latestEnv = env with { ExcludedPaths = [excludedEmpty] };
@@ -425,16 +436,16 @@ public sealed class ExecutionBoundaryComprehensiveTests
     }
 
     [Fact]
-    public void VersionSync_AllComponentsReport250()
+    public void VersionSync_AllComponentsReport251()
     {
         var vm = new MainViewModel(autoRefreshDrives: false);
-        Assert.Equal("v2.5.0", vm.AppVersion);
-        Assert.Equal("2.5.0", typeof(CleanupExecutor).Assembly.GetName().Version?.ToString(3));
+        Assert.Equal("v2.5.1", vm.AppVersion);
+        Assert.Equal("2.5.1", typeof(CleanupExecutor).Assembly.GetName().Version?.ToString(3));
 
         var report = new ScanReport(DateTime.UtcNow, @"C:\", 1000, 500, false, false, [], null, [], [], [], [], [], null, [], [], [], []);
         string json = DiagnosticReportExporter.ExportTechnicalJson(report);
         using JsonDocument doc = JsonDocument.Parse(json);
-        Assert.Equal("2.5.0", doc.RootElement.GetProperty("ToolVersion").GetString());
+        Assert.Equal("2.5.1", doc.RootElement.GetProperty("ToolVersion").GetString());
         Assert.Equal("2.1", doc.RootElement.GetProperty("SchemaVersion").GetString());
     }
 }

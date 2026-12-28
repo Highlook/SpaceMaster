@@ -48,17 +48,25 @@ public sealed class V25PositiveEvidenceTests
     [InlineData("conflict_copy.tmp", false)]
     [InlineData("ledger.orig.bin", false)]
     [InlineData("recovery.tmp", false)]
-    // Tier A & Tier B positive controls
+    // Tier A engine-native & Tier B engine-specific dedicated suffix positive controls
     [InlineData("f_000001", true)]
     [InlineData("data_0", true)]
     [InlineData("index", true)]
+    [InlineData("the-real-index", true)]
     [InlineData("0123456789abcdef_0", true)]
-    [InlineData("cache.bin", true)]
-    [InlineData("safe_cache.tmp", true)]
-    [InlineData("verified_cache.bin", true)]
-    [InlineData("payload.bin", true)]
-    [InlineData("boundary.bin", true)]
-    [InlineData("p.bin", true)]
+    [InlineData("bundle.v8cache", true)]
+    [InlineData("app.js.codecache", true)]
+    [InlineData("entry.wasm", true)]
+    // Generic extensions alone are NOT sufficient proof of rebuildability (v2.5.1 strict policy)
+    [InlineData("cache.bin", false)]
+    [InlineData("safe_cache.tmp", false)]
+    [InlineData("verified_cache.bin", false)]
+    [InlineData("payload.bin", false)]
+    [InlineData("boundary.bin", false)]
+    [InlineData("p.bin", false)]
+    [InlineData("quarterly_budget.tmp", false)]
+    [InlineData("family_photos.bin", false)]
+    [InlineData("客户签字照片.jpg", false)]
     public void BrowserCache_PositiveEvidence_FiltersWorkingCopiesAndKeepsValidCaches(string fileName, bool expected)
     {
         using var fx = new SyntheticWorkspaceFixture();

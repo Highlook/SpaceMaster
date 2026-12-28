@@ -113,7 +113,7 @@ public sealed class MainViewModel : ObservableObject
         _planBuilder = new CleanupPlanBuilder(_pathGuard);
 
         IsElevated = ElevationHelper.IsProcessElevated();
-        string rawVer = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.5.0";
+        string rawVer = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.5.1";
         AppVersion = $"v{rawVer}";
         WindowTitle = IsReadOnlyDiagnosticBuild
             ? $"SpaceSniffer Cleaner {AppVersion}（只读诊断版） — 技师级磁盘深度诊断与报告"
@@ -152,6 +152,7 @@ public sealed class MainViewModel : ObservableObject
         RelaunchAsAdminCommand = new RelayCommand(RelaunchAsAdmin, () => !IsElevated && !IsBusy);
         OpenRecycleBinCommand = new RelayCommand(OpenRecycleBin);
         OpenAuditLogCommand = new RelayCommand(OpenLatestAuditLog, () => HasAuditLogFile);
+        SaveAuditReportAsCommand = new RelayCommand(SaveAuditReportInteractive, () => _lastAuditReport != null);
         OpenLogFolderCommand = new RelayCommand(OpenLogFolder);
         ShowSelectedTabCommand = new RelayCommand(() => SelectedTabIndex = 5);
         SelectDriveCommand = new RelayCommand(p => { if (p is DriveOption opt && !IsBusy) SelectedDrive = opt; });
@@ -561,6 +562,7 @@ public sealed class MainViewModel : ObservableObject
     public RelayCommand RelaunchAsAdminCommand { get; }
     public RelayCommand OpenRecycleBinCommand { get; }
     public RelayCommand OpenAuditLogCommand { get; }
+    public RelayCommand SaveAuditReportAsCommand { get; }
     public RelayCommand OpenLogFolderCommand { get; }
     public RelayCommand ShowSelectedTabCommand { get; }
     public RelayCommand SelectDriveCommand { get; }
@@ -1755,6 +1757,7 @@ public sealed class MainViewModel : ObservableObject
         ProgressPercent = 5;
         StatusMessage = confirmed.IsDryRun ? "正在执行只读模拟..." : "正在安全执行清理...";
 
+        CleanupAuditReport? previousAudit = _cleanupExecutor.LastAuditReport;
         try
         {
             var execRequest = new CleanupExecutionRequest(
@@ -1786,20 +1789,32 @@ public sealed class MainViewModel : ObservableObject
             ApplyAuditReport(audit);
             RefreshDrives();
             ProgressPercent = 100;
-            StatusMessage = BuildPostExecutionStatusMessage(audit);
+            StatusMessage = audit.AuditPersistenceFailed
+                ? $"审计报告保存失败：{audit.AuditPersistenceError}（本批结果已保留，请点击「补存审计报告」，勿重复清理）。"
+                : BuildPostExecutionStatusMessage(audit);
+            if (audit.AuditPersistenceFailed)
+            {
+                NotifyErrorCallback?.Invoke("审计保存失败", audit.AuditPersistenceError ?? "无法写入审计文件；已保留本批内存结果，请点击「补存审计报告」。");
+            }
             SelectedTabIndex = 6; // Jump to dedicated report view
         }
         catch (OperationCanceledException)
         {
-            if (_cleanupExecutor.LastAuditReport != null)
+            if (_cleanupExecutor.LastAuditReport != null && !ReferenceEquals(_cleanupExecutor.LastAuditReport, previousAudit))
             {
                 ApplyAuditReport(_cleanupExecutor.LastAuditReport);
+                SelectedTabIndex = 6;
             }
             StatusMessage = "任务已取消，已生成部分审计报告（未处理项已记录）。";
             ProgressPercent = 0;
         }
         catch (Exception ex)
         {
+            if (_cleanupExecutor.LastAuditReport != null && !ReferenceEquals(_cleanupExecutor.LastAuditReport, previousAudit))
+            {
+                ApplyAuditReport(_cleanupExecutor.LastAuditReport);
+                SelectedTabIndex = 6;
+            }
             StatusMessage = $"执行异常：{ex.Message}";
             ProgressPercent = 0;
             NotifyErrorCallback?.Invoke("执行错误", ex.Message);
@@ -1822,12 +1837,15 @@ public sealed class MainViewModel : ObservableObject
             $"已处理 {audit.TotalDeletedFiles} | 跳过 {audit.TotalSkippedItems} | 拦截 {audit.TotalBlockedItems} | 未开始 {audit.TotalNotStartedItems}";
 
         var warningLines = new List<string>();
-        bool hasManualWarning = audit.WasCancelled || audit.Items.Any(i =>
+        bool hasManualWarning = audit.WasCancelled || audit.AuditPersistenceFailed || audit.Items.Any(i =>
             i.IsReclaimedBytesUnknown ||
             i.Status.Contains("RestoreWarning", StringComparison.OrdinalIgnoreCase) ||
             i.Status.Contains("FailedServiceRestore", StringComparison.OrdinalIgnoreCase) ||
             i.Status.Contains("AfterQuery", StringComparison.OrdinalIgnoreCase) ||
-            i.Status.Contains("PartialCancelled", StringComparison.OrdinalIgnoreCase));
+            i.Status.Contains("PartialCancelled", StringComparison.OrdinalIgnoreCase) ||
+            i.Status.Contains("PartialFailed", StringComparison.OrdinalIgnoreCase) ||
+            i.Status.Equals("Failed", StringComparison.OrdinalIgnoreCase) ||
+            i.Status.Equals("BlockedAuditDestinationUnavailable", StringComparison.OrdinalIgnoreCase));
         if (hasManualWarning)
         {
             warningLines.AddRange(audit.RecoveryGuidance.Where(g => !string.IsNullOrWhiteSpace(g)));
@@ -1837,6 +1855,52 @@ public sealed class MainViewModel : ObservableObject
 
         OnPropertyChanged(nameof(HasAuditReport));
         OnPropertyChanged(nameof(HasAuditLogFile));
+        RaiseCommandStates();
+    }
+
+    public (bool Succeeded, string? ErrorMessage) SaveAuditReportToDirectory(string targetDirectory)
+    {
+        if (_lastAuditReport == null)
+        {
+            return (false, "当前没有可保存的审计报告。");
+        }
+
+        try
+        {
+            var writer = new AuditReportWriter();
+            (string jsonPath, string mdPath) = writer.Write(_lastAuditReport, targetDirectory);
+            CleanupAuditReport saved = _lastAuditReport with
+            {
+                JsonReportPath = jsonPath,
+                MarkdownReportPath = mdPath,
+                AuditPersistenceFailed = false,
+                AuditPersistenceError = null
+            };
+            ApplyAuditReport(saved);
+            StatusMessage = $"审计报告已补存至：{mdPath}";
+            return (true, null);
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+    }
+
+    private void SaveAuditReportInteractive()
+    {
+        if (_lastAuditReport == null) return;
+        string fallbackDir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "SpaceSnifferCleaner", "Logs", "Recovered");
+        (bool ok, string? err) = SaveAuditReportToDirectory(fallbackDir);
+        if (ok)
+        {
+            NotifyInfoCallback?.Invoke("审计报告已补存", $"报告已保存至：{_lastAuditReport?.MarkdownReportPath}");
+        }
+        else
+        {
+            NotifyErrorCallback?.Invoke("补存审计报告失败", err ?? "未知写入错误");
+        }
     }
 
     private static string BuildPostExecutionStatusMessage(CleanupAuditReport audit)
@@ -2022,6 +2086,7 @@ public sealed class MainViewModel : ObservableObject
         LaunchSpaceSnifferCommand.RaiseCanExecuteChanged();
         RelaunchAsAdminCommand.RaiseCanExecuteChanged();
         OpenAuditLogCommand.RaiseCanExecuteChanged();
+        SaveAuditReportAsCommand.RaiseCanExecuteChanged();
         ExportClientReportCommand.RaiseCanExecuteChanged();
         SaveBaselineSnapshotCommand.RaiseCanExecuteChanged();
         CompareWithBaselineCommand.RaiseCanExecuteChanged();
@@ -2160,7 +2225,7 @@ public sealed class MainViewModel : ObservableObject
         {
             ScanEnvironmentContext? latestEnv = GetEffectiveScanEnvironment();
             if (latestEnv == null || _lastScanReport == null) return frozenBasePlan;
-            return _planBuilder.ApplyConfirmedPolicyToFrozenPlan(
+            return _planBuilder.PreviewPolicyOnFrozenPlan(
                 frozenPlan: frozenBasePlan,
                 latestEnv: latestEnv,
                 selectedItems: selected,

@@ -13,27 +13,84 @@ public sealed class AuditReportWriter
         Converters = { new JsonStringEnumConverter() }
     };
 
+    public static string ResolveOutputDirectory(string? outputDirectory) =>
+        string.IsNullOrWhiteSpace(outputDirectory)
+            ? GetDefaultLogDirectory()
+            : Path.GetFullPath(outputDirectory);
+
+    public static string GenerateBatchId(DateTime timestampUtc)
+    {
+        string stamp = timestampUtc.ToLocalTime().ToString("yyyyMMdd_HHmmss_fff");
+        string nonce = Guid.NewGuid().ToString("N")[..8];
+        return $"{stamp}_{nonce}";
+    }
+
+    public static (bool IsWritable, string? ErrorMessage) ValidateDestinationWritable(string? outputDirectory)
+    {
+        string dir;
+        try
+        {
+            dir = ResolveOutputDirectory(outputDirectory);
+        }
+        catch (Exception ex)
+        {
+            return (false, $"审计输出路径无效: {ex.Message}");
+        }
+
+        if (File.Exists(dir))
+        {
+            return (false, $"审计输出路径已被普通文件占用，无法创建目录: {dir}");
+        }
+
+        try
+        {
+            Directory.CreateDirectory(dir);
+            string probePath = Path.Combine(dir, $".probe_{Guid.NewGuid():N}.tmp");
+            using (FileStream fs = new(probePath, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+            {
+                fs.WriteByte(0);
+            }
+            try { File.Delete(probePath); } catch { }
+            return (true, null);
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
+    }
+
+    private static bool IsFileAlreadyExistsException(IOException ex) =>
+        ex.HResult is unchecked((int)0x80070050) // ERROR_FILE_EXISTS
+            or unchecked((int)0x800700B7);       // ERROR_ALREADY_EXISTS
+
     public (string JsonPath, string MarkdownPath) Write(
         CleanupAuditReport report,
         string? outputDirectory = null)
     {
         ArgumentNullException.ThrowIfNull(report);
 
-        string dir = string.IsNullOrWhiteSpace(outputDirectory)
-            ? GetDefaultLogDirectory()
-            : Path.GetFullPath(outputDirectory);
+        string dir = ResolveOutputDirectory(outputDirectory);
+        if (File.Exists(dir))
+        {
+            throw new IOException($"审计输出路径已被普通文件占用，无法创建目录: {dir}");
+        }
 
         Directory.CreateDirectory(dir);
 
-        string stamp = report.TimestampUtc.ToLocalTime().ToString("yyyyMMdd_HHmmss_fff");
         var utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
 
         for (int attempt = 0; attempt < 32; attempt++)
         {
-            string nonce = Guid.NewGuid().ToString("N")[..8];
-            string batchId = $"{stamp}_{nonce}";
+            string batchId = (attempt == 0 && !string.IsNullOrWhiteSpace(report.AuditBatchId))
+                ? report.AuditBatchId!
+                : GenerateBatchId(report.TimestampUtc);
             string jsonPath = Path.Combine(dir, $"audit_{batchId}.json");
             string mdPath = Path.Combine(dir, $"audit_{batchId}.md");
+
+            if (File.Exists(jsonPath) || File.Exists(mdPath))
+            {
+                continue;
+            }
 
             CleanupAuditReport finalized = report with
             {
@@ -52,23 +109,28 @@ public sealed class AuditReportWriter
                 File.WriteAllText(tmpJson, json, utf8);
                 File.WriteAllText(tmpMd, markdown, utf8);
 
-                // Reserve paired paths exclusively; retry with a new nonce on any collision
+                // Reserve paired paths exclusively; retry ONLY on genuine filename collision
                 File.Move(tmpJson, jsonPath, overwrite: false);
                 try
                 {
                     File.Move(tmpMd, mdPath, overwrite: false);
                 }
-                catch (IOException)
+                catch (IOException mdEx) when (IsFileAlreadyExistsException(mdEx) || File.Exists(mdPath))
                 {
                     try { File.Delete(jsonPath); } catch { }
                     continue;
                 }
+                catch
+                {
+                    try { File.Delete(jsonPath); } catch { }
+                    throw;
+                }
 
                 return (jsonPath, mdPath);
             }
-            catch (IOException)
+            catch (IOException ex) when (IsFileAlreadyExistsException(ex) || File.Exists(jsonPath))
             {
-                // Collision on jsonPath; retry with a fresh nonce
+                // Genuine collision on jsonPath; retry with a fresh nonce
             }
             finally
             {

@@ -1,3 +1,4 @@
+using System.Runtime.ExceptionServices;
 using SpaceSnifferCleaner.Core.Analyzers;
 using SpaceSnifferCleaner.Core.Models;
 using SpaceSnifferCleaner.Core.Rules;
@@ -14,6 +15,28 @@ public sealed class CleanupItemCancelledException : OperationCanceledException
         IReadOnlyList<string> recoveryWarnings,
         Exception? innerException = null)
         : base("Cleanup item cancelled after partial processing.", innerException)
+    {
+        ItemResult = itemResult;
+        RecycledBytes = recycledBytes;
+        PermanentBytes = permanentBytes;
+        RecoveryWarnings = recoveryWarnings;
+    }
+
+    public CleanupExecutionItemResult ItemResult { get; }
+    public long RecycledBytes { get; }
+    public long PermanentBytes { get; }
+    public IReadOnlyList<string> RecoveryWarnings { get; }
+}
+
+public sealed class CleanupItemFaultedException : Exception
+{
+    public CleanupItemFaultedException(
+        CleanupExecutionItemResult itemResult,
+        long recycledBytes,
+        long permanentBytes,
+        IReadOnlyList<string> recoveryWarnings,
+        Exception innerException)
+        : base($"Cleanup item faulted after partial processing: {innerException.Message}", innerException)
     {
         ItemResult = itemResult;
         RecycledBytes = recycledBytes;
@@ -54,7 +77,7 @@ public sealed class CleanupExecutor
         _pathGuard = pathGuard ?? new PathGuard();
         _recycleBinService = recycleBinService ?? new RecycleBinService();
         ICommandRunner runner = commandRunner ?? new ProcessCommandRunner();
-        _specialHandlers = specialHandlers ?? new SpecialCleanupHandlers(runner);
+        _specialHandlers = specialHandlers ?? new SpecialCleanupHandlers(runner, enforceReadOnlyDiagnosticMode: enforceReadOnlyDiagnosticMode);
         _auditWriter = auditWriter ?? new AuditReportWriter();
         _volumeIdentityProvider = volumeIdentityProvider;
         _fileMetadataProvider = fileMetadataProvider ?? new WindowsFileMetadataProvider();
@@ -216,6 +239,28 @@ public sealed class CleanupExecutor
                 extraGuidance: [mixMsg]);
         }
 
+        // v2.5.1: Live execution REQUIRES a FinalApproved ApprovedPlan (never fall back to ad-hoc BuildPlan on live writes!)
+        if (!request.IsDryRun && request.ApprovedPlan == null)
+        {
+            const string noPlanMsg = "执行器拒绝：实际执行必须附带最终批准计划（ApprovedPlan 不可为空），整批已取消（零命令）。";
+            var noPlanResults = items.Select(item => new CleanupExecutionItemResult(
+                item.Id, item.Category, item.TargetPath, item.Tier,
+                ResolveEffectiveDeletionMode(item, request),
+                Math.Max(0L, item.EstimatedBytes), Math.Max(0L, item.EstimatedBytes), 0L, 0, 0,
+                "BlockedNoApprovedPlan", noPlanMsg)).ToArray();
+
+            return FinalizeAndWriteReport(
+                request, noPlanResults, driveTotalBytes, driveFreeBefore, driveFreeBefore,
+                estimatedReclaimBytes: 0L, actualItemReclaimedBytes: 0L,
+                totalDeletedFiles: 0, totalSkippedItems: 0, totalBlockedItems: noPlanResults.Length,
+                totalNotStartedItems: 0, totalGuidedItems: 0,
+                plannedRecycleBytes: 0L, plannedImmediateReleaseBytes: 0L,
+                actualRecycledBytes: 0L, actualPermanentDeletedBytes: 0L,
+                rawSelectedBytes: items.Sum(i => Math.Max(0L, i.EstimatedBytes)),
+                anyRecycled: false, anyWindowsOldGuided: false, wasCancelled: false,
+                extraGuidance: [noPlanMsg]);
+        }
+
         // B01 / v2.4 Batch 1: Strict item-by-item validation of request against approved plan BEFORE ANY command or recycle call
         if (request.ApprovedPlan != null)
         {
@@ -289,6 +334,62 @@ public sealed class CleanupExecutor
                 rawSelectedBytes: items.Sum(i => Math.Max(0L, i.EstimatedBytes)),
                 anyRecycled: false, anyWindowsOldGuided: false, wasCancelled: false,
                 extraGuidance: [rejectMsg]);
+        }
+
+        // Pre-flight audit destination check BEFORE any write or system command!
+        if (!request.IsDryRun)
+        {
+            (bool auditWritable, string? auditWriteErr) = AuditReportWriter.ValidateDestinationWritable(request.AuditOutputDirectory);
+            if (!auditWritable)
+            {
+                string blockedMsg = $"审计目录不可写，已阻止执行（未改动任何文件）：{auditWriteErr}";
+                var blockedResults = items.Select(item => new CleanupExecutionItemResult(
+                    item.Id, item.Category, item.TargetPath, item.Tier,
+                    ResolveEffectiveDeletionMode(item, request),
+                    Math.Max(0L, item.EstimatedBytes), Math.Max(0L, item.EstimatedBytes), 0L, 0, 0,
+                    "BlockedAuditDestinationUnavailable", blockedMsg)).ToArray();
+
+                DateTime nowUtc = DateTime.UtcNow;
+                string blockedBatchId = AuditReportWriter.GenerateBatchId(nowUtc);
+                var blockedReport = new CleanupAuditReport(
+                    TimestampUtc: nowUtc,
+                    TargetDriveRoot: ProtectedPathCatalog.CanonicalizePath(request.Environment.TargetDriveRoot),
+                    IsDryRun: false,
+                    IsElevated: request.Environment.IsElevated,
+                    L1DeletionMode: request.L1DeletionMode,
+                    L2DeletionMode: request.L2DeletionMode,
+                    DriveTotalBytes: driveTotalBytes,
+                    DriveFreeBytesBefore: driveFreeBefore,
+                    DriveFreeBytesAfter: driveFreeBefore,
+                    EstimatedReclaimBytes: 0L,
+                    ActualItemReclaimedBytes: 0L,
+                    ActualDriveDeltaBytes: 0L,
+                    TotalDeletedFiles: 0,
+                    TotalSkippedItems: 0,
+                    TotalBlockedItems: blockedResults.Length,
+                    Items: blockedResults,
+                    RecoveryGuidance: [blockedMsg, "请检查日志目录权限或路径冲突后重新执行（未删除任何文件）。"],
+                    JsonReportPath: null,
+                    MarkdownReportPath: null,
+                    WasCancelled: false,
+                    TotalNotStartedItems: 0,
+                    TotalGuidedItems: 0,
+                    PlannedRecycleBytes: 0L,
+                    PlannedImmediateReleaseBytes: 0L,
+                    ActualRecycledBytes: 0L,
+                    ActualPermanentDeletedBytes: 0L,
+                    SessionId: request.Session?.SessionId,
+                    VolumeId: request.ActiveVolumeId ?? request.Session?.Volume.CompositeId,
+                    RawSelectedBytes: items.Sum(i => Math.Max(0L, i.EstimatedBytes)),
+                    AuditBatchId: blockedBatchId,
+                    AuditPersistenceFailed: true,
+                    AuditPersistenceError: auditWriteErr,
+                    ApprovedL1DeletionMode: request.ApprovedPlan?.ApprovedL1DeletionMode,
+                    ApprovedL2DeletionMode: request.ApprovedPlan?.ApprovedL2DeletionMode);
+
+                LastAuditReport = blockedReport;
+                return blockedReport;
+            }
         }
 
         var (retainedByPath, retainedByPhysId, dupRetainedByPath, dupRetainedByPhysId, dupRetainedByGroupId) =
@@ -663,6 +764,81 @@ public sealed class CleanupExecutor
 
             throw;
         }
+        catch (Exception ex)
+        {
+            if (ex is CleanupItemFaultedException itemFaulted)
+            {
+                results.Add(itemFaulted.ItemResult);
+                if (itemFaulted.RecycledBytes > 0)
+                {
+                    anyRecycled = true;
+                    actualRecycledBytes += itemFaulted.RecycledBytes;
+                }
+                if (itemFaulted.PermanentBytes > 0)
+                {
+                    actualPermanentDeletedBytes += itemFaulted.PermanentBytes;
+                }
+                if (!itemFaulted.ItemResult.IsReclaimedBytesUnknown)
+                {
+                    actualItemReclaimedBytes += itemFaulted.ItemResult.ReclaimedBytes;
+                }
+                totalDeletedFiles += itemFaulted.ItemResult.DeletedFiles;
+                totalSkippedItems += itemFaulted.ItemResult.SkippedLockedItems;
+                foreach (string w in itemFaulted.RecoveryWarnings)
+                {
+                    if (!string.IsNullOrWhiteSpace(w))
+                    {
+                        extraGuidance.Add(w);
+                    }
+                }
+            }
+            else
+            {
+                var seenIds = results.Select(r => r.ItemId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                ScanCandidateItem? activeItem = items.FirstOrDefault(i => !seenIds.Contains(i.Id));
+                if (activeItem != null)
+                {
+                    totalSkippedItems++;
+                    results.Add(new CleanupExecutionItemResult(
+                        activeItem.Id, activeItem.Category, activeItem.TargetPath, activeItem.Tier,
+                        ResolveEffectiveDeletionMode(activeItem, request),
+                        Math.Max(0L, activeItem.EstimatedBytes), Math.Max(0L, activeItem.EstimatedBytes), 0L, 0, 1,
+                        "Failed", $"执行期间发生异常：{ex.Message}"));
+                }
+                extraGuidance.Add($"执行过程中发生异常（{ex.Message}）；已处理结果已保留，请先核实审计报告，切勿盲目重试。");
+            }
+
+            var processedIds = results.Select(r => r.ItemId).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (ScanCandidateItem pending in items)
+            {
+                if (processedIds.Contains(pending.Id)) continue;
+                totalNotStartedItems++;
+                results.Add(new CleanupExecutionItemResult(
+                    pending.Id, pending.Category, pending.TargetPath, pending.Tier,
+                    ResolveEffectiveDeletionMode(pending, request),
+                    Math.Max(0L, pending.EstimatedBytes), Math.Max(0L, pending.EstimatedBytes), 0L, 0, 0,
+                    "NotStarted", "前序项发生异常，此项尚未开始处理。"));
+            }
+
+            (_, long faultFreeAfter) = _driveSpaceReader != null
+                ? _driveSpaceReader(envDriveRoot)
+                : TryGetDriveSpace(envDriveRoot);
+            FinalizeAndWriteReport(
+                request, results, driveTotalBytes, driveFreeBefore, faultFreeAfter,
+                estimatedReclaimBytes, actualItemReclaimedBytes,
+                totalDeletedFiles, totalSkippedItems, totalBlockedItems,
+                totalNotStartedItems, totalGuidedItems,
+                plan.PlannedRecycleBytes, plan.PlannedImmediateReleaseBytes,
+                actualRecycledBytes, actualPermanentDeletedBytes,
+                rawSelectedBytes, anyRecycled, anyWindowsOldGuided, wasCancelled: false,
+                extraGuidance: extraGuidance);
+
+            if (ex is CleanupItemFaultedException faulted && faulted.InnerException != null)
+            {
+                ExceptionDispatchInfo.Capture(faulted.InnerException).Throw();
+            }
+            throw;
+        }
 
         (_, long driveFreeAfter) = _driveSpaceReader != null
             ? _driveSpaceReader(envDriveRoot)
@@ -730,8 +906,10 @@ public sealed class CleanupExecutor
             recoveryGuidance.Add("安全边界：未修改系统注册表、未卸载常规软件、未运行 DISM /ResetBase、个人目录与已注册 InstallLocation 均未受影响。");
         }
 
-        var draftReport = new CleanupAuditReport(
-            TimestampUtc: DateTime.UtcNow,
+        DateTime nowUtc = DateTime.UtcNow;
+        string batchId = AuditReportWriter.GenerateBatchId(nowUtc);
+        var inMemoryReport = new CleanupAuditReport(
+            TimestampUtc: nowUtc,
             TargetDriveRoot: ProtectedPathCatalog.CanonicalizePath(request.Environment.TargetDriveRoot),
             IsDryRun: request.IsDryRun,
             IsElevated: request.Environment.IsElevated,
@@ -759,22 +937,48 @@ public sealed class CleanupExecutor
             ActualPermanentDeletedBytes: actualPermanentDeletedBytes,
             SessionId: request.Session?.SessionId,
             VolumeId: request.ActiveVolumeId ?? request.Session?.Volume.CompositeId,
-            RawSelectedBytes: rawSelectedBytes);
+            RawSelectedBytes: rawSelectedBytes,
+            AuditBatchId: batchId,
+            ApprovedL1DeletionMode: request.ApprovedPlan?.ApprovedL1DeletionMode,
+            ApprovedL2DeletionMode: request.ApprovedPlan?.ApprovedL2DeletionMode);
 
-        (string jsonPath, string mdPath) = _auditWriter.Write(draftReport, request.AuditOutputDirectory);
-        string fileStem = Path.GetFileNameWithoutExtension(jsonPath);
-        string batchId = fileStem.StartsWith("audit_", StringComparison.OrdinalIgnoreCase)
-            ? fileStem["audit_".Length..]
-            : fileStem;
+        // Store in-memory FIRST so completed execution facts NEVER disappear if disk persistence fails
+        LastAuditReport = inMemoryReport;
 
-        CleanupAuditReport finalized = draftReport with
+        try
         {
-            JsonReportPath = jsonPath,
-            MarkdownReportPath = mdPath,
-            AuditBatchId = batchId
-        };
-        LastAuditReport = finalized;
-        return finalized;
+            (string jsonPath, string mdPath) = _auditWriter.Write(inMemoryReport, request.AuditOutputDirectory);
+            string fileStem = Path.GetFileNameWithoutExtension(jsonPath);
+            string persistedBatchId = fileStem.StartsWith("audit_", StringComparison.OrdinalIgnoreCase)
+                ? fileStem["audit_".Length..]
+                : fileStem;
+
+            CleanupAuditReport finalized = inMemoryReport with
+            {
+                JsonReportPath = jsonPath,
+                MarkdownReportPath = mdPath,
+                AuditBatchId = persistedBatchId,
+                AuditPersistenceFailed = false,
+                AuditPersistenceError = null
+            };
+            LastAuditReport = finalized;
+            return finalized;
+        }
+        catch (Exception writeEx)
+        {
+            var updatedGuidance = new List<string>(recoveryGuidance)
+            {
+                $"警告：审计报告落盘失败（{writeEx.Message}），本次已执行结果已保留在内存中；请使用「补存审计报告」另存至可写目录，切勿重复清理。"
+            };
+            CleanupAuditReport memFallback = inMemoryReport with
+            {
+                RecoveryGuidance = updatedGuidance,
+                AuditPersistenceFailed = true,
+                AuditPersistenceError = writeEx.Message
+            };
+            LastAuditReport = memFallback;
+            return memFallback;
+        }
     }
 
     private (CleanupExecutionItemResult Result, long RecycledBytes, long PermanentBytes) ExecutePlannedFileManifest(
@@ -1190,6 +1394,40 @@ public sealed class CleanupExecutor
                 PermanentDeletedBytes: permanentBytes,
                 FileDetails: fileDetails);
             throw new CleanupItemCancelledException(partialResult, recycledBytes, permanentBytes, [], cancelEx);
+        }
+        catch (Exception faultEx)
+        {
+            long partialReclaimed = recycledBytes + permanentBytes;
+            long partialAfter = Math.Max(0L, beforeBytes - partialReclaimed);
+            DeletionMode partialMode = dispatchedRecycle && !dispatchedPermanent
+                ? DeletionMode.MoveToRecycleBin
+                : dispatchedPermanent && !dispatchedRecycle
+                    ? DeletionMode.PermanentDelete
+                    : effectiveMode;
+            string partialStatus = deleted > 0 ? "PartialFailed" : "Failed";
+            string partialMsg = deleted > 0
+                ? $"任务中途异常（{faultEx.Message}）：已确认处理 {deleted} 个文件（回收 {recycledCount} 个 / {AuditReportWriter.FormatBytes(recycledBytes)}，永久 {permanentCount} 个 / {AuditReportWriter.FormatBytes(permanentBytes)}），其余未处理。"
+                : $"任务在处理此项时发生异常（{faultEx.Message}），未确认完成任何文件。";
+            if (notes.Count > 0)
+            {
+                partialMsg = $"{partialMsg} {string.Join("; ", notes.Take(2))}".Trim();
+            }
+
+            var partialResult = new CleanupExecutionItemResult(
+                item.Id, item.Category, normalizedTarget, item.Tier, partialMode,
+                beforeBytes, partialAfter, partialReclaimed, deleted, skipped + 1,
+                partialStatus, partialMsg,
+                RecycledFiles: recycledCount,
+                RecycledBytes: recycledBytes,
+                PermanentDeletedFiles: permanentCount,
+                PermanentDeletedBytes: permanentBytes,
+                FileDetails: fileDetails);
+            throw new CleanupItemFaultedException(
+                partialResult,
+                recycledBytes,
+                permanentBytes,
+                [$"清理过程发生异常（{faultEx.Message}）；已完成的 {deleted} 个文件操作已保留在审计明细中，切勿盲目重试。"],
+                faultEx);
         }
 
         if (deleted == 0 && !dispatchedRecycle && !dispatchedPermanent)

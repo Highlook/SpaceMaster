@@ -1,212 +1,276 @@
-# SpaceMaster (SpaceSniffer Cleaner) v2.1.0
+# SpaceMaster
 
-**[中文文档](#中文文档) | [English Documentation](#english-documentation)**
+**面向电脑维修技师的 Windows 便携式磁盘诊断与安全清理工具**
+
+[English](#english) ｜ [快速开始](#快速开始) ｜ [v2.5.1 更新](#251-更新了什么) ｜ [安全模型](#安全模型) ｜ [版本历史](#版本历史)
+
+![version](https://img.shields.io/badge/version-2.5.1-2563eb)
+![platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0ea5e9)
+![dotnet](https://img.shields.io/badge/.NET-8%20WPF-512bd4)
+![tests](https://img.shields.io/badge/tests-511%20passing-16a34a)
+![portable](https://img.shields.io/badge/portable-no%20install-64748b)
+
+解压即用，无需安装 .NET 运行库。内置扫描引擎可独立工作，同时支持调用 SpaceSniffer 做矩形树图交叉验证。
 
 ---
 
-## 中文文档
+## 这个工具解决什么问题
 
-面向专业电脑维修技师的 **Windows (`win-x64`) 便携式磁盘深度诊断与安全清理工具**（.NET 8 / WPF）。免安装运行环境，可同时深入分析系统盘与数据盘，快速说清“**谁占空间、最近为什么变大、哪些确实可处理、处理后能马上腾出多少**”。
+客户把一台"满了"的电脑交给你，你在十分钟内要回答四个问题：
 
-### v2.1.0 核心更新与安全整改
+| 问题 | SpaceMaster 的做法 |
+| --- | --- |
+| 谁占了空间？ | 三档扫描（快速 / 深度 / 穷举）+ 应用归组 + 硬链接去重 + 诚实空间核算（覆盖率、稀疏节省、统计冲突全部明示） |
+| 最近为什么变大？ | 卷快照基线差分，严格校验卷标识与扫描覆盖范围，不把"少扫了目录"误报成"已清理" |
+| 哪些真的能删？ | 清理资格与只读定位分两条通路，逐文件清单 + 冻结计划 + 保护目录剪枝 |
+| 处理后能马上腾出多少？ | 逻辑量 / 磁盘分配量 / 拟回收量 / 立即释放量分开统计，不合并口径 |
 
-- **冻结执行计划与卷身份实时校验**：确认阶段冻结逐文件清单（`ExpandedFiles`、`PlanId`、`PlanRevision`、`RetainedDuplicates`），执行阶段绝不重新枚举目录；实时校验目标卷身份，切盘/重扫/修改排除项或未刷新 UI 更换磁盘时阻断为 `BlockedDriveMismatch`。
-- **重复副本强校验与物理标识防误删**：保留副本执行前校验存在性、非重解析点、大小、修改时间、不同 `PhysicalFileId`、头尾部分哈希及完整 SHA-256，拦截同大小同时间戳篡改与硬链接别名（`SkippedRetainedCopyMissing` / `SkippedRetainedCopyChanged`）。
-- **集中保护只读资产与单文件分流**：通过 `ReadOnlyAssetPolicy` 集中保护 `.vhdx`/`.vhd`/`.vmdk`/`.vdi`/`.qcow2`、大模型权重（`.safetensors`/`.gguf`/`.ckpt`/`.pt`/`.pth`/`.onnx` 及 AI 目录 >=100 MiB）、未完成下载、稀疏文件、云占位符与未分类目录，合并时取最严格策略；`PermanentDeleteVerifiedRebuildableOnly` 严格按单文件分流执行。
-- **确认弹窗与精确匹配加固**：弹窗区分特殊维护操作与普通文件选项、隐藏无依据的静默长路径回退选项；重复目录 `IsExactMatch` 改为递归比较相对目录/文件集合及完整 SHA-256；快照对比校验归一化档位名、`TraversedEntireDrive`、`FilterExpression`、双向 `IsElevated`、`BudgetExceeded` 与 `SkippedRegionCount`。
-- **报告脱敏与交互恢复**：技术 JSON 报告默认脱敏（覆盖 `\` 与 JSON 转义 `\\`），CLI 新增 `--include-full-paths`；恢复 `SpaceSniffer 导出明细` 子视图，新增第 7 个工作流页「诊断与保护」（外部工具、已安装软件保护、受保护路径禁区），支持重复组 `[设为保留副本]` 与跨标签搜索同步。
+---
 
-### v2.0.0 基础特性
+## 快速开始
 
-- **统一版本号管理（`2.1.0`）**：通过 [Directory.Build.props](Directory.Build.props) 集中定义，同步显示于 WPF 窗口标题/顶部徽章及 CLI `--version`。
-- **独立内置磁盘扫描引擎（不依赖外部导出）**：
-  - 三档扫描模式：**快速扫描（`quick`）**、**深度分析（`deep`）**、**技师穷举（`exhaustive`）**。
-  - 单次流式元数据遍历（`MoveNext` 级异常隔离、三态重解析点检测、跳过云端占位文件且不触发下载、无 50 / 300 项结果截断）。
-  - 数据盘自定义/迁徙缓存结构归属（拒绝仅凭 `Cache` 目录名误报推荐）、海量小文件堆积聚簇（占用量与文件数双阈值，父子不重复计费）、下载分片与活跃写入识别，以及诚实空间核算（覆盖率、稀疏节省、硬链接去重、统计冲突提示）。
-- **加固清理安全底座（P0 / P1 全面回归修复）**：
-  - **防错盘**：绑定真实卷标识（`GUID` + 序列号）与扫描会话代次；切盘、取消或同盘符更换移动盘后，旧结果与旧计划立即失效。
-  - **防越界**：未归类大目录强制为只读定位（`L0_ReadOnly`）；允许清理的目录统一展开为逐文件清单，遇受保护子树、个人目录、重解析点或未知属性立即剪枝。
-  - **重复组留一份**：跨页统一选择存储按物理键与路径去重，锁定保留副本防止跨分类误删或重复计量。
-  - **回收与清空互斥**：计划器与执行器双重拒绝同盘混排“移至回收站”与“清空回收站”。
-  - **只读核对与执行确认分离**：预览固定只读，默认“移至回收站”（可恢复）；永久删除需单独勾选已核实可重建缓存，确认按钮不绑定 Enter 默认触发。临时文件/日志/崩溃转储内置保留期（7 天 / 30 天），中途取消生成包含未开始项的部分审计报告。
-- **扩展规则包与专项检测**：
-  - 覆盖浏览器/WebView2、QQ/钉钉/飞书/WPS、Adobe/OBS、AMD/Intel 着色器与 Epic/Battle.net、NuGet/Cargo/Go 等领域（新增规则默认不勾选、需人工确认）。
-  - 只读识别虚拟盘（`VHDX`/`WSL2`/`Docker`/模拟器）与本地 AI 模型权重（`Ollama`/`HuggingFace`/`LM Studio`/`ComfyUI`，硬链接去重）。
-  - 疑似重复目录聚合（区分完全相同与部分重叠）与技师四句话解释（归谁 / 为何发现 / 处理影响 / 建议动作）。
-- **快照差分、客户隔离与脱敏报告**：
-  - 支持卷快照基线对比（严格校验卷标识、根路径、规则版本与权限覆盖，避免将少扫目录误报为已清理）。
-  - 按 `客户 + 卷` 隔离保存排除规则与技师阈值配置。
-  - 一键导出脱敏客户版 Markdown 简明报告（隐藏用户名、个人目录与私人文件名）及完整技术版 JSON。
+1. 到 [Releases](https://github.com/Highlook/SpaceMaster/releases/latest) 下载 `SpaceMaster-v2.5.1-win-x64.zip`（约 70 MB）。
+2. 解压到 U 盘或本机任意目录，双击 `SpaceSnifferCleaner.exe`（普通用户权限即可启动）。
+3. 选择磁盘卡片 → 快速扫描或深度分析 → 核对计划（只读）→ 独立执行确认 → 查看执行报告。
 
-### 安全禁区与护栏
+需要管理员权限的系统维护（Windows 更新缓存、传递优化、还原点、DISM 组件清理）在界面中单独成组，默认不勾选，且必须与普通文件回收分批执行。
 
-1. **系统关键目录**：`Windows\System32`、`SysWOW64`、`WinSxS`（直接修改）、`Windows\Installer`、`Windows\Boot`、`Program Files`、`Program Files (x86)`、`ProgramData\Package Cache`、`System Volume Information`、`Recovery`、`pagefile.sys`、`hiberfil.sys`、`swapfile.sys`。
-2. **已安装软件动态保护**：自动读取 32/64 位 `HKLM`/`HKCU` 卸载项中的 `InstallLocation` / `FallbackInstallDir`，并保护安全软件、驱动与运行库目录。
-3. **任何盘符的个人数据**：`Desktop`、`Documents`、`Downloads`、`Pictures`、`Videos`、`Music`、`Favorites`、`OneDrive`、`WeChat Files`、`xwechat_files`、`Tencent Files`、浏览器凭据/历史/书签/Cookie/扩展/IndexedDB、`kingsoft\office6\backup`、`pnpm\store`（仅显式例外 `tmp`）、`AndroidStudio*\caches`、`JetBrains\*\caches`。
-4. **安全不变量**：绝不跟随符号链接/联接点，绝不向 DISM 传递 `/ResetBase`，绝不向 `vssadmin` 传递 `/all`，绝不修改注册表或强制卸载正常软件。
+---
 
-### 项目架构
+## v2.5.1 更新了什么
+
+这一版是**内部可靠性与架构整改**，来自第三方独立验收暴露的 21 个内部包失败场景 + 4 个只读包失败场景，全部按根因闭环。
+
+**1. 只读形态底层硬隔离（P0）**
+`SpecialCleanupHandlers`、`DismComponentStoreAnalyzer`、`HandleBoundFileDeleter`、`RecycleBinService` 等全部写入入口接入 `ProductBuildPolicy.IsReadOnlyDiagnosticBuild` 硬闸门：只读构建下零系统命令、零 Shell 启动、零删除/移动，统一返回 `BlockedReadOnlyDiagnosticBuild`；只读查询仍可用。
+
+**2. 报告结构化脱敏（P0）**
+`DiagnosticReportExporter` 与 CLI 在序列化前做结构化脱敏（`RedactScanReport` / `RedactAuditReport` / `RedactPlan` / `RedactSnapshotDiff` + JSON 感知文本脱敏），覆盖客户版、技术版、CLI 三条通道；保留系统核心 DLL 名与 `redactPersonalInfo: false` 显式能力。
+
+**3. 审计写入预检与中途故障事实保全（P0）**
+新增 `ValidateDestinationWritable`，不再把权限/路径错误误报为"文件名多次碰撞"；非 Dry-Run 在第 0 项前预检落盘路径，失败返回 `BlockedAuditDestinationUnavailable` 且不残留上一次报告；落盘前冻结内存报告，失败标记 `AuditPersistenceFailed=true`；中途异常保留已完成记录、未执行项标 `NotStarted` 后原样抛出。界面顶部琥珀色告警 + **「补存审计报告」** 命令。
+
+**4. 预览 / 批准 / 执行 / 审计强一致（P0）**
+`PreviewPolicyOnFrozenPlan` 只读预览（`AuthorizationStage = ReadOnlyPreview`）；非 Dry-Run 执行必须持有 `FinalApproved` 计划且请求模式与批准计划一致，否则零命令拒绝（`BlockedNoApprovedPlan` / `BlockedPlanNotApproved` / `BlockedPlanPolicyMismatch`）。
+
+**5. `wuauserv` 状态机与取消恢复（P0）**
+`ParseServiceState` 对冲突多状态行与未知状态一律 fail-closed 返回 `Unknown`；停止服务退出或取消时，先在 `finally` 用有界 `sc query` 确认真实状态，已在运行或状态不明时绝不盲发 `sc start`，并在审计中输出人工恢复指引。
+
+**6. 可重建缓存正向证据（P0）**
+移除全部通用/媒体/脚本扩展名白名单（`.bin`/`.tmp`/`.cache`/`.dat`/`.jpg`/`.png` 等），改为按引擎原生命名结构（`f_[0-9a-f]{6}`、`data_[0-9]+`、`index`、`the-real-index`、`thumbcache_*.db` 等）与专用编译缓存后缀（`.v8cache`/`.dxbc`/`.cso`/`.whl` 等）判定；未知文件默认保持可恢复或阻断。
+
+**7. 容量解析、中文状态与双包说明（P1）**
+严格校验欧美数字格式（`0,5 GB` → 512 MiB、`1,024 KB` → 1 MiB、`0 blocks` → 未知/拒绝）；补全中文状态映射（`FailedServiceQuery` → "服务查询失败，未执行"）；内部版与只读候选版 `PORTABLE_README.txt` 彻底拆分，只读包不含任何清理执行指引。
+
+新增 27 项边界与异常回归用例（`V251ReadOnlyAndRedactionTests` 8 + `V251AuditFaultPreservationTests` 5 + `V251ConsistencyServiceEvidenceAndParsingTests` 14）。
+
+---
+
+## 核心能力
+
+**扫描与诊断**
+- 单次流式元数据遍历，`MoveNext` 级异常隔离，三态重解析点检测，跳过云端占位文件且不触发下载，不做 50 / 300 项截断。
+- 数据盘自定义/迁移民间缓存结构归属（拒绝仅凭 `Cache` 目录名误报）、海量小文件聚簇（占用与文件数双阈值，父子不重复计费）、下载分片与活跃写入识别。
+- 应用归组、已安装软件清单、DISM 组件存储分析、虚拟盘（VHDX / WSL2 / Docker / 模拟器）与本地 AI 模型权重只读识别（硬链接去重）。
+- 疑似重复目录聚合（完全相同 vs 部分重叠），重复组执行前校验保留副本存在性、非重解析点、大小、时间戳、`PhysicalFileId`、头尾哈希与完整 SHA-256。
+
+**清理执行**
+- 卷身份绑定（`GUID` + 序列号）与扫描代次：切盘、取消扫描、同盘符换移动盘后旧结果与旧计划立即失效（`BlockedDriveMismatch`）。
+- 未归类大目录强制只读定位；可清理目录展开为逐文件清单，遇受保护子树、个人目录、重解析点立即剪枝。
+- 句柄绑定删除：`VerifyAndDeletePermanentlyByHandle` 先按文件句柄复核身份再删除，规避路径替换（TOCTOU）风险。
+- 默认移入回收站（可恢复）；永久删除仅限已核实可重建缓存；回收与清空回收站双向拒绝同批混排。
+- 保留期内置（临时文件 7 天 / 日志与转储 30 天），中途取消或异常生成含"未开始项"的部分审计报告。
+
+**报告与交付**
+- 客户版 Markdown 脱敏报告（隐藏用户名、个人目录、私人文件名）+ 技术版 JSON，可选 `--include-full-paths`。
+- 按 `客户 + 卷` 隔离排除规则与技师阈值；卷快照基线差分。
+- 审计结果表支持筛选（全部 / 已处理 / 跳过失败 / 安全拦截 / 未开始 / 需人工恢复），并保留本次会话历史报告。
+
+---
+
+## 安全模型
+
+三道闸门叠加：**定位阶段剪枝 → 计划阶段冻结与授权 → 执行阶段句柄复核**。任何一步不满足即零命令拒绝，不是"提示后继续"。
+
+| 层级 | 内容 |
+| --- | --- |
+| 系统关键目录 | `System32`、`SysWOW64`、`WinSxS`（直接修改）、`Windows\Installer`、`Windows\Boot`、`Program Files*`、`ProgramData\Package Cache`、`System Volume Information`、`Recovery`、`pagefile.sys` / `hiberfil.sys` / `swapfile.sys` |
+| 已安装软件 | 自动读取 32/64 位 `HKLM`/`HKCU` 卸载项的 `InstallLocation` / `FallbackInstallDir`，并保护安全软件、驱动与运行库目录 |
+| 个人数据 | `Desktop`、`Documents`、`Downloads`、`Pictures`、`Videos`、`Music`、`Favorites`、`OneDrive`、`WeChat Files`、`xwechat_files`、`Tencent Files`、浏览器凭据/历史/书签/Cookie/扩展/IndexedDB、`kingsoft\office6\backup`、`pnpm\store`、`AndroidStudio*\caches`、`JetBrains\*\caches` |
+| 只读资产 | `.vhdx`/`.vhd`/`.vmdk`/`.vdi`/`.qcow2`、AI 模型权重（`.safetensors`/`.gguf`/`.ckpt`/`.pt`/`.pth`/`.onnx` 等）、未完成下载、稀疏文件、云占位符 |
+| 硬不变量 | 绝不跟随符号链接/联接点；绝不向 DISM 传 `/ResetBase`、向 `vssadmin` 传 `/all`；绝不修改注册表、绝不强制卸载正常软件 |
+
+**关于只读诊断形态**：源码保留 `-p:ReadOnlyDiagnosticBuild=true` 编译开关，可自行构建"零写入能力"的只读候选包（`READONLY_DIAGNOSTIC_CANDIDATE`）。本仓库 Release 只提供标准便携版。
+
+---
+
+## 验证状态（请按此判断可信度）
+
+| 验证项 | 结果 |
+| --- | --- |
+| 源码构建（Release 全量非增量） | 0 错误 / 1 警告（冻结原件 `WorkflowAcceptance.cs` 的既有 `xUnit2031`） |
+| 源码测试 | **511 / 511 通过**（Core 207 + App 304，0 失败 0 跳过） |
+| 内部发布包 DLL 复验 | **511 / 511 通过** |
+| 只读候选包 DLL 复验 | 20 / 20 通过（底层维护组件零命令调用，三条脱敏通道生效） |
+| 真实 Windows 主机 / 桌面交互 | **未验证**：真实 `wuauserv` SCM 启停边界、回收站还原、`vssadmin`/`DISM`/传递优化实际效果、WPF 渲染与 DPI、大规模真实磁盘性能 |
+
+自动化测试全绿只证明**隔离夹具 + 模拟接口**通过，不等同于放行无人值守清理。客户机清理权限应以实机或可回滚虚拟机验证结果为准。这是项目当前的明确交付边界，不是措辞上的保守。
+
+---
+
+## 项目结构
 
 ```text
 SpaceMaster/
-├── Directory.Build.props                 # 统一版本号 v2.1.0 / Centralized version
+├── Directory.Build.props                 # 统一版本号（2.5.1）与只读构建开关
 ├── SpaceSnifferCleaner.sln
-├── build/
-│   └── publish-portable.ps1              # win-x64 便携版自包含打包脚本
+├── build/publish-portable.ps1            # 便携版发布脚本（支持 -ReadOnlyCandidate）
 ├── src/
 │   ├── SpaceSnifferCleaner.Core/         # 核心引擎（零第三方 NuGet 依赖）
-│   │   ├── Models/                       # 数据模型、ScanProfile、VolumeIdentity 与接口
-│   │   ├── Safety/                       # PathGuard（三态重解析）、保护目录、原生元数据
-│   │   ├── Rules/                        # 内置清理规则与扩展规则包
-│   │   ├── SpaceSniffer/                 # SpaceSniffer 定位、导出解析与进程调用
+│   │   ├── Models/                       # 模型、扫描档位、卷身份、清理计划
+│   │   ├── Safety/                       # PathGuard、保护目录、原生文件身份与句柄删除
+│   │   ├── Rules/                        # 内置规则与扩展规则包
+│   │   ├── SpaceSniffer/                 # 定位、导出解析与进程调用
 │   │   ├── Analyzers/                    # 内置索引、应用归属、DISM、重复/旧文件、AI/虚拟盘、快照差分
-│   │   └── Execution/                    # 统一选择/计划引擎、COM 回收站、执行器与审计/脱敏报告
+│   │   └── Execution/                    # 选择与计划引擎、回收站、执行器、审计与脱敏报告
 │   ├── SpaceSnifferCleaner.App/          # WPF 桌面端（SpaceSnifferCleaner.exe）
-│   └── SpaceSnifferCleaner.Cli/          # 只读命令行诊断工具（SpaceSnifferCleaner.Cli.exe）
+│   └── SpaceSnifferCleaner.Cli/          # 只读命令行诊断（SpaceSnifferCleaner.Cli.exe）
 └── tests/
-    ├── SpaceSnifferCleaner.Tests/        # Core 与 CLI 单元测试/集成测试（207 项非集成全过）
-    └── SpaceSnifferCleaner.App.Tests/    # WPF ViewModel、弹窗安全与 WorkflowAcceptance（16 项全过，含 9 项独立验收用例）
+    ├── SpaceSnifferCleaner.Tests/        # Core 与 CLI（207 项非集成全过）
+    └── SpaceSnifferCleaner.App.Tests/    # ViewModel、执行边界、验收与回归（304 项全过）
 ```
 
-### 构建、测试与便携版发布
+---
+
+## 构建、测试与发布
 
 ```powershell
-# 编译解决方案（Release）
+# 编译（Release）
 dotnet build .\SpaceSnifferCleaner.sln -c Release
 
-# 运行自动化单元测试（排除依赖真实磁盘/外部工具的集成测试）
+# 运行非集成测试（排除依赖真实磁盘与外部工具的用例）
 dotnet test .\SpaceSnifferCleaner.sln -c Release --no-build --filter "FullyQualifiedName!~RealDriveDryRunTests&FullyQualifiedName!~SpaceSnifferRunner_KillsProcessTreeOnTimeout_WhenExecutableAvailable"
 
-# 发布独立目录便携版（免安装 .NET 运行环境）
-powershell -ExecutionPolicy Bypass -File .\build\publish-portable.ps1 -Configuration Release -Runtime win-x64 -OutputDir ".\dist\SpaceSnifferCleaner-v2.1-win-x64"
+# 打包标准便携版
+powershell -ExecutionPolicy Bypass -File .\build\publish-portable.ps1 -Configuration Release -Runtime win-x64 -OutputDir ".\dist\SpaceSnifferCleaner-v2.5.1-win-x64"
+
+# 打包只读诊断候选版（零写入能力，本地自用）
+powershell -ExecutionPolicy Bypass -File .\build\publish-portable.ps1 -Configuration Release -Runtime win-x64 -OutputDir ".\dist\SpaceSnifferCleaner-v2.5.1-readonly-win-x64" -ReadOnlyCandidate
 ```
 
-> **Release 附件说明**：`SpaceMaster-v2.1.0-win-x64.zip` 为免安装自包含版本，**不包含第三方 `tools\SpaceSniffer.exe` 本体**。内置 v2.1.0 扫描引擎可完全独立工作；如需启用外部矩形树图（Treemap）导出，可自行将 `SpaceSniffer.exe` 放入解压目录下的 `tools\` 文件夹。
+环境要求：.NET 8 SDK、Windows 10/11 x64。发布包自包含运行时，目标机无需安装 .NET。
 
-### 命令行（CLI）使用说明（严格只读）
+---
+
+## 命令行（严格只读）
+
+```powershell
+SpaceSnifferCleaner.Cli.exe --scan --drive C --profile deep --dry-run --report C:\Users\Public\ss_dryrun.json --client-report C:\Users\Public\client.md
+```
 
 | 参数 | 说明 |
 |---|---|
 | `--scan` | 对目标盘执行非破坏性诊断扫描 |
-| `--drive <盘符>` | 目标盘符或根路径（如 `C` 或 `D:\`），默认 `C` |
-| `--profile <模式>` | 扫描档位：`quick` \| `deep` \| `exhaustive` |
-| `--large-file-mib <数值>` | 覆盖大文件提示阈值（`>= 8` MiB） |
-| `--duplicate-min-kib <数值>` | 覆盖重复文件检测下限（`>= 64` KiB） |
-| `--age-days <天数>` | 覆盖陈旧文件年龄阈值（`>= 1` 天） |
-| `--dry-run` | 仅模拟执行计划并校验安全护栏，不修改磁盘或注册表 |
-| `--filter <表达式>` | 可选的 SpaceSniffer 外部视图过滤表达式（如 `"*.log;>50mb"`） |
-| `--report <json路径>` | 导出技术版 JSON 扫描与模拟审计报告（默认脱敏个人路径与文件名） |
-| `--include-full-paths` | 在 `--report` 技术版 JSON 中保留未脱敏完整路径与文件名 |
-| `--client-report <md路径>` | 导出脱敏客户版 Markdown 简明报告 |
-| `--baseline-in <路径>` | 与已有卷快照基线进行空间增长差分对比 |
-| `--baseline-out <路径>` | 保存当前卷快照基线供后续对比 |
-| `--no-spacesniffer` | 跳过 SpaceSniffer 导出（仅使用内置 .NET 引擎） |
-| `--no-duplicates` | 跳过重复文件内容哈希检测 |
-| `--no-dead-files` | 跳过陈旧/孤立文件线索检测 |
-| `--no-dism` | 跳过 DISM 组件存储分析 |
-| `--require-elevation` | 非管理员权限时以退出码 `3` 退出 |
-| `--version`, `-v` | 显示版本号（`2.1.0`）并退出 |
-| `--help`, `-h` | 显示帮助信息 |
+| `--drive <盘符或根路径>` | 默认 `C` |
+| `--profile <quick\|deep\|exhaustive>` | 扫描档位 |
+| `--large-file-mib <数值>` | 大文件提示阈值（≥ 8） |
+| `--duplicate-min-kib <数值>` | 重复文件检测下限（≥ 64） |
+| `--age-days <天数>` | 陈旧文件年龄阈值（≥ 1） |
+| `--dry-run` | 仅模拟计划并校验护栏 |
+| `--filter <表达式>` | SpaceSniffer 过滤表达式，如 `"*.log;>50mb"` |
+| `--report <json>` | 技术版 JSON 报告（默认脱敏） |
+| `--include-full-paths` | 技术版 JSON 保留完整路径与文件名 |
+| `--client-report <md>` | 客户版 Markdown 摘要 |
+| `--baseline-in` / `--baseline-out` | 读取 / 保存卷快照基线 |
+| `--no-spacesniffer` / `--no-duplicates` / `--no-dead-files` / `--no-dism` | 显式跳过对应分析 |
+| `--require-elevation` | 非管理员时退出码 `3` |
+| `--version`, `-v` / `--help`, `-h` | 版本 / 帮助 |
 
-**退出码**：`0` 成功 ｜ `1` 运行/I/O 错误 ｜ `2` 参数错误 ｜ `3` 需要管理员权限。
-
-### 技师标准操作流程
-
-1. 解压便携版后双击 `SpaceSnifferCleaner.exe` 启动（标准用户权限启动，需要系统维护时可在「诊断信息」中点击**「以管理员身份重启」**）。
-2. 在首屏选择目标磁盘卡片，点击**「快速扫描」**或**「深度分析」**（可按需勾选**「技师穷举模式」**）。
-3. 通过顶部三张榜单与 7 个工作流页（推荐清理 / 需核实 / 占用分析 / 重复组 / 旧文件 / 已选 / 诊断与保护）排查占用，支持排除特定项或目录。
-4. 点击底栏**「核对计划」**查看只读分桶统计，确认无误后再进入独立执行确认（默认移至回收站）。
-5. 完成后在**「执行报告」**页查看处理明细、实际可用变化，并可一键**「导出客户版报告」**。
+退出码：`0` 成功 ｜ `1` 运行或 I/O 错误 ｜ `2` 参数错误 ｜ `3` 需要管理员权限。
 
 ---
 
-## English Documentation
+## 技师操作流程
 
-**SpaceMaster (`SpaceSniffer Cleaner`) v2.1.0** is a self-contained portable **Windows (`win-x64`) disk diagnostics and safe cleanup toolkit** (.NET 8 / WPF) designed for computer repair technicians. It runs with zero pre-installed runtime dependencies across both system and data drives to answer: **what takes up space, why it grew recently, what is safe to act on, and how much space will actually be freed immediately**.
+1. 解压 → 双击 `SpaceSnifferCleaner.exe`（需要系统维护时在「诊断与保护」页点击 **以管理员身份重启**）。
+2. 选盘 → **快速扫描** / **深度分析**（可加勾 **技师穷举模式**）。
+3. 在 7 个工作流页（推荐清理 / 需核实 / 占用分析 / 重复组 / 旧文件 / 已选 / 诊断与保护）逐项核对，可排除目录或指定保留副本。
+4. **核对计划**：查看只读分桶统计（可执行量、待确认、需权限、安全拦截、剪枝与跳过计数），确认后进入独立执行确认。
+5. 执行完成查看审计报告；若报告落盘失败，顶部告警会保留本批内存结果并提供 **补存审计报告**。
 
-### What's New in v2.1.0
+---
 
-- **Frozen Execution Plans & Live Volume Identity Verification**: Plans freeze per-file manifests (`ExpandedFiles`, `PlanId`, `PlanRevision`, `RetainedDuplicates`) and never re-enumerate directories during execution. Live volume checks block disk swaps without UI refresh as `BlockedDriveMismatch`.
-- **Strict Retained-Copy Verification**: Before deleting a duplicate file, the retained copy is verified for existence, non-reparse state, size, timestamp, distinct `PhysicalFileId`, partial hash, and full SHA-256—blocking same-size/same-timestamp tampering and hard-link aliases (`SkippedRetainedCopyMissing` / `SkippedRetainedCopyChanged`).
-- **Centralized Read-Only Asset Protection & Per-File Mode Isolation**: `ReadOnlyAssetPolicy` protects `.vhdx`/`.vhd`/`.vmdk`/`.vdi`/`.qcow2`, AI model weights (`.safetensors`/`.gguf`/`.ckpt`/`.pt`/`.pth`/`.onnx` and AI folders >=100 MiB), partial downloads, sparse files, cloud placeholders, and unclassified directories, applying the strictest policy on merge. `PermanentDeleteVerifiedRebuildableOnly` isolates modes strictly per file.
-- **Hardened Dialog, Recursive Dup-Dir Matching & Snapshot Comparability**: Confirmation dialog separates special maintenance actions from ordinary-file options and drops silent long-path fallback; duplicate directory `IsExactMatch` compares recursive relative trees and full SHA-256; snapshot diffs enforce normalized profile name, `TraversedEntireDrive`, `FilterExpression`, bidirectional `IsElevated`, `BudgetExceeded`, and `SkippedRegionCount`.
-- **Redacted Reports & Restored Technician Views**: Technical JSON reports redact personal paths by default (handling both `\` and JSON-escaped `\\`), with `--include-full-paths` opt-in on CLI. Restores the `SpaceSniffer` export details sub-view, adds a 7th **Diagnostics & Protection** tab (external tools, installed apps protection, protected paths), adds `[Set as Retained Copy]` for duplicate groups, and syncs search across tabs.
+## 版本历史
 
-### Highlights from v2.0.0
+| 版本 | 日期 | 备份内容 |
+| --- | --- | --- |
+| [v2.5.1](https://github.com/Highlook/SpaceMaster/releases/tag/v2.5.1) | 2026-12-28 | 源码快照 + 软件包 + 更新日志（当前最新） |
+| [v2.5.0](https://github.com/Highlook/SpaceMaster/releases/tag/v2.5.0) | 2026-12-28 | 源码快照 + 软件包 + 更新日志 |
+| [v2.4.0-bin](https://github.com/Highlook/SpaceMaster/releases/tag/v2.4.0-bin) | 2026-12-28 | 仅软件包（该版本开发期未单独提交源码） |
+| [v2.3.0-bin](https://github.com/Highlook/SpaceMaster/releases/tag/v2.3.0-bin) | 2026-12-28 | 仅软件包（同上） |
+| [v2.2.0-bin](https://github.com/Highlook/SpaceMaster/releases/tag/v2.2.0-bin) | 2026-12-28 | 仅软件包（同上） |
+| [v2.1.0](https://github.com/Highlook/SpaceMaster/releases/tag/v2.1.0) | 2026-12-26 | 源码快照 + 软件包 |
+| [v2.0.0](https://github.com/Highlook/SpaceMaster/releases/tag/v2.0.0) | 2026-12-26 | 源码快照 + 软件包 |
 
-- **Centralized Versioning (`2.1.0`)**: Defined in [Directory.Build.props](Directory.Build.props) and surfaced in the WPF window title/header badge and CLI `--version`.
-- **Standalone Built-In Scan Engine (No External Export Dependency)**:
-  - Three profiles: **Quick (`quick`)**, **Deep (`deep`)**, and **Exhaustive (`exhaustive`)**.
-  - Single-pass streaming metadata traversal (`MoveNext`-safe error isolation, 3-state reparse point detection, cloud placeholder skip without triggering downloads, no 50/300 truncation).
-  - Structural attribution for relocated/custom data-drive caches (refuses recommending bare `Cache` folder names), small-file cluster aggregation (by both size and file count without parent-child double counting), download-fragment/active-write detection, and honest space accounting (coverage %, sparse savings, hard-link deduplication, accounting conflict detection).
-- **Hardened Cleanup Safety (P0 / P1 Regressions Fixed)**:
-  - **Drive/Volume Guard**: Binds volume `GUID` + serial and scan generation; switching drives, cancelling scans, or swapping removable media on the same drive letter immediately invalidates stale selections and plans.
-  - **Per-File Manifest Pruning**: Unclassified large directories are strictly read-only (`L0_ReadOnly`). Cleanable directories expand to per-file manifests that prune protected subtrees, personal folders, reparse points, and unknown-attribute paths.
-  - **Duplicate Copy Retention**: Unified cross-tab selection deduplicates by physical key/path and locks at least one retained physical copy per duplicate group.
-  - **Recycle / Empty Mutual Exclusion**: Both planner and executor reject combining "Move to Recycle Bin" and "Empty Recycle Bin" on the same drive in one batch.
-  - **Read-Only Review vs. Execution**: Preview is strictly read-only; execution defaults to `MoveToRecycleBin` (recoverable). Permanent deletion of verified rebuildable caches requires explicit opt-in, and confirmation buttons never bind Enter (`IsDefault="False"`). Built-in retention periods (7 days temp / 30 days logs & dumps) and partial audit reports on mid-run cancellation.
-- **Extended Rule Packs & Detectors**:
-  - Additional packs covering browsers/WebView2, QQ/DingTalk/Feishu/WPS, Adobe/OBS, AMD/Intel shaders, Epic/Battle.net, and NuGet/Cargo/Go (all default unselected and require explicit confirmation).
-  - Read-only discovery for virtual disks (`VHDX`/`WSL2`/`Docker`/emulators) and local AI models (`Ollama`/`HuggingFace`/`LM Studio`/`ComfyUI`, hard-link deduplicated).
-  - Suspected duplicate directory grouping (`ExactMatch` vs `PartialOverlap`) and 4-sentence technician explanations (owner, evidence, impact, suggested action).
-- **Snapshot Diffing, Customer Isolation & Redacted Reports**:
-  - Volume snapshot baseline comparison with strict comparability checks (`VolumeId`, `CanonicalRoot`, `RulesVersion`, elevation).
-  - Exclusions and technician threshold profiles isolated by `customer + volume`.
-  - Redacted client-friendly Markdown summary reports (masking usernames, personal directories, and filenames) plus full technical JSON exports.
+带 `-bin` 后缀的标签只承载构件包，不代表该版本的源码快照；可用 `git checkout v2.5.1` 恢复任意已提交版本（v2.1.0 及以后）的完整源码。
 
-### Safety Boundaries & Guardrails
+---
 
-1. **System Critical Subtrees**: `Windows\System32`, `SysWOW64`, `WinSxS` (direct edits), `Windows\Installer`, `Windows\Boot`, `Program Files`, `Program Files (x86)`, `ProgramData\Package Cache`, `System Volume Information`, `Recovery`, `pagefile.sys`, `hiberfil.sys`, `swapfile.sys`.
-2. **Dynamic Installed Software Protection**: Protects registry-referenced `InstallLocation` / `FallbackInstallDir` from 32/64-bit `HKLM`/`HKCU` uninstall hives, plus security/AV/driver/runtime directories.
-3. **Personal Data on Any Drive**: `Desktop`, `Documents`, `Downloads`, `Pictures`, `Videos`, `Music`, `Favorites`, `OneDrive`, `WeChat Files`, `xwechat_files`, `Tencent Files`, browser credentials/history/bookmarks/cookies/extensions/IndexedDB, `kingsoft\office6\backup`, `pnpm\store` (except explicit `tmp`), `AndroidStudio*\caches`, `JetBrains\*\caches`.
-4. **Hard Invariants**: Never traverses symlinks/junctions, never passes `/ResetBase` to DISM or `/all` to `vssadmin`, never mutates the registry or forcibly uninstalls normal software.
+## 已知限制与下一步
 
-### Build, Test & Portable Publish
+- 真实 Windows 实机与桌面交互未做验收，客户交付前需在可回滚环境实测服务启停、回收站还原、还原点与 DISM 路径。
+- 扫描性能只在小规模合成夹具与个人磁盘上测过，未做 TB 级冷热盘基准。
+- 不代执行软件卸载、不改注册表、不强制结束进程；残留模块分析计划在下一版本以只读形式起步。
+- 版本路线与阶段计划见 [SPACEMASTER_ROADMAP.md](SPACEMASTER_ROADMAP.md) 与 [SPACEMASTER_FIRST_90_DAYS.md](SPACEMASTER_FIRST_90_DAYS.md)。
+
+---
+
+## English
+
+**SpaceMaster** is a self-contained portable **Windows (x64) disk diagnostics and safe cleanup toolkit** for computer repair technicians (.NET 8 / WPF). Extract and run — no .NET runtime installation required.
+
+It answers four questions a technician has ten minutes to resolve: **what takes up space, why it grew, what is actually safe to act on, and how much space will be freed immediately** — with logical size, allocated size, planned recycle bytes and immediate release kept as separate figures.
+
+### Highlights in v2.5.1
+
+- **Read-only build hard isolation (P0)**: every write entry point (`SpecialCleanupHandlers`, `DismComponentStoreAnalyzer`, `HandleBoundFileDeleter`, `RecycleBinService`) gates on `ProductBuildPolicy.IsReadOnlyDiagnosticBuild`; zero commands, zero shell launches, zero deletes under that build.
+- **Structured report redaction (P0)**: serialization-level redaction for scan, audit, plan and snapshot-diff payloads across client, technical and CLI channels, with `redactPersonalInfo: false` as explicit opt-in.
+- **Audit pre-flight and fault preservation (P0)**: `ValidateDestinationWritable`, `BlockedAuditDestinationUnavailable`, frozen in-memory report with `AuditPersistenceFailed`, `NotStarted` marking on mid-run failure, and a "Re-save audit report" command in the UI.
+- **Preview / approval / execution / audit consistency (P0)**: `PreviewPolicyOnFrozenPlan` (`ReadOnlyPreview`); execution requires a `FinalApproved` plan with matching mode (`BlockedNoApprovedPlan` / `BlockedPlanNotApproved` / `BlockedPlanPolicyMismatch`).
+- **`wuauserv` state machine (P0)**: fail-closed `Unknown` on conflicting states, bounded `sc query` re-check in `finally`, never a blind `sc start`, with manual recovery guidance in the audit.
+- **Positive-evidence-only cache deletion (P0)**: generic/media/script extension allow-lists removed; deletion requires engine-native naming structures or compiler-cache extensions.
+- **Parsing and reporting polish (P1)**: strict European/US number and unit validation (`0,5 GB` → 512 MiB), complete Chinese status mappings, and separate README for the standard and read-only packages.
+
+27 new boundary/regression tests were added (`V251ReadOnlyAndRedactionTests`, `V251AuditFaultPreservationTests`, `V251ConsistencyServiceEvidenceAndParsingTests`).
+
+### Verification status
+
+| Check | Result |
+| --- | --- |
+| Release build (`--no-incremental`) | 0 errors / 1 pre-existing warning |
+| Source tests | **511 / 511 passed** (Core 207 + App 304) |
+| Published internal package DLL suite | **511 / 511 passed** |
+| Published read-only package DLL suite | 20 / 20 passed |
+| Real Windows host / desktop interaction | **Not verified** |
+
+Green automated tests prove the isolated fixtures and simulated interfaces pass; they do **not** authorize unattended cleanup on customer machines.
+
+### Quick start
+
+1. Download `SpaceMaster-v2.5.1-win-x64.zip` from [Releases](https://github.com/Highlook/SpaceMaster/releases/latest).
+2. Extract anywhere (USB drive works) and run `SpaceSnifferCleaner.exe`.
+3. Pick a drive → Quick Scan or Deep Analysis → Review Plan (read-only) → separate execution confirmation → Execution Report.
+
+### CLI (strictly read-only)
 
 ```powershell
-# Build entire solution (Release)
-dotnet build .\SpaceSnifferCleaner.sln -c Release
-
-# Run automated unit tests (excluding real-drive integration tests)
-dotnet test .\SpaceSnifferCleaner.sln -c Release --no-build --filter "FullyQualifiedName!~RealDriveDryRunTests&FullyQualifiedName!~SpaceSnifferRunner_KillsProcessTreeOnTimeout_WhenExecutableAvailable"
-
-# Publish self-contained portable bundle to an isolated folder
-powershell -ExecutionPolicy Bypass -File .\build\publish-portable.ps1 -Configuration Release -Runtime win-x64 -OutputDir ".\dist\SpaceSnifferCleaner-v2.1-win-x64"
+SpaceSnifferCleaner.Cli.exe --scan --drive C --profile deep --dry-run --report C:\Users\Public\ss_dryrun.json --client-report C:\Users\Public\client.md
 ```
 
-> **Release Asset Note**: `SpaceMaster-v2.1.0-win-x64.zip` is self-contained (no .NET runtime required) and **omits the third-party `tools\SpaceSniffer.exe` binary**. The built-in v2.1.0 scan engine works standalone; optionally place `SpaceSniffer.exe` inside `tools\` to enable external treemap export.
+Flags: `--scan`, `--drive`, `--profile quick|deep|exhaustive`, `--large-file-mib`, `--duplicate-min-kib`, `--age-days`, `--dry-run`, `--filter`, `--report`, `--include-full-paths`, `--client-report`, `--baseline-in`, `--baseline-out`, `--no-spacesniffer`, `--no-duplicates`, `--no-dead-files`, `--no-dism`, `--require-elevation`, `--version`, `--help`.
 
-### CLI Usage (`SpaceSnifferCleaner.Cli.exe` — Read-Only)
+Exit codes: `0` success ｜ `1` runtime/I/O failure ｜ `2` invalid arguments ｜ `3` elevation required.
 
-| Flag | Description |
-|---|---|
-| `--scan` | Run non-destructive diagnostic scan on target drive |
-| `--drive <LetterOrRoot>` | Target drive letter or root (e.g., `C` or `D:\`), default `C` |
-| `--profile <mode>` | Scan profile: `quick` \| `deep` \| `exhaustive` |
-| `--large-file-mib <int>` | Override large-file threshold (`>= 8` MiB) |
-| `--duplicate-min-kib <n>` | Override duplicate minimum size threshold (`>= 64` KiB) |
-| `--age-days <int>` | Override stale/old file age threshold (`>= 1` day) |
-| `--dry-run` | Simulate cleanup plan without modifying disk or registry |
-| `--filter <expr>` | Optional SpaceSniffer filter expression (e.g., `"*.log;>50mb"`) |
-| `--report <jsonPath>` | Write technical JSON scan & dry-run audit report (personal paths redacted by default) |
-| `--include-full-paths` | Include unredacted paths and filenames in technical `--report` JSON |
-| `--client-report <mdPath>` | Write redacted client-friendly Markdown summary report |
-| `--baseline-in <path>` | Compare scan against an existing volume snapshot baseline |
-| `--baseline-out <path>` | Save current volume snapshot baseline for future growth diff |
-| `--no-spacesniffer` | Skip `SpaceSniffer.exe` export (built-in engine only) |
-| `--no-duplicates` | Skip duplicate content hashing scan |
-| `--no-dead-files` | Skip stale/old-file heuristics scan |
-| `--no-dism` | Skip `DISM /AnalyzeComponentStore` check |
-| `--require-elevation` | Exit with code `3` if not running as Administrator |
-| `--version`, `-v` | Print CLI version (`2.1.0`) and exit |
-| `--help`, `-h` | Show usage help |
+### Safety invariants
 
-**Exit Codes**: `0` Success | `1` Runtime / I/O failure | `2` Invalid arguments | `3` Elevation required.
-
-### Technician Workflow
-
-1. Extract the portable archive and launch `SpaceSnifferCleaner.exe` (starts as standard user; click **"以管理员身份重启"** inside **Diagnostics** when elevation is needed).
-2. Pick a drive card and run **Quick Scan** or **Deep Analysis** (optionally enabling **Exhaustive Mode**).
-3. Inspect the 3 top rankings and 7 workflow tabs (Recommended / Review / Space Analysis / Duplicates / Old Files / Selected / Diagnostics & Protection), excluding items or folders as needed.
-4. Click **Review Plan** for the read-only bucketed summary, then proceed to separate execution confirmation (defaults to Move to Recycle Bin).
-5. Review outcomes and actual drive delta in the **Execution Report** tab and optionally export a redacted client Markdown report.
+Never traverses symlinks/junctions; never passes `/ResetBase` to DISM or `/all` to `vssadmin`; never mutates the registry; never force-uninstalls software. Default action is move-to-recycle-bin, and recycle and empty-recycle-bin are mutually exclusive within one batch.

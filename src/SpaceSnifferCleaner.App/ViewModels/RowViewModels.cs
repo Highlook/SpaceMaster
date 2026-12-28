@@ -602,21 +602,31 @@ public sealed class AuditItemRowViewModel
 
     public string StatusDisplay => Item.Status switch
     {
+        "DryRun" => "仅模拟预览",
         "Cleaned" => "已清理",
         "Recycled" => "已移入回收站",
         "MixedCleaned" => "混合完成",
         "PartialMixedCleaned" => "部分混合完成",
         "PartialCleaned" => "部分完成",
         "PartialCancelled" => "取消(部分完成)",
+        "PartialFailed" => "异常(部分完成)",
         "Cancelled" => "已取消",
         "NotStarted" => "未开始",
         "GuidedExternalLaunch" => "已引导系统工具",
         "GuidanceOnly" => "需手动操作",
         "CleanedAfterQueryCancelled" => "已执行(后查取消/未知)",
         "CleanedAfterQueryTimeout" => "已执行(后查超时/未知)",
+        "CleanedAfterQueryFailed" => "已执行(后查异常/未知)",
         "CleanedAfterQueryUnknown" => "已执行(释放量未知)",
         "CleanedWithServiceRestoreWarning" => "已清理(服务恢复告警)",
         "CancelledWithServiceRestoreWarning" => "已取消(服务恢复告警)",
+        "FailedServiceQuery" => "服务查询失败，未执行",
+        "FailedServiceQueryTimeout" => "服务查询超时，未执行",
+        "FailedServiceStateUnknown" => "服务状态不明，未执行",
+        "FailedServiceStop" => "停止服务失败，未执行",
+        "FailedServiceStopTimeout" => "停止服务超时，未执行",
+        "FailedServiceStopIncomplete" => "服务未确认停止，未执行",
+        "FailedServiceStopUnconfirmed" => "停止状态未确认，未执行",
         "FailedServiceRestore" => "服务恢复失败",
         "FailedTimeout" => "执行超时",
         "Failed" => "执行失败",
@@ -627,6 +637,12 @@ public sealed class AuditItemRowViewModel
         "SkippedEmptyOrRetained" => "跳过(空/保留)",
         "SkippedRetainedCopyMissing" => "跳过(保留副本缺失)",
         "SkippedRetainedCopyChanged" => "跳过(保留副本变更)",
+        "BlockedReadOnlyDiagnosticBuild" => "只读版已阻断，未执行",
+        "BlockedNoApprovedPlan" => "缺少批准计划，未执行",
+        "BlockedPlanNotApproved" => "计划未经批准，未执行",
+        "BlockedPlanPolicyMismatch" => "策略不一致已拦截",
+        "BlockedAuditDestinationUnavailable" => "审计目录不可写，未执行",
+        _ when Item.Status.StartsWith("Failed", StringComparison.OrdinalIgnoreCase) => $"执行失败({Item.Status})",
         _ when Item.Status.StartsWith("Blocked", StringComparison.OrdinalIgnoreCase) => $"安全拦截({Item.Status})",
         _ when Item.Status.StartsWith("Skipped", StringComparison.OrdinalIgnoreCase) => $"已跳过({Item.Status})",
         _ => Item.Status
@@ -641,9 +657,23 @@ public sealed class AuditItemRowViewModel
                 return $"混合：回收 {Item.RecycledFiles} / 永久 {Item.PermanentDeletedFiles}";
             }
 
+            if (Item.Status == "DryRun")
+            {
+                return "仅模拟（未执行写入）";
+            }
+
             if (Item.Status is "GuidedExternalLaunch" or "GuidanceOnly")
             {
                 return "引导系统工具";
+            }
+
+            if (Item.DeletedFiles == 0 && !Item.Status.StartsWith("Cleaned", StringComparison.OrdinalIgnoreCase) &&
+                (Item.Status.StartsWith("Failed", StringComparison.OrdinalIgnoreCase) ||
+                 Item.Status.StartsWith("Blocked", StringComparison.OrdinalIgnoreCase) ||
+                 Item.Status.StartsWith("Skipped", StringComparison.OrdinalIgnoreCase) ||
+                 Item.Status is "NotStarted" or "Cancelled"))
+            {
+                return "未执行（无文件变更）";
             }
 
             return Item.EffectiveMode == DeletionMode.MoveToRecycleBin

@@ -252,9 +252,12 @@ public sealed class RetentionAndPlanRegressionTests
         ]);
         var binB = new MockRecycleBinService();
         var execB = new CleanupExecutor(new PathGuard(), binB, new MockCommandRunner(), fileMetadataProvider: metaB);
+        var planB = new CleanupPlanBuilder(new PathGuard(), metaB).BuildPlan(
+            env, [cacheItem], [], DeletionMode.MoveToRecycleBin, DeletionMode.MoveToRecycleBin,
+            explicitHighRiskConfirmed: true, duplicateGroups: [groupB]);
         CleanupAuditReport auditB = await execB.ExecuteAsync(new CleanupExecutionRequest(
             env, [cacheItem], [], DeletionMode.MoveToRecycleBin, DeletionMode.MoveToRecycleBin,
-            false, true, false, Path.Combine(fx.RootTempDir, "auditB"), DuplicateGroups: [groupB]));
+            false, true, false, Path.Combine(fx.RootTempDir, "auditB"), ApprovedPlan: planB, DuplicateGroups: [groupB]));
         Assert.Empty(binB.Requests.SelectMany(r => r));
         Assert.Equal(0, auditB.TotalDeletedFiles);
     }
@@ -304,7 +307,7 @@ public sealed class RetentionAndPlanRegressionTests
         const int size = 12 * 1024 * 1024;
         (string alpha, string beta) = fx.CreateDuplicateLargeFiles(
             Path.Combine(cache, "alpha.log"), Path.Combine(outside, "beta.log"), sizeBytes: size);
-        string safeCache = fx.CreateFile(Path.Combine(cache, "safe_cache.tmp"), 32 * 1024);
+        string safeCache = fx.CreateFile(Path.Combine(cache, "f_000001"), 32 * 1024);
         DateTime oldUtc = DateTime.UtcNow.AddDays(-200);
         File.SetLastWriteTimeUtc(alpha, oldUtc);
         File.SetLastWriteTimeUtc(beta, oldUtc);
@@ -425,7 +428,7 @@ public sealed class RetentionAndPlanRegressionTests
         const int size = 1024 * 1024;
         (string alpha, string beta) = fx.CreateDuplicateLargeFiles(
             Path.Combine(cache, "alpha.log"), Path.Combine(outside, "beta.log"), sizeBytes: size);
-        string safeCache = fx.CreateFile(Path.Combine(cache, "safe_cache.tmp"), 4096);
+        string safeCache = fx.CreateFile(Path.Combine(cache, "f_000001"), 4096);
         DateTime oldUtc = DateTime.UtcNow.AddDays(-200);
         File.SetLastWriteTimeUtc(alpha, oldUtc);
         File.SetLastWriteTimeUtc(beta, oldUtc);
