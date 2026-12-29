@@ -4,10 +4,10 @@
 
 [English](#english) ｜ [概览](#概览) ｜ [快速开始](#快速开始) ｜ [更新日志](#更新日志) ｜ [安全模型](#安全模型) ｜ [版本历史](#版本历史)
 
-![version](https://img.shields.io/badge/version-2.5.1-2563eb)
+![version](https://img.shields.io/badge/version-2.5.4-2563eb)
 ![platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0ea5e9)
 ![dotnet](https://img.shields.io/badge/.NET-8%20WPF-512bd4)
-![tests](https://img.shields.io/badge/tests-511%20passing-16a34a)
+![tests](https://img.shields.io/badge/tests-681%20passing-16a34a)
 ![portable](https://img.shields.io/badge/portable-no%20install-64748b)
 
 解压即用，目标机无需安装 .NET 运行时。内置扫描引擎可独立完成诊断，也可调用 SpaceSniffer 生成矩形树图做交叉验证。
@@ -29,7 +29,7 @@
 
 ## 快速开始
 
-1. 在 [Releases](https://github.com/Highlook/SpaceMaster/releases/latest) 下载 `SpaceMaster-v2.5.1-win-x64.zip`（约 70 MB）。
+1. 在 [Releases](https://github.com/Highlook/SpaceMaster/releases/latest) 下载 `SpaceMaster-v2.5.4-win-x64.zip`（约 70 MB）。
 2. 解压到 U 盘或本地任意目录，运行 `SpaceSnifferCleaner.exe`，普通用户权限即可启动。
 3. 选择磁盘 → 快速扫描或深度分析 → 核对计划（只读）→ 执行确认 → 查看执行报告。
 
@@ -38,6 +38,16 @@
 ---
 
 ## 更新日志
+
+### v2.5.4
+
+本版为 v2.5.3 独立复验所列 21 个失败场景的逐项闭环，另含 6 项界面修复与 29 项新增测试。
+
+- **隐私与分享**：默认报告在自由文本边界不再残留个人标记（英文句点邮箱、带目录的卷 GUID、反引号内容、中英文标点混排、UNC 路径）；人工备注的确认预览与导出内容一致，不再出现预览未显示却写入分享包的情况；`redactPersonalInfo: false` 本地技师模式仍保留原始信息。
+- **会话与卷隔离**：预先取消时进度为 0；受控晚取消、切盘、同盘符换卷返回后，旧报告失效、运行状态释放，可立即重新自检；导出目录与人工备注按会话隔离。
+- **校验与统计**：目标盘缺失时 GUI 与自检命令不可用并提示请求的盘符；清单中的矛盾属性被拒绝；缺盘深度档两项汇总为 `BLOCKED`，合计 23。
+- **界面**：复选框与按钮间距、自检表与人工表同屏、分隔条行高与方向、状态列宽与结果列换行、备注框可聚焦、受控快速扫描的进度与取消入口。
+- **测试**：新增 WPF 工程用例 28 项、CLI 工程用例 1 项；接入独立验收用例 `Independent253`、`Independent254`。
 
 ### v2.5.1
 
@@ -101,9 +111,10 @@
 | 验证项 | 结果 |
 | --- | --- |
 | 源码构建（Release 全量非增量） | 0 错误 / 1 警告（冻结原件 `WorkflowAcceptance.cs` 的既有 `xUnit2031`） |
-| 源码测试 | 511 / 511 通过（Core 207 + App 304，0 失败 0 跳过） |
-| 内部发布包 DLL 复验 | 511 / 511 通过 |
-| 只读候选包 DLL 复验 | 20 / 20 通过（底层维护组件零命令调用，三条脱敏通道生效） |
+| 源码测试 | 681 / 681 通过（0 失败 0 跳过） |
+| 内部发布包 DLL 复验 | 681 / 681 通过 |
+| 只读候选包 DLL 复验 | 172 / 172 通过（`SSC_EXPECT_READONLY_BUILD=1`，只读标志为真） |
+| 双包重发布一致性 | Core / App / Cli 的 DLL 与 EXE 独立重建结果与发布件逐项一致 |
 | 真实 Windows 主机与桌面交互 | 未验证：`wuauserv` SCM 启停边界、回收站还原、`vssadmin` / DISM / 传递优化的实际效果、WPF 渲染与 DPI、大规模真实磁盘性能 |
 
 自动化测试全部通过仅说明隔离夹具与模拟接口符合预期，不代表可在客户机执行无人值守清理。客户机上的清理权限应以实机或可回滚虚拟机的验证结果为准。
@@ -114,7 +125,7 @@
 
 ```text
 SpaceMaster/
-├── Directory.Build.props                 # 统一版本号（2.5.1）与只读构建开关
+├── Directory.Build.props                 # 统一版本号（2.5.4）与只读构建开关
 ├── SpaceSnifferCleaner.sln
 ├── build/publish-portable.ps1            # 便携版发布脚本（支持 -ReadOnlyCandidate）
 ├── src/
@@ -128,8 +139,8 @@ SpaceMaster/
 │   ├── SpaceSnifferCleaner.App/          # WPF 桌面端（SpaceSnifferCleaner.exe）
 │   └── SpaceSnifferCleaner.Cli/          # 只读命令行诊断（SpaceSnifferCleaner.Cli.exe）
 └── tests/
-    ├── SpaceSnifferCleaner.Tests/        # Core 与 CLI（207 项非集成全过）
-    └── SpaceSnifferCleaner.App.Tests/    # ViewModel、执行边界、验收与回归（304 项全过）
+    ├── SpaceSnifferCleaner.Tests/        # Core 与 CLI（非集成用例）
+    └── SpaceSnifferCleaner.App.Tests/    # ViewModel、执行边界、验收与回归
 ```
 
 ---
@@ -144,10 +155,10 @@ dotnet build .\SpaceSnifferCleaner.sln -c Release
 dotnet test .\SpaceSnifferCleaner.sln -c Release --no-build --filter "FullyQualifiedName!~RealDriveDryRunTests&FullyQualifiedName!~SpaceSnifferRunner_KillsProcessTreeOnTimeout_WhenExecutableAvailable"
 
 # 打包标准便携版
-powershell -ExecutionPolicy Bypass -File .\build\publish-portable.ps1 -Configuration Release -Runtime win-x64 -OutputDir ".\dist\SpaceSnifferCleaner-v2.5.1-win-x64"
+powershell -ExecutionPolicy Bypass -File .\build\publish-portable.ps1 -Configuration Release -Runtime win-x64 -OutputDir ".\dist\SpaceSnifferCleaner-v2.5.4-win-x64"
 
 # 打包只读诊断候选版（零写入能力，本地自用）
-powershell -ExecutionPolicy Bypass -File .\build\publish-portable.ps1 -Configuration Release -Runtime win-x64 -OutputDir ".\dist\SpaceSnifferCleaner-v2.5.1-readonly-win-x64" -ReadOnlyCandidate
+powershell -ExecutionPolicy Bypass -File .\build\publish-portable.ps1 -Configuration Release -Runtime win-x64 -OutputDir ".\dist\SpaceSnifferCleaner-v2.5.4-readonly-win-x64" -ReadOnlyCandidate
 ```
 
 环境要求：.NET 8 SDK、Windows 10/11 x64。发布包自带运行时，目标机无需安装 .NET。
@@ -196,9 +207,10 @@ SpaceSnifferCleaner.Cli.exe --scan --drive C --profile deep --dry-run --report C
 
 | 版本 | 日期 | 备份内容 |
 | --- | --- | --- |
+| [v2.5.4](https://github.com/Highlook/SpaceMaster/releases/tag/v2.5.4) | 2026-12-29 | 源码快照 + 软件包 + 更新日志（当前 Latest，正式版） |
 | [v2.5.3](https://github.com/Highlook/SpaceMaster/releases/tag/v2.5.3) | 2026-12-28 | 源码快照 + 软件包（过渡版：已通过验收，非稳定版） |
 | [v2.5.2](https://github.com/Highlook/SpaceMaster/releases/tag/v2.5.2) | 2026-12-28 | 源码快照 + 软件包（过渡版：已通过验收，非稳定版） |
-| [v2.5.1](https://github.com/Highlook/SpaceMaster/releases/tag/v2.5.1) | 2026-12-28 | 源码快照 + 软件包 + 更新日志（当前 Latest） |
+| [v2.5.1](https://github.com/Highlook/SpaceMaster/releases/tag/v2.5.1) | 2026-12-28 | 源码快照 + 软件包 + 更新日志 |
 | [v2.5.0](https://github.com/Highlook/SpaceMaster/releases/tag/v2.5.0) | 2026-12-28 | 源码快照 + 软件包 + 更新日志 |
 | [v2.4.0-bin](https://github.com/Highlook/SpaceMaster/releases/tag/v2.4.0-bin) | 2026-12-28 | 仅软件包（开发期未单独提交源码） |
 | [v2.3.0-bin](https://github.com/Highlook/SpaceMaster/releases/tag/v2.3.0-bin) | 2026-12-28 | 仅软件包（同上） |
