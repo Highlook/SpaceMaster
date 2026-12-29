@@ -34,6 +34,16 @@ if (Test-Path $OutputDir) {
 }
 New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
 
+Write-Host "Cleaning stale Release/Configuration intermediate outputs for deterministic publish..."
+foreach ($projName in @("SpaceSnifferCleaner.Core", "SpaceSnifferCleaner.App", "SpaceSnifferCleaner.Cli")) {
+    foreach ($sub in @("bin\$Configuration", "obj\$Configuration")) {
+        $p = Join-Path $repoRoot "src\$projName\$sub"
+        if (Test-Path -LiteralPath $p) {
+            Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 Write-Host "`n[1/4] Publishing SpaceSnifferCleaner.App (WPF GUI)..." -ForegroundColor Yellow
 dotnet publish $appProj `
     -c $Configuration `
@@ -92,7 +102,7 @@ Get-ChildItem -Path $OutputDir -Filter "*.pdb" -Recurse -ErrorAction SilentlyCon
 
 Write-Host "`n[4/4] Writing PORTABLE_README.txt and verifying outputs..." -ForegroundColor Yellow
 $buildPropsPath = Join-Path $repoRoot "Directory.Build.props"
-$pkgVersion = "2.5.3"
+$pkgVersion = "2.5.4"
 if (Test-Path $buildPropsPath) {
     [xml]$propsXml = Get-Content -Path $buildPropsPath -Raw
     $verNode = @($propsXml.Project.PropertyGroup) | ForEach-Object { $_.Version } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1
@@ -125,9 +135,11 @@ SpaceMaster (SpaceSniffer Cleaner) v$pkgVersion（只读诊断候选版 / Read-O
 5. 点击顶部「只读自检」可运行 A01–A23 非破坏性自检并点击「导出 AI 验收包」生成脱敏 ZIP。
 6. 点击「导出客户版报告」保存脱敏摘要报告，分享前请人工复核路径与文件名。
 
-允许的本地写入位置：
-- 仅限用户显式指定的报告导出路径，以及模拟/只读审计日志目录 %LocalAppData%\SpaceSnifferCleaner\Logs\。
-- 不会改动任何被扫描的文件、系统服务、回收站或注册表。
+允许的本地写入位置（完整披露）：
+- 用户显式指定的报告 / AI 验收包导出路径；
+- 模拟/只读审计日志目录 %LocalAppData%\SpaceSnifferCleaner\Logs\；
+- 执行「只读自检」时，会在系统临时目录 %TEMP%\SpaceMasterSelfCheck_* 中创建隔离合成样本夹具并尝试在结束后清除（不会触碰任何真实用户文件；若清理失败仅影响临时区，不代表“进程零系统写入”）。
+- 不会改动任何被扫描的用户文件、系统服务、回收站或注册表。
 
 命令行只读示例（默认启用个人路径与受保护文件名脱敏）：
   SpaceSnifferCleaner.Cli.exe --scan --drive C --profile deep --dry-run --report C:\Users\Public\ss_dryrun.json --client-report C:\Users\Public\client.md
@@ -158,9 +170,11 @@ Steps:
 5. Click Read-Only Self-Check in the header to run A01-A23 checks and export a redacted AI acceptance ZIP.
 6. Export the redacted client report and review it before sharing externally.
 
-Allowed Local Writes:
-- Only user-specified report export files and dry-run/read-only audit logs under %LocalAppData%\SpaceSnifferCleaner\Logs\.
-- Never modifies scanned files, Windows services, Recycle Bin contents, or registry keys.
+Allowed Local Writes (Full Disclosure):
+- User-specified report and AI acceptance bundle export paths;
+- Dry-run/read-only audit logs under %LocalAppData%\SpaceSnifferCleaner\Logs\;
+- During Read-Only Self-Check, an isolated synthetic fixture folder under %TEMP%\SpaceMasterSelfCheck_* is created and cleaned up upon completion (does not touch scanned user files; do not equate this with OS-wide zero process writes).
+- Never modifies scanned user files, Windows services, Recycle Bin contents, or registry keys.
 
 CLI Read-Only Example (redacts user paths and protected basenames by default):
   SpaceSnifferCleaner.Cli.exe --scan --drive C --profile deep --dry-run --report C:\Users\Public\ss_dryrun.json --client-report C:\Users\Public\client.md
@@ -259,8 +273,15 @@ $gitCommit = try { (git -C $repoRoot rev-parse HEAD 2>$null).Trim() } catch { "u
 $gitDirty = try { (git -C $repoRoot status --short 2>$null) } catch { @() }
 $wtState = if ($gitDirty) { "dirty ($($gitDirty.Count) modified/untracked)" } else { "clean" }
 
-$srcInputFiles = Get-ChildItem -Path (Join-Path $repoRoot "src"), (Join-Path $repoRoot "tests"), (Join-Path $repoRoot "build") -Recurse -File |
-    Where-Object { $_.FullName -notmatch '\\(bin|obj|dist)\\' } | Sort-Object FullName
+$srcInputFiles = @(Get-ChildItem -Path (Join-Path $repoRoot "src"), (Join-Path $repoRoot "tests"), (Join-Path $repoRoot "build") -Recurse -File |
+    Where-Object { $_.FullName -notmatch '\\(bin|obj|dist)\\' })
+foreach ($rootExtra in @("Directory.Build.props", "SpaceSnifferCleaner.sln")) {
+    $rp = Join-Path $repoRoot $rootExtra
+    if (Test-Path -LiteralPath $rp) {
+        $srcInputFiles += Get-Item -LiteralPath $rp
+    }
+}
+$srcInputFiles = $srcInputFiles | Sort-Object FullName
 $srcHashLines = @()
 foreach ($sf in $srcInputFiles) {
     $relS = $sf.FullName.Substring($repoRoot.Length + 1).Replace('\', '/')

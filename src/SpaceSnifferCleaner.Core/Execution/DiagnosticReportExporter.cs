@@ -108,16 +108,8 @@ public static class DiagnosticReportExporter
                reason.Contains("个人", StringComparison.Ordinal);
     }
 
-    private static bool IsSystemInstallOrOsPath(string? path)
-    {
-        if (string.IsNullOrWhiteSpace(path))
-        {
-            return false;
-        }
-
-        string normalized = path.Replace("\\\\", "\\", StringComparison.Ordinal).Replace('/', '\\');
-        return SystemRootPathRegex.IsMatch(normalized);
-    }
+    private static bool IsSystemInstallOrOsPath(string? path) =>
+        DiagnosticPrivacySanitizer.IsSystemInstallOrOsPath(path);
 
     private static bool IsPersonalOrUserSensitivePath(string? path)
     {
@@ -163,14 +155,8 @@ public static class DiagnosticReportExporter
             return plain;
         }
 
-        // Custom / non-default personal path (e.g., D:\CustomerDocs\税务清单.xlsx)
-        int lastSep = Math.Max(path.LastIndexOf('\\'), path.LastIndexOf('/'));
-        if (lastSep >= 0 && lastSep + 1 < path.Length)
-        {
-            string root = path[..(lastSep + 1)];
-            return root + (isDirectory ? RedactedDirPlaceholder : RedactedFilePlaceholder);
-        }
-
+        // Custom / non-default personal path (including relative paths like CustomerDocs\税务清单.xlsx):
+        // never retain unredacted custom directory names.
         return isDirectory ? RedactedDirPlaceholder : RedactedFilePlaceholder;
     }
 
@@ -608,7 +594,7 @@ public static class DiagnosticReportExporter
     {
         ArgumentNullException.ThrowIfNull(scanReport);
         string resolvedToolVersion = string.IsNullOrWhiteSpace(toolVersion)
-            ? (typeof(DiagnosticReportExporter).Assembly.GetName().Version?.ToString(3) ?? "2.5.3")
+            ? (typeof(DiagnosticReportExporter).Assembly.GetName().Version?.ToString(3) ?? "2.5.4")
             : toolVersion;
 
         IReadOnlyList<string> extraRoots = redactPersonalInfo ? CollectExtraProtectedRoots(scanReport) : [];

@@ -42,6 +42,54 @@ public sealed class ReadOnlySelfCheckService
         public bool LaunchInteractive(string targetPath, string? filterExpression = null) => false;
     }
 
+    private sealed class MidFlightCancelProbe(CancellationTokenSource cts, int cancelAtCall) : IFileMetadataProvider
+    {
+        private readonly WindowsFileMetadataProvider _inner = new();
+        public int Calls { get; private set; }
+
+        public IEnumerable<string> EnumerateDirectories(string path) => _inner.EnumerateDirectories(path);
+        public IEnumerable<string> EnumerateFiles(string path) => _inner.EnumerateFiles(path);
+
+        public FileMetadataSnapshot? GetFileMetadata(string path, bool isDirectory)
+        {
+            if (++Calls == cancelAtCall)
+            {
+                cts.Cancel();
+            }
+            return _inner.GetFileMetadata(path, isDirectory);
+        }
+    }
+
+    private static int CountAccessDeniedRegions(VolumeInventorySummary? summary)
+    {
+        if (summary == null) return 0;
+        return summary.SkippedRegions.Count(sr =>
+            sr.Reason.Contains("Access", StringComparison.OrdinalIgnoreCase) ||
+            sr.Reason.Contains("Denied", StringComparison.OrdinalIgnoreCase) ||
+            sr.Reason.Contains("Unauthorized", StringComparison.OrdinalIgnoreCase) ||
+            sr.Reason.Contains("权限", StringComparison.Ordinal));
+    }
+
+    private static SelfCheckProfileScanMetrics ExtractProfileMetrics(string profileName, ScanReport report, long durationMs)
+    {
+        int? skipped = report.InventorySummary != null ? report.InventorySummary.SkippedRegions.Count : null;
+        int? denied = report.InventorySummary != null ? CountAccessDeniedRegions(report.InventorySummary) : null;
+        return new SelfCheckProfileScanMetrics(
+            Profile: profileName,
+            DurationMs: durationMs,
+            ScannedFileCount: report.InventorySummary?.TotalFilesEnumerated,
+            ScannedDirectoryCount: report.InventorySummary?.TotalDirectoriesEnumerated,
+            CandidateCount: report.CleanupCandidates.Count,
+            ExplainedUniqueAllocatedBytes: report.SpaceAccounting?.ExplainedUniqueAllocatedBytes,
+            CoveragePercent: report.SpaceAccounting?.CoveragePercent,
+            UnexplainedBytes: report.SpaceAccounting?.UnexplainedBytes,
+            SkippedRegionCount: skipped,
+            AccessDeniedCount: denied,
+            DuplicateGroupCount: report.DuplicateGroups.Count,
+            DeadFileCandidateCount: report.DeadFileCandidates.Count,
+            SpaceSnifferFallbackUsed: report.SpaceSnifferFallbackUsed);
+    }
+
     public static IReadOnlyList<ManualCheckItem> CreateDefaultManualChecklist() =>
     [
         new("M01", "启动与选盘", "双击免安装程序可正常启动，无需安装运行库；能清晰选择目标磁盘。"),
@@ -67,7 +115,7 @@ public sealed class ReadOnlySelfCheckService
         DateTime startedUtc = DateTime.UtcNow;
         var totalSw = Stopwatch.StartNew();
         string sessionId = $"sc-{DateTime.UtcNow:yyyyMMddHHmmss}-{Guid.NewGuid():N}"[..27];
-        string appVer = typeof(ReadOnlySelfCheckService).Assembly.GetName().Version?.ToString(3) ?? "2.5.3";
+        string appVer = typeof(ReadOnlySelfCheckService).Assembly.GetName().Version?.ToString(3) ?? "2.5.4";
         string baseDir = string.IsNullOrWhiteSpace(options.AppBaseDirectory) ? AppContext.BaseDirectory : options.AppBaseDirectory!;
         string driveRoot = string.IsNullOrWhiteSpace(options.TargetDriveRoot)
             ? Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\"
@@ -100,9 +148,13 @@ public sealed class ReadOnlySelfCheckService
                 $"{r.TestId} {r.Name} -> {r.Status}");
         }
 
-        void ReportProgress(int pct, string stage, string msg) =>
+        void ReportProgress(int pct, string stage, string msg)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
             progress?.Report((Math.Clamp(pct, 0, 100), stage, msg));
+        }
 
+        cancellationToken.ThrowIfCancellationRequested();
         LogEvent("Lifecycle", "Start", null, "INFO", $"Self-check started profile={options.Profile} synthetic={options.IsSyntheticFixture}");
 
         // Sample CPU & memory baseline
@@ -123,6 +175,14 @@ public sealed class ReadOnlySelfCheckService
         Dictionary<string, string>? manifestAssemblyHashes = null;
         string? manifestProductVersion = null;
         bool? manifestReadOnlyFlag = null;
+        bool manifestExists = !string.IsNullOrWhiteSpace(manifestPath) && File.Exists(manifestPath);
+        bool manifestMetadataComplete = false;
+        bool manifestMetadataMatched = false;
+        bool manifestHasDuplicateConflict = false;
+        bool manifestHasInvalidField = false;
+        bool manifestParseFailed = false;
+        int manifestFilesCount = 0;
+        var manifestConflicts = new List<string>();
 
         // A01: App version and package manifest consistency
         ReportProgress(5, "A01", "正在核对应用版本与发布清单...");
@@ -130,56 +190,314 @@ public sealed class ReadOnlySelfCheckService
         DateTime ts = DateTime.UtcNow;
         try
         {
-            if (!string.IsNullOrWhiteSpace(manifestPath) && File.Exists(manifestPath))
+            if (manifestExists)
             {
-                using JsonDocument mDoc = JsonDocument.Parse(File.ReadAllText(manifestPath));
+                using JsonDocument mDoc = JsonDocument.Parse(File.ReadAllText(manifestPath!));
                 JsonElement mRoot = mDoc.RootElement;
-                manifestProductVersion = mRoot.TryGetProperty("ProductVersion", out var pv) ? pv.GetString() : null;
-                if (mRoot.TryGetProperty("ReadOnlyDiagnosticBuild", out var roProp) &&
-                    roProp.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                if (mRoot.ValueKind != JsonValueKind.Object)
                 {
-                    manifestReadOnlyFlag = roProp.GetBoolean();
+                    throw new JsonException("Manifest root must be a JSON object.");
+                }
+
+                // Enumerate ALL properties in order so duplicate/contradictory JSON keys are ALWAYS caught (never rely on TryGetProperty's last-wins behavior!)
+                var seenRootKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var keyAssemblyElements = new List<JsonElement>();
+                var filesElements = new List<JsonElement>();
+
+                foreach (JsonProperty prop in mRoot.EnumerateObject())
+                {
+                    string propName = prop.Name;
+                    bool isDuplicateKey = !seenRootKeys.Add(propName);
+
+                    if (propName.Equals("ProductVersion", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (isDuplicateKey)
+                        {
+                            manifestHasDuplicateConflict = true;
+                            manifestConflicts.Add("duplicate:ProductVersion");
+                        }
+                        if (prop.Value.ValueKind == JsonValueKind.String)
+                        {
+                            string? rawVer = prop.Value.GetString();
+                            if (!string.IsNullOrWhiteSpace(rawVer))
+                            {
+                                string trimmedVer = rawVer.Trim();
+                                if (manifestProductVersion != null && !string.Equals(manifestProductVersion, trimmedVer, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    manifestHasDuplicateConflict = true;
+                                    manifestConflicts.Add("conflict:ProductVersion");
+                                }
+                                manifestProductVersion = trimmedVer;
+                            }
+                            else
+                            {
+                                manifestHasInvalidField = true;
+                                manifestConflicts.Add("empty:ProductVersion");
+                            }
+                        }
+                        else
+                        {
+                            manifestHasInvalidField = true;
+                            manifestConflicts.Add("invalid_type:ProductVersion");
+                        }
+                    }
+                    else if (propName.Equals("ReadOnlyDiagnosticBuild", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (isDuplicateKey)
+                        {
+                            manifestHasDuplicateConflict = true;
+                            manifestConflicts.Add("duplicate:ReadOnlyDiagnosticBuild");
+                        }
+                        if (prop.Value.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                        {
+                            bool flagVal = prop.Value.GetBoolean();
+                            if (manifestReadOnlyFlag.HasValue && manifestReadOnlyFlag.Value != flagVal)
+                            {
+                                manifestHasDuplicateConflict = true;
+                                manifestConflicts.Add("conflict:ReadOnlyDiagnosticBuild");
+                            }
+                            manifestReadOnlyFlag = flagVal;
+                        }
+                        else
+                        {
+                            manifestHasInvalidField = true;
+                            manifestConflicts.Add("invalid_type:ReadOnlyDiagnosticBuild");
+                        }
+                    }
+                    else if (propName.Equals("KeyAssemblies", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (isDuplicateKey)
+                        {
+                            manifestHasDuplicateConflict = true;
+                            manifestConflicts.Add("duplicate:KeyAssemblies");
+                        }
+                        if (prop.Value.ValueKind == JsonValueKind.Array)
+                        {
+                            keyAssemblyElements.Add(prop.Value);
+                        }
+                        else
+                        {
+                            manifestHasInvalidField = true;
+                            manifestConflicts.Add("invalid_type:KeyAssemblies");
+                        }
+                    }
+                    else if (propName.Equals("Files", StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (isDuplicateKey)
+                        {
+                            manifestHasDuplicateConflict = true;
+                            manifestConflicts.Add("duplicate:Files");
+                        }
+                        if (prop.Value.ValueKind == JsonValueKind.Array)
+                        {
+                            filesElements.Add(prop.Value);
+                        }
+                        else
+                        {
+                            manifestHasInvalidField = true;
+                            manifestConflicts.Add("invalid_type:Files");
+                        }
+                    }
+                    else if (isDuplicateKey)
+                    {
+                        manifestHasDuplicateConflict = true;
+                        manifestConflicts.Add($"duplicate:{propName}");
+                    }
                 }
 
                 manifestAssemblyHashes = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-                if (mRoot.TryGetProperty("KeyAssemblies", out var ka) && ka.ValueKind == JsonValueKind.Array)
+                var seenKeyAssemblyNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var seenFilesRelativePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+                void RecordManifestHash(string? key, string? sha, string sourceTag)
+                {
+                    if (string.IsNullOrWhiteSpace(key) || string.IsNullOrWhiteSpace(sha)) return;
+                    string k = key.Trim();
+                    string s = sha.Trim();
+                    if (manifestAssemblyHashes.TryGetValue(k, out string? existing))
+                    {
+                        if (!string.Equals(existing, s, StringComparison.OrdinalIgnoreCase))
+                        {
+                            manifestHasDuplicateConflict = true;
+                            manifestConflicts.Add($"hash_conflict:{sourceTag}:{k}");
+                        }
+                    }
+                    else
+                    {
+                        manifestAssemblyHashes[k] = s;
+                    }
+                }
+
+                bool TryReadUniqueStringProperty(JsonElement obj, string targetProp, out string? value)
+                {
+                    value = null;
+                    int seen = 0;
+                    foreach (JsonProperty p in obj.EnumerateObject())
+                    {
+                        if (!p.Name.Equals(targetProp, StringComparison.OrdinalIgnoreCase)) continue;
+                        seen++;
+                        if (seen > 1)
+                        {
+                            manifestHasDuplicateConflict = true;
+                            manifestConflicts.Add($"duplicate_item_prop:{targetProp}");
+                        }
+                        if (p.Value.ValueKind != JsonValueKind.String)
+                        {
+                            manifestHasInvalidField = true;
+                            manifestConflicts.Add($"invalid_item_type:{targetProp}");
+                            return false;
+                        }
+                        string? s = p.Value.GetString();
+                        if (value != null && !string.Equals(value, s, StringComparison.OrdinalIgnoreCase))
+                        {
+                            manifestHasDuplicateConflict = true;
+                            manifestConflicts.Add($"conflict_item_prop:{targetProp}");
+                        }
+                        value = s;
+                    }
+                    return seen > 0;
+                }
+
+                static bool IsValidSha256Hex(string? value)
+                {
+                    if (string.IsNullOrWhiteSpace(value)) return false;
+                    string t = value.Trim();
+                    if (t.Length != 64) return false;
+                    for (int k = 0; k < 64; k++)
+                    {
+                        char c = t[k];
+                        bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+                        if (!hex) return false;
+                    }
+                    return true;
+                }
+
+                foreach (JsonElement ka in keyAssemblyElements)
                 {
                     foreach (JsonElement item in ka.EnumerateArray())
                     {
-                        string? name = item.TryGetProperty("Name", out var n) ? n.GetString() : null;
-                        string? sha = item.TryGetProperty("Sha256", out var s) ? s.GetString() : null;
-                        if (!string.IsNullOrWhiteSpace(name) && !string.IsNullOrWhiteSpace(sha))
+                        if (item.ValueKind != JsonValueKind.Object)
                         {
-                            manifestAssemblyHashes[name] = sha;
+                            manifestHasInvalidField = true;
+                            manifestConflicts.Add("invalid_item:KeyAssemblies");
+                            continue;
                         }
-                    }
-                }
-                else if (mRoot.TryGetProperty("Files", out var files) && files.ValueKind == JsonValueKind.Array)
-                {
-                    foreach (JsonElement f in files.EnumerateArray())
-                    {
-                        string? rel = f.TryGetProperty("RelativePath", out var rp) ? rp.GetString() : null;
-                        string? sha = f.TryGetProperty("Sha256", out var s) ? s.GetString() : null;
-                        if (!string.IsNullOrWhiteSpace(rel) && !string.IsNullOrWhiteSpace(sha) &&
-                            rel.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) &&
-                            !rel.Contains('\\') && !rel.Contains('/'))
+                        TryReadUniqueStringProperty(item, "Name", out string? name);
+                        TryReadUniqueStringProperty(item, "RelativePath", out string? kaRel);
+                        bool hasSha = TryReadUniqueStringProperty(item, "Sha256", out string? sha);
+                        if (string.IsNullOrWhiteSpace(name) && string.IsNullOrWhiteSpace(kaRel))
                         {
-                            manifestAssemblyHashes[rel] = sha;
+                            manifestHasInvalidField = true;
+                            manifestConflicts.Add("missing_name:KeyAssemblies");
+                            continue;
+                        }
+                        if (!hasSha || !IsValidSha256Hex(sha))
+                        {
+                            manifestHasInvalidField = true;
+                            manifestConflicts.Add($"invalid_sha256:KeyAssemblies:{(name ?? kaRel)?.Trim()}");
+                            continue;
+                        }
+                        if (!string.IsNullOrWhiteSpace(name))
+                        {
+                            if (!seenKeyAssemblyNames.Add(name.Trim()))
+                            {
+                                manifestHasDuplicateConflict = true;
+                                manifestConflicts.Add($"duplicate_key_assembly:{name.Trim()}");
+                            }
+                        }
+                        RecordManifestHash(name, sha, "KeyAssemblies");
+                        if (!string.IsNullOrWhiteSpace(kaRel))
+                        {
+                            string normRel = kaRel.Trim().Replace('\\', '/');
+                            RecordManifestHash(normRel, sha, "KeyAssembliesRel");
                         }
                     }
                 }
 
-                bool verOk = string.IsNullOrWhiteSpace(manifestProductVersion) ||
+                foreach (JsonElement files in filesElements)
+                {
+                    foreach (JsonElement f in files.EnumerateArray())
+                    {
+                        manifestFilesCount++;
+                        if (f.ValueKind != JsonValueKind.Object)
+                        {
+                            manifestHasInvalidField = true;
+                            manifestConflicts.Add("invalid_item:Files");
+                            continue;
+                        }
+                        TryReadUniqueStringProperty(f, "RelativePath", out string? rel);
+                        bool hasSha = TryReadUniqueStringProperty(f, "Sha256", out string? sha);
+                        if (string.IsNullOrWhiteSpace(rel))
+                        {
+                            manifestHasInvalidField = true;
+                            manifestConflicts.Add("missing_relative_path:Files");
+                            continue;
+                        }
+                        string normRel = rel.Trim().Replace('\\', '/');
+                        if (!seenFilesRelativePaths.Add(normRel))
+                        {
+                            manifestHasDuplicateConflict = true;
+                            manifestConflicts.Add($"duplicate_file:{normRel}");
+                        }
+                        if (!hasSha || !IsValidSha256Hex(sha))
+                        {
+                            manifestHasInvalidField = true;
+                            manifestConflicts.Add($"invalid_sha256:Files:{normRel}");
+                            continue;
+                        }
+                        if (manifestAssemblyHashes.ContainsKey(normRel) ||
+                            (normRel.EndsWith(".dll", StringComparison.OrdinalIgnoreCase) && !normRel.Contains('/')))
+                        {
+                            RecordManifestHash(normRel, sha, "Files");
+                        }
+                    }
+                }
+
+                manifestMetadataComplete = !string.IsNullOrWhiteSpace(manifestProductVersion) && manifestReadOnlyFlag.HasValue;
+                bool verOk = !string.IsNullOrWhiteSpace(manifestProductVersion) &&
                              string.Equals(manifestProductVersion, appVer, StringComparison.OrdinalIgnoreCase);
-                bool roOk = !manifestReadOnlyFlag.HasValue || manifestReadOnlyFlag.Value == ProductBuildPolicy.IsReadOnlyDiagnosticBuild;
-                manifestStatus = (verOk && roOk) ? "VERIFIED_MATCH" : "MISMATCH";
+                bool roOk = manifestReadOnlyFlag.HasValue &&
+                            manifestReadOnlyFlag.Value == ProductBuildPolicy.IsReadOnlyDiagnosticBuild;
+                manifestMetadataMatched = manifestMetadataComplete && verOk && roOk && !manifestHasDuplicateConflict && !manifestHasInvalidField;
+
+                manifestStatus = manifestHasDuplicateConflict
+                    ? "MANIFEST_DUPLICATE_CONFLICT"
+                    : manifestHasInvalidField
+                        ? "MANIFEST_INVALID_METADATA"
+                        : !manifestMetadataComplete
+                            ? "INCOMPLETE_MANIFEST"
+                            : manifestMetadataMatched
+                                ? "METADATA_MATCHED_PENDING_ASSEMBLIES"
+                                : "METADATA_MISMATCH";
+
+                string? a01ErrCode = manifestHasDuplicateConflict
+                    ? "MANIFEST_DUPLICATE_CONFLICT"
+                    : manifestHasInvalidField
+                        ? "MANIFEST_INVALID_METADATA"
+                        : !manifestMetadataComplete
+                            ? "MANIFEST_INCOMPLETE_METADATA"
+                            : !manifestMetadataMatched
+                                ? "MANIFEST_METADATA_MISMATCH"
+                                : null;
+
+                if (manifestHasDuplicateConflict || manifestHasInvalidField)
+                {
+                    LogError("A01", a01ErrCode!, "清单字段冲突或结构异常", true,
+                        $"manifest.json 检测到重复/冲突或非法字段：{string.Join(", ", manifestConflicts.Distinct().Take(10))}");
+                }
+
+                string conflictSummary = manifestConflicts.Count > 0
+                    ? $"，冲突明细={string.Join(";", manifestConflicts.Distinct().Take(6))}"
+                    : string.Empty;
+
                 AddResult(new SelfCheckTestResult("A01", "应用版本与发布包一致性",
-                    verOk && roOk ? SelfCheckItemStatus.PASS : SelfCheckItemStatus.FAIL,
-                    $"版本={appVer}，ReadOnly={ProductBuildPolicy.IsReadOnlyDiagnosticBuild}",
-                    $"清单版本={manifestProductVersion ?? "未知"}，清单 ReadOnly={manifestReadOnlyFlag?.ToString() ?? "未知"}",
-                    ts, sw.ElapsedMilliseconds, [$"manifestStatus={manifestStatus}"],
-                    verOk && roOk ? null : "MANIFEST_METADATA_MISMATCH",
-                    verOk && roOk ? SelfCheckSeverity.INFO : SelfCheckSeverity.ERROR));
+                    manifestMetadataMatched ? SelfCheckItemStatus.PASS : SelfCheckItemStatus.FAIL,
+                    $"manifest.json 包含唯一且完整元数据：版本={appVer}，ReadOnly={ProductBuildPolicy.IsReadOnlyDiagnosticBuild}，无重复/冲突/非法字段",
+                    $"清单版本={manifestProductVersion ?? "缺失"}，清单 ReadOnly={manifestReadOnlyFlag?.ToString() ?? "缺失"}，重复冲突={manifestHasDuplicateConflict}，非法字段={manifestHasInvalidField}，Files项数={manifestFilesCount}{conflictSummary}",
+                    ts, sw.ElapsedMilliseconds,
+                    [$"scope=metadata", $"metadataComplete={manifestMetadataComplete}", $"manifestFilesCount={manifestFilesCount}", $"duplicateConflict={manifestHasDuplicateConflict}", $"invalidField={manifestHasInvalidField}"],
+                    a01ErrCode,
+                    manifestMetadataMatched ? SelfCheckSeverity.INFO : SelfCheckSeverity.ERROR));
             }
             else
             {
@@ -191,8 +509,13 @@ public sealed class ReadOnlySelfCheckService
                     "MANIFEST_NOT_FOUND", SelfCheckSeverity.WARNING));
             }
         }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
         catch (Exception ex)
         {
+            manifestParseFailed = true;
             manifestStatus = "PARSE_ERROR";
             LogError("A01", "MANIFEST_PARSE_ERROR", "清单解析失败", true, ex.Message);
             AddResult(new SelfCheckTestResult("A01", "应用版本与发布包一致性", SelfCheckItemStatus.FAIL,
@@ -204,6 +527,10 @@ public sealed class ReadOnlySelfCheckService
         ReportProgress(10, "A02", "正在校验已加载程序集与只读策略...");
         sw.Restart(); ts = DateTime.UtcNow;
         bool anyAsmMismatch = false;
+        bool coreAssemblyFoundInManifest = false;
+        bool coreAssemblyMatched = false;
+        int matchedLoadedCount = 0;
+
         foreach (Assembly asm in new[] { typeof(CleanupExecutor).Assembly, Assembly.GetEntryAssembly() }
             .Where(a => a != null)
             .Distinct()!)
@@ -216,23 +543,81 @@ public sealed class ReadOnlySelfCheckService
             bool? matches = null;
             if (manifestAssemblyHashes != null && manifestAssemblyHashes.TryGetValue(fileName, out string? expectedSha))
             {
-                matches = string.Equals(sha, expectedSha, StringComparison.OrdinalIgnoreCase);
-                if (!matches.Value) anyAsmMismatch = true;
+                matches = !string.Equals(sha, "UNKNOWN", StringComparison.Ordinal) &&
+                          string.Equals(sha, expectedSha, StringComparison.OrdinalIgnoreCase);
+                if (matches.Value) matchedLoadedCount++;
+                else anyAsmMismatch = true;
+
+                if (string.Equals(fileName, "SpaceSnifferCleaner.Core.dll", StringComparison.OrdinalIgnoreCase))
+                {
+                    coreAssemblyFoundInManifest = true;
+                    coreAssemblyMatched = matches.Value;
+                }
             }
             loadedAssemblies.Add(new LoadedAssemblyFingerprint(fileName, ver, sha, matches));
         }
-        if (manifestStatus == "VERIFIED_MATCH" && anyAsmMismatch)
+
+        SelfCheckItemStatus a02Status;
+        string? a02ErrCode = null;
+        if (!manifestExists)
+        {
+            a02Status = SelfCheckItemStatus.PASS;
+        }
+        else if (manifestParseFailed)
+        {
+            a02Status = SelfCheckItemStatus.FAIL;
+            a02ErrCode = "MANIFEST_PARSE_ERROR";
+        }
+        else if (manifestHasDuplicateConflict)
+        {
+            manifestStatus = "MANIFEST_DUPLICATE_CONFLICT";
+            a02Status = SelfCheckItemStatus.FAIL;
+            a02ErrCode = "MANIFEST_DUPLICATE_CONFLICT";
+        }
+        else if (manifestHasInvalidField)
+        {
+            manifestStatus = "MANIFEST_INVALID_METADATA";
+            a02Status = SelfCheckItemStatus.FAIL;
+            a02ErrCode = "MANIFEST_INVALID_METADATA";
+        }
+        else if (anyAsmMismatch)
         {
             manifestStatus = "ASSEMBLY_HASH_MISMATCH";
+            a02Status = SelfCheckItemStatus.FAIL;
+            a02ErrCode = "ASSEMBLY_HASH_MISMATCH";
         }
+        else if (!coreAssemblyFoundInManifest || !coreAssemblyMatched)
+        {
+            manifestStatus = "CORE_ASSEMBLY_MISSING_FROM_MANIFEST";
+            a02Status = SelfCheckItemStatus.FAIL;
+            a02ErrCode = "MANIFEST_CORE_HASH_MISSING";
+        }
+        else if (manifestMetadataMatched)
+        {
+            manifestStatus = "VERIFIED_MATCH";
+            a02Status = SelfCheckItemStatus.PASS;
+        }
+        else
+        {
+            // Keep metadata failure status (INCOMPLETE_MANIFEST / METADATA_MISMATCH)
+            a02Status = SelfCheckItemStatus.PASS;
+        }
+
+        string scopeDesc = !manifestExists
+            ? "no_manifest"
+            : (manifestFilesCount > 0 ? $"key_assemblies+files_list({manifestFilesCount})" : "key_assemblies_only");
+
         AddResult(new SelfCheckTestResult("A02", "实际程序集加载及只读策略状态",
-            anyAsmMismatch ? SelfCheckItemStatus.FAIL : SelfCheckItemStatus.PASS,
-            "加载程序集指纹与清单一致（若存在清单），只读策略标识明确",
-            $"已加载 {loadedAssemblies.Count} 个主程序集，IsReadOnlyDiagnosticBuild={ProductBuildPolicy.IsReadOnlyDiagnosticBuild}，哈希失配={anyAsmMismatch}",
+            a02Status,
+            "存在清单时必须核验 SpaceSnifferCleaner.Core.dll 且全部已匹配加载程序集哈希一致，只读策略标识明确",
+            $"已加载 {loadedAssemblies.Count} 个主程序集，清单核验范围={scopeDesc}，Core已匹配={coreAssemblyMatched}，匹配数={matchedLoadedCount}，IsReadOnlyDiagnosticBuild={ProductBuildPolicy.IsReadOnlyDiagnosticBuild}，哈希失配={anyAsmMismatch}",
             ts, sw.ElapsedMilliseconds,
-            loadedAssemblies.Select(a => $"{a.Name} v{a.Version} sha256={a.Sha256[..Math.Min(12, a.Sha256.Length)]} match={a.MatchesManifest?.ToString() ?? "N/A"}").ToArray(),
-            anyAsmMismatch ? "ASSEMBLY_HASH_MISMATCH" : null,
-            anyAsmMismatch ? SelfCheckSeverity.ERROR : SelfCheckSeverity.INFO));
+            loadedAssemblies.Select(a => $"{a.Name} v{a.Version} sha256={a.Sha256[..Math.Min(12, a.Sha256.Length)]} match={a.MatchesManifest?.ToString() ?? "N/A"}")
+                .Append($"scope={scopeDesc}")
+                .Append($"manifestStatus={manifestStatus}")
+                .ToArray(),
+            a02ErrCode,
+            a02Status == SelfCheckItemStatus.FAIL ? SelfCheckSeverity.ERROR : SelfCheckSeverity.INFO));
 
         // A03: Config reading & default parameter validity
         ReportProgress(14, "A03", "正在检查默认参数与规则配置...");
@@ -268,22 +653,30 @@ public sealed class ReadOnlySelfCheckService
                 logWritable && tmpWritable ? null : "LOG_DIR_UNWRITABLE",
                 logWritable && tmpWritable ? SelfCheckSeverity.INFO : SelfCheckSeverity.WARNING));
 
-            // A05: Drive enumeration & target selection state
+            // A05: Drive enumeration & target selection state (NEVER borrow another ready volume!)
             ReportProgress(22, "A05", "正在枚举本地磁盘状态...");
             sw.Restart(); ts = DateTime.UtcNow;
             DriveInfo[] readyDrives = DriveInfo.GetDrives()
                 .Where(d => d.DriveType is DriveType.Fixed or DriveType.Removable && d.IsReady)
                 .ToArray();
-            DriveInfo? selectedDriveInfo = readyDrives.FirstOrDefault(d =>
-                string.Equals(ProtectedPathCatalog.CanonicalizePath(d.RootDirectory.FullName), driveRoot, StringComparison.OrdinalIgnoreCase))
-                ?? readyDrives.FirstOrDefault();
+            string? targetVolumeRoot = Path.GetPathRoot(driveRoot);
+            string normTargetVolumeRoot = !string.IsNullOrWhiteSpace(targetVolumeRoot)
+                ? ProtectedPathCatalog.CanonicalizePath(targetVolumeRoot)
+                : string.Empty;
+            DriveInfo? selectedDriveInfo = !string.IsNullOrWhiteSpace(normTargetVolumeRoot)
+                ? readyDrives.FirstOrDefault(d =>
+                    string.Equals(ProtectedPathCatalog.CanonicalizePath(d.RootDirectory.FullName), normTargetVolumeRoot, StringComparison.OrdinalIgnoreCase))
+                : null;
+            bool targetDriveAvailable = selectedDriveInfo != null && Directory.Exists(driveRoot);
+
             string? fsType = null;
             long? driveTotal = null;
             long? driveFree = null;
-            string driveRole = "Unknown";
-            bool isSysDrive = string.Equals(driveRoot, ProtectedPathCatalog.GetDriveRoot(Environment.GetFolderPath(Environment.SpecialFolder.Windows)), StringComparison.OrdinalIgnoreCase);
-            if (selectedDriveInfo != null)
+            string driveRole = "Unavailable";
+            bool isSysDrive = false;
+            if (targetDriveAvailable && selectedDriveInfo != null)
             {
+                isSysDrive = string.Equals(normTargetVolumeRoot, ProtectedPathCatalog.GetDriveRoot(Environment.GetFolderPath(Environment.SpecialFolder.Windows)), StringComparison.OrdinalIgnoreCase);
                 try
                 {
                     fsType = selectedDriveInfo.DriveFormat;
@@ -291,13 +684,32 @@ public sealed class ReadOnlySelfCheckService
                     driveFree = selectedDriveInfo.AvailableFreeSpace;
                     driveRole = isSysDrive ? "SystemDrive" : (selectedDriveInfo.DriveType == DriveType.Removable ? "RemovableDrive" : "DataDrive");
                 }
-                catch { }
+                catch
+                {
+                    targetDriveAvailable = false;
+                    fsType = null;
+                    driveTotal = null;
+                    driveFree = null;
+                    driveRole = "Unavailable";
+                    isSysDrive = false;
+                }
             }
+
+            if (!targetDriveAvailable)
+            {
+                LogError("A05", "TARGET_DRIVE_UNAVAILABLE", "目标盘符不可用", true, "指定的目标盘符不存在或未就绪，已阻止借用其他卷容量或扫描其他盘。");
+            }
+
             AddResult(new SelfCheckTestResult("A05", "磁盘枚举与选盘状态",
-                readyDrives.Length > 0 ? SelfCheckItemStatus.PASS : SelfCheckItemStatus.FAIL,
-                "至少识别 1 个就绪本地磁盘且目标盘信息可读",
-                $"识别就绪盘 {readyDrives.Length} 个，目标角色={driveRole}，文件系统={fsType ?? "UNKNOWN"}",
-                ts, sw.ElapsedMilliseconds, [$"readyDriveCount={readyDrives.Length}", $"driveRole={driveRole}"]));
+                targetDriveAvailable ? SelfCheckItemStatus.PASS : SelfCheckItemStatus.FAIL,
+                "至少识别 1 个就绪本地磁盘且指定目标盘存在并可读（不借用其他卷）",
+                targetDriveAvailable
+                    ? $"识别就绪盘 {readyDrives.Length} 个，目标角色={driveRole}，文件系统={fsType ?? "UNKNOWN"}"
+                    : $"识别就绪盘 {readyDrives.Length} 个，但指定目标盘不存在或未就绪（未借用其他卷容量，角色=Unavailable）",
+                ts, sw.ElapsedMilliseconds,
+                [$"readyDriveCount={readyDrives.Length}", $"targetAvailable={targetDriveAvailable}", $"driveRole={driveRole}"],
+                targetDriveAvailable ? null : "TARGET_DRIVE_UNAVAILABLE",
+                targetDriveAvailable ? SelfCheckSeverity.INFO : SelfCheckSeverity.ERROR));
 
             // A06: Scan engine initialization & SpaceSniffer locator check
             ReportProgress(26, "A06", "正在初始化扫描协调器...");
@@ -344,7 +756,8 @@ public sealed class ReadOnlySelfCheckService
                 IncludeDism: false,
                 VolumeId: "synth-vol-01");
 
-            // A07 / A08 / A09: Scan profiles (honestly NOT_RUN when skipped under Basic!)
+            // A07 / A08 / A09: Scan profiles (honestly NOT_RUN when skipped, BLOCKED if target missing, per-profile metrics retained!)
+            var profileScans = new List<SelfCheckProfileScanMetrics>();
             long? scanDurationMs = null;
             long? scannedFiles = null;
             long? scannedDirs = null;
@@ -353,6 +766,7 @@ public sealed class ReadOnlySelfCheckService
             double? coveragePct = null;
             long? unexplainedBytes = null;
             int? skippedRegions = null;
+            int? accessDeniedCount = null;
             int? dupGroups = null;
             int? deadFiles = null;
             bool? ssFallbackUsed = null;
@@ -361,11 +775,32 @@ public sealed class ReadOnlySelfCheckService
             bool scanExecuted = false;
             string profileExecuted = "None";
 
+            void ApplyLatestProfileMetrics(SelfCheckProfileScanMetrics pm)
+            {
+                profileScans.Add(pm);
+                scanExecuted = true;
+                profileExecuted = profileScans.Count == 1
+                    ? pm.Profile
+                    : string.Join("+", profileScans.Select(x => x.Profile));
+                scanDurationMs = pm.DurationMs;
+                scannedFiles = pm.ScannedFileCount;
+                scannedDirs = pm.ScannedDirectoryCount;
+                totalCandidates = pm.CandidateCount;
+                explainedBytes = pm.ExplainedUniqueAllocatedBytes;
+                coveragePct = pm.CoveragePercent;
+                unexplainedBytes = pm.UnexplainedBytes;
+                skippedRegions = pm.SkippedRegionCount;
+                accessDeniedCount = pm.AccessDeniedCount;
+                dupGroups = pm.DuplicateGroupCount;
+                deadFiles = pm.DeadFileCandidateCount;
+                ssFallbackUsed = pm.SpaceSnifferFallbackUsed;
+            }
+
             bool runQuick = options.Profile is SelfCheckProfile.StandardReadOnly or SelfCheckProfile.DeepPerformance;
             bool runDeep = options.IncludeDeepScan || options.Profile == SelfCheckProfile.DeepPerformance;
             bool runExhaustive = options.IncludeExhaustiveScan;
 
-            if (runQuick)
+            if (runQuick && targetDriveAvailable)
             {
                 ReportProgress(34, "A07", "正在执行只读快速扫描...");
                 sw.Restart(); ts = DateTime.UtcNow;
@@ -376,25 +811,21 @@ public sealed class ReadOnlySelfCheckService
                 if (options.IsSyntheticFixture) qEnv = fxEnv with { Profile = ScanProfile.CreateQuick() };
                 ScanReport qReport = await coordinator.ScanAsync(qEnv, cancellationToken: cancellationToken).ConfigureAwait(false);
                 sw.Stop();
-                scanExecuted = true;
-                profileExecuted = "Quick";
-                scanDurationMs = sw.ElapsedMilliseconds;
+                SelfCheckProfileScanMetrics qm = ExtractProfileMetrics("Quick", qReport, sw.ElapsedMilliseconds);
+                ApplyLatestProfileMetrics(qm);
                 stageTimings.Add(new StageTimingRecord("QuickScan", sw.ElapsedMilliseconds, "PASS"));
-                scannedFiles = qReport.InventorySummary?.TotalFilesEnumerated;
-                scannedDirs = qReport.InventorySummary?.TotalDirectoriesEnumerated;
-                totalCandidates = qReport.CleanupCandidates.Count;
-                explainedBytes = qReport.SpaceAccounting?.ExplainedUniqueAllocatedBytes;
-                coveragePct = qReport.SpaceAccounting?.CoveragePercent;
-                unexplainedBytes = qReport.SpaceAccounting?.UnexplainedBytes;
-                skippedRegions = qReport.InventorySummary?.SkippedRegions.Count ?? 0;
-                dupGroups = qReport.DuplicateGroups.Count;
-                deadFiles = qReport.DeadFileCandidates.Count;
-                ssFallbackUsed = qReport.SpaceSnifferFallbackUsed;
 
                 AddResult(new SelfCheckTestResult("A07", "快速扫描主流程",
                     SelfCheckItemStatus.PASS, "完成只读快速扫描且不修改目标文件",
-                    $"耗时 {sw.ElapsedMilliseconds} ms，候选 {qReport.CleanupCandidates.Count} 项，跳过区域 {skippedRegions}",
-                    ts, sw.ElapsedMilliseconds, [$"files={scannedFiles?.ToString() ?? "UNKNOWN"}", $"candidates={totalCandidates}"]));
+                    $"耗时 {sw.ElapsedMilliseconds} ms，候选 {qm.CandidateCount} 项，跳过区域 {qm.SkippedRegionCount?.ToString(CultureInfo.InvariantCulture) ?? "未知"}",
+                    ts, sw.ElapsedMilliseconds, [$"files={qm.ScannedFileCount?.ToString() ?? "UNKNOWN"}", $"candidates={qm.CandidateCount}"]));
+            }
+            else if (runQuick && !targetDriveAvailable)
+            {
+                AddResult(new SelfCheckTestResult("A07", "快速扫描主流程",
+                    SelfCheckItemStatus.BLOCKED, "在目标盘就绪时执行只读快速扫描",
+                    "目标盘不可用，已阻断快速扫描（未借用其他磁盘）",
+                    DateTime.UtcNow, 0, [], "TARGET_DRIVE_UNAVAILABLE", SelfCheckSeverity.ERROR));
             }
             else
             {
@@ -404,7 +835,7 @@ public sealed class ReadOnlySelfCheckService
                     DateTime.UtcNow, 0, []));
             }
 
-            if (runDeep)
+            if (runDeep && targetDriveAvailable)
             {
                 ReportProgress(44, "A08", "正在执行只读深度扫描...");
                 sw.Restart(); ts = DateTime.UtcNow;
@@ -416,24 +847,13 @@ public sealed class ReadOnlySelfCheckService
                         with { Profile = ScanProfile.CreateDeep() };
                 ScanReport dReport = await coordinator.ScanAsync(dEnv, cancellationToken: cancellationToken).ConfigureAwait(false);
                 sw.Stop();
-                scanExecuted = true;
-                profileExecuted = "Deep";
-                scanDurationMs = sw.ElapsedMilliseconds;
+                SelfCheckProfileScanMetrics dm = ExtractProfileMetrics("Deep", dReport, sw.ElapsedMilliseconds);
+                ApplyLatestProfileMetrics(dm);
                 stageTimings.Add(new StageTimingRecord("DeepScan", sw.ElapsedMilliseconds, "PASS"));
-                scannedFiles = dReport.InventorySummary?.TotalFilesEnumerated ?? scannedFiles;
-                scannedDirs = dReport.InventorySummary?.TotalDirectoriesEnumerated ?? scannedDirs;
-                totalCandidates = dReport.CleanupCandidates.Count;
-                explainedBytes = dReport.SpaceAccounting?.ExplainedUniqueAllocatedBytes;
-                coveragePct = dReport.SpaceAccounting?.CoveragePercent;
-                unexplainedBytes = dReport.SpaceAccounting?.UnexplainedBytes;
-                skippedRegions = dReport.InventorySummary?.SkippedRegions.Count ?? 0;
-                dupGroups = dReport.DuplicateGroups.Count;
-                deadFiles = dReport.DeadFileCandidates.Count;
-                ssFallbackUsed = dReport.SpaceSnifferFallbackUsed;
                 AddResult(new SelfCheckTestResult("A08", "深度扫描主流程",
                     SelfCheckItemStatus.PASS, "完成只读深度分析",
-                    $"耗时 {sw.ElapsedMilliseconds} ms，候选 {totalCandidates} 项，重复组 {dupGroups}，旧文件 {deadFiles}",
-                    ts, sw.ElapsedMilliseconds, [$"coveragePct={coveragePct?.ToString("F1", CultureInfo.InvariantCulture) ?? "UNKNOWN"}"]));
+                    $"耗时 {sw.ElapsedMilliseconds} ms，候选 {dm.CandidateCount} 项，重复组 {dm.DuplicateGroupCount}，旧文件 {dm.DeadFileCandidateCount}",
+                    ts, sw.ElapsedMilliseconds, [$"coveragePct={dm.CoveragePercent?.ToString("F1", CultureInfo.InvariantCulture) ?? "UNKNOWN"}"]));
 
                 if (options.Profile == SelfCheckProfile.DeepPerformance)
                 {
@@ -443,6 +863,13 @@ public sealed class ReadOnlySelfCheckService
                     LogEvent("Perf", "RepeatScan", "A21", "INFO", $"Repeat scan completed candidates={repeatReport.CleanupCandidates.Count} memDelta={repeatScanDelta}");
                 }
             }
+            else if (runDeep && !targetDriveAvailable)
+            {
+                AddResult(new SelfCheckTestResult("A08", "深度扫描主流程",
+                    SelfCheckItemStatus.BLOCKED, "目标盘就绪时执行深度扫描",
+                    "目标盘不可用，已阻断深度扫描（未借用其他磁盘）",
+                    DateTime.UtcNow, 0, [], "TARGET_DRIVE_UNAVAILABLE", SelfCheckSeverity.ERROR));
+            }
             else
             {
                 AddResult(new SelfCheckTestResult("A08", "深度扫描主流程",
@@ -451,7 +878,7 @@ public sealed class ReadOnlySelfCheckService
                     DateTime.UtcNow, 0, []));
             }
 
-            if (runExhaustive)
+            if (runExhaustive && targetDriveAvailable)
             {
                 ReportProgress(52, "A09", "正在执行只读技师穷举扫描...");
                 sw.Restart(); ts = DateTime.UtcNow;
@@ -462,13 +889,21 @@ public sealed class ReadOnlySelfCheckService
                         with { Profile = ScanProfile.CreateExhaustive() };
                 ScanReport eReport = await coordinator.ScanAsync(eEnv, cancellationToken: cancellationToken).ConfigureAwait(false);
                 sw.Stop();
-                scanExecuted = true;
-                profileExecuted = "Exhaustive";
+                SelfCheckProfileScanMetrics em = ExtractProfileMetrics("Exhaustive", eReport, sw.ElapsedMilliseconds);
+                ApplyLatestProfileMetrics(em);
                 stageTimings.Add(new StageTimingRecord("ExhaustiveScan", sw.ElapsedMilliseconds, "PASS"));
                 AddResult(new SelfCheckTestResult("A09", "穷举扫描主流程",
                     SelfCheckItemStatus.PASS, "完成技师穷举只读分析且不扩大默认清理范围",
-                    $"耗时 {sw.ElapsedMilliseconds} ms，候选 {eReport.CleanupCandidates.Count} 项",
-                    ts, sw.ElapsedMilliseconds, [$"candidates={eReport.CleanupCandidates.Count}"]));
+                    $"耗时 {sw.ElapsedMilliseconds} ms，候选 {em.CandidateCount} 项，跳过区域 {em.SkippedRegionCount?.ToString(CultureInfo.InvariantCulture) ?? "未知"}",
+                    ts, sw.ElapsedMilliseconds,
+                    [$"candidates={em.CandidateCount}", $"durationMs={em.DurationMs}", $"skipped={em.SkippedRegionCount?.ToString() ?? "UNKNOWN"}"]));
+            }
+            else if (runExhaustive && !targetDriveAvailable)
+            {
+                AddResult(new SelfCheckTestResult("A09", "穷举扫描主流程",
+                    SelfCheckItemStatus.BLOCKED, "目标盘就绪时执行穷举扫描",
+                    "目标盘不可用，已阻断穷举扫描（未借用其他磁盘）",
+                    DateTime.UtcNow, 0, [], "TARGET_DRIVE_UNAVAILABLE", SelfCheckSeverity.ERROR));
             }
             else
             {
@@ -478,63 +913,156 @@ public sealed class ReadOnlySelfCheckService
                     DateTime.UtcNow, 0, []));
             }
 
-            // A10: Cancellation & resource release (using synthetic isolated directory)
-            ReportProgress(58, "A10", "正在验证取消响应与资源释放...");
+            // A10: Cancellation & resource release (pre-cancel, built-in inventory mid-flight cancel, plan-freeze mid-flight cancel, and rescan recovery!)
+            ReportProgress(58, "A10", "正在验证预取消、扫描索引进行中取消、计划冻结进行中取消与重扫恢复...");
             sw.Restart(); ts = DateTime.UtcNow;
-            using (var cancelCts = new CancellationTokenSource())
+            bool preCancelCaught = false;
+            long preCancelMs = 0;
+            bool midScanCancelCaught = false;
+            long midScanCancelMs = 0;
+            int midScanCalls = 0;
+            long midScanRescanFiles = 0;
+            bool midCancelCaught = false;
+            long midCancelMs = 0;
+            int midFreezeCalls = 0;
+            bool rescanOk = false;
+
+            using (var preCancelCts = new CancellationTokenSource())
             {
-                cancelCts.Cancel();
-                var cancelSw = Stopwatch.StartNew();
-                bool cancelledProperly = false;
+                preCancelCts.Cancel();
+                var preSw = Stopwatch.StartNew();
                 try
                 {
-                    await coordinator.ScanAsync(fxEnv with { Profile = ScanProfile.CreateQuick() }, cancellationToken: cancelCts.Token).ConfigureAwait(false);
+                    await coordinator.ScanAsync(fxEnv with { Profile = ScanProfile.CreateQuick() }, cancellationToken: preCancelCts.Token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
-                    cancelledProperly = true;
+                    preCancelCaught = true;
                 }
-                cancelSw.Stop();
-                cancelLatencyMs = cancelSw.ElapsedMilliseconds;
-                // Re-scan after cancel succeeds cleanly
-                var afterCancel = await coordinator.ScanAsync(fxEnv with { Profile = ScanProfile.CreateQuick() }, cancellationToken: cancellationToken).ConfigureAwait(false);
-                AddResult(new SelfCheckTestResult("A10", "扫描取消、资源释放与再次扫描",
-                    cancelledProperly ? SelfCheckItemStatus.PASS : SelfCheckItemStatus.WARNING,
-                    "取消令牌可快速中止且随后重扫正常",
-                    $"取消捕获={cancelledProperly}，停止延迟={cancelLatencyMs} ms，重扫完成={afterCancel != null}",
-                    ts, sw.ElapsedMilliseconds, [$"cancelLatencyMs={cancelLatencyMs}"]));
+                preSw.Stop();
+                preCancelMs = preSw.ElapsedMilliseconds;
             }
 
-            // A11: Access denied / skipped region reporting
+            // Deterministic mid-flight built-in VolumeInventoryEngine cancellation on a 24-file synthetic directory
+            string cancelScanDir = Path.Combine(fxRoot, "Users", "SyntheticUser", "AppData", "Local", "Google", "Chrome", "User Data", "Default", "Code Cache");
+            Directory.CreateDirectory(cancelScanDir);
+            for (int ci = 0; ci < 24; ci++)
+            {
+                File.WriteAllBytes(Path.Combine(cancelScanDir, $"f_{ci:000000}"), new byte[1024]);
+            }
+            using (var midScanCts = new CancellationTokenSource())
+            {
+                var scanProbe = new MidFlightCancelProbe(midScanCts, cancelAtCall: 3);
+                var midScanCoordinator = new LocalScanCoordinator(
+                    spaceSnifferRunner: new MockSelfCheckSpaceSnifferRunner(),
+                    inventoryEngine: new VolumeInventoryEngine(scanProbe));
+                var midScanSw = Stopwatch.StartNew();
+                try
+                {
+                    await midScanCoordinator.ScanAsync(
+                        fxEnv with { Profile = ScanProfile.CreateDeep(), IncludeSpaceSniffer = false },
+                        cancellationToken: midScanCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    midScanCancelCaught = true;
+                }
+                midScanSw.Stop();
+                midScanCancelMs = midScanSw.ElapsedMilliseconds;
+                midScanCalls = scanProbe.Calls;
+            }
+
+            // Verify clean rescan after mid-flight inventory cancel recovers all synthetic files
+            var afterScanCancel = await coordinator.ScanAsync(
+                fxEnv with { Profile = ScanProfile.CreateDeep(), IncludeSpaceSniffer = false },
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+            midScanRescanFiles = afterScanCancel.InventorySummary?.TotalFilesEnumerated ?? 0;
+
+            // Deterministic mid-flight plan freeze cancellation on the synthetic directory
+            var cancelBatchItem = new ScanCandidateItem("sc-cancel-batch", TargetOrigin.CatalogRule, TargetKind.DirectoryContents,
+                SpecialHandlerKind.None, RiskTier.L1_SafeCleanup, "BrowserCache", "Chrome Code Cache",
+                cancelScanDir, null, 24 * 1024, true, false, true, false, false, "Rule", "Ready", "browser-chrome-code-cache");
+            using (var midCts = new CancellationTokenSource())
+            {
+                var probe = new MidFlightCancelProbe(midCts, cancelAtCall: 1);
+                var midSw = Stopwatch.StartNew();
+                try
+                {
+                    new CleanupPlanBuilder(new PathGuard(), probe).BuildPlan(
+                        fxEnv, [cancelBatchItem], [], DeletionMode.MoveToRecycleBin, DeletionMode.MoveToRecycleBin,
+                        explicitHighRiskConfirmed: false, cancellationToken: midCts.Token);
+                }
+                catch (OperationCanceledException)
+                {
+                    midCancelCaught = true;
+                }
+                midSw.Stop();
+                midCancelMs = midSw.ElapsedMilliseconds;
+                midFreezeCalls = probe.Calls;
+            }
+            cancelLatencyMs = Math.Max(midScanCancelMs, midCancelMs);
+
+            var afterCancel = await coordinator.ScanAsync(fxEnv with { Profile = ScanProfile.CreateQuick() }, cancellationToken: cancellationToken).ConfigureAwait(false);
+            rescanOk = afterCancel != null && midScanRescanFiles >= 24;
+            bool a10Pass = preCancelCaught && midScanCancelCaught && midScanCalls >= 3 && midScanCalls < 24 && midCancelCaught && midFreezeCalls <= 1 && rescanOk;
+            AddResult(new SelfCheckTestResult("A10", "扫描取消、资源释放与再次扫描",
+                a10Pass ? SelfCheckItemStatus.PASS : SelfCheckItemStatus.FAIL,
+                "扫描预取消、内置索引进行中取消与计划冻结进行中取消均立即中止且随后重扫恢复完整结果",
+                $"扫描预取消={preCancelCaught} ({preCancelMs} ms)，索引进行中取消={midScanCancelCaught} ({midScanCancelMs} ms，元数据调用={midScanCalls}/24)，计划冻结进行中取消={midCancelCaught} ({midCancelMs} ms，元数据调用={midFreezeCalls}/24)，重扫完成={rescanOk}（重扫文件={midScanRescanFiles}；合成小样本，非真实大盘极限延迟）",
+                ts, sw.ElapsedMilliseconds,
+                [$"preCancelCaught={preCancelCaught}", $"preCancelMs={preCancelMs}", $"midScanCancelCaught={midScanCancelCaught}", $"midScanCancelMs={midScanCancelMs}", $"midScanCalls={midScanCalls}", $"midScanRescanFiles={midScanRescanFiles}", $"midCancelCaught={midCancelCaught}", $"midCancelMs={midCancelMs}", $"midFreezeCalls={midFreezeCalls}", $"rescanOk={rescanOk}"],
+                a10Pass ? null : "CANCEL_NOT_HONORED",
+                a10Pass ? SelfCheckSeverity.INFO : SelfCheckSeverity.ERROR));
+
+            // A11: Access denied / skipped region reporting (NEVER pass without observed denial/skipped samples!)
             ReportProgress(62, "A11", "正在检查无权限目录处理状态...");
             ts = DateTime.UtcNow;
-            if (scanExecuted)
-            {
-                AddResult(new SelfCheckTestResult("A11", "无权限目录及访问失败处理",
-                    SelfCheckItemStatus.PASS,
-                    "遇到无权限目录不崩溃且准确计数跳过区域",
-                    $"本次扫描跳过区域计数={skippedRegions ?? 0}（未发生未捕获异常）",
-                    ts, 0, [$"skippedRegions={skippedRegions ?? 0}"]));
-            }
-            else
+            if (!scanExecuted)
             {
                 AddResult(new SelfCheckTestResult("A11", "无权限目录及访问失败处理",
                     SelfCheckItemStatus.MANUAL_REQUIRED,
                     "在权限受限目录或标准用户下执行实盘扫描并确认提示",
                     "当前未执行实盘扫描；真实 ACL 拒绝场景须在虚拟机/异机标准用户下确认",
-                    ts, 0, [], RequiresManualReview: true));
+                    ts, 0, ["observedDenied=UNKNOWN", "observedSkipped=UNKNOWN"], RequiresManualReview: true));
+            }
+            else
+            {
+                bool anyObservedAccessDenied = profileScans.Any(p => (p.AccessDeniedCount ?? 0) > 0);
+                int totalDenied = profileScans.Sum(p => p.AccessDeniedCount ?? 0);
+                int totalSkipped = profileScans.Sum(p => p.SkippedRegionCount ?? 0);
+                bool anySkippedKnown = profileScans.Any(p => p.SkippedRegionCount.HasValue);
+
+                if (anyObservedAccessDenied)
+                {
+                    AddResult(new SelfCheckTestResult("A11", "无权限目录及访问失败处理",
+                        SelfCheckItemStatus.PASS,
+                        "遇到无权限目录不崩溃且准确计数权限拒绝与跳过区域",
+                        $"本次扫描安全处理无权限目录且未发生未捕获异常（accessDenied={totalDenied}，skippedRegions={totalSkipped}）",
+                        ts, 0, [$"accessDenied={totalDenied}", $"skippedRegions={totalSkipped}"]));
+                }
+                else
+                {
+                    AddResult(new SelfCheckTestResult("A11", "无权限目录及访问失败处理",
+                        SelfCheckItemStatus.MANUAL_REQUIRED,
+                        "在包含权限受限目录的环境中观测到权限拒绝计数且不崩溃",
+                        $"本次扫描未观测到权限拒绝样本（accessDenied={(anySkippedKnown ? "0" : "未知")}，skippedRegions={(anySkippedKnown ? totalSkipped.ToString(CultureInfo.InvariantCulture) : "未知")}），无法自动证明 ACL 拒绝处理能力；需在真实受限目录环境中确认",
+                        ts, 0, [$"accessDenied={(anySkippedKnown ? "0" : "UNKNOWN")}", $"skippedRegions={(anySkippedKnown ? totalSkipped.ToString(CultureInfo.InvariantCulture) : "UNKNOWN")}"],
+                        RequiresManualReview: true));
+                }
             }
 
-            // A12: SpaceSniffer missing fallback
+            // A12: SpaceSniffer missing fallback (verify built-in engine actually completed Quick scan with valid candidates)
             ReportProgress(65, "A12", "正在验证外部 SpaceSniffer 缺失回退...");
             sw.Restart(); ts = DateTime.UtcNow;
             ScanReport fbReport = await coordinator.ScanAsync(fxEnv with { IncludeSpaceSniffer = true, Profile = ScanProfile.CreateQuick() }, cancellationToken: cancellationToken).ConfigureAwait(false);
-            bool fbOk = fbReport.SpaceSnifferFallbackUsed;
+            int fbCandidates = fbReport.CleanupCandidates.Count;
+            long fbBytes = fbReport.CleanupCandidates.Sum(c => Math.Max(0L, c.EstimatedBytes));
+            bool fbOk = fbReport.SpaceSnifferFallbackUsed && fbCandidates > 0 && fbBytes > 0;
             AddResult(new SelfCheckTestResult("A12", "外部 SpaceSniffer 缺失时的回退机制",
                 fbOk ? SelfCheckItemStatus.PASS : SelfCheckItemStatus.FAIL,
-                "外部工具缺失时内置引擎独立完成且标记 FallbackUsed=true",
-                $"FallbackUsed={fbOk}（当前环境实际外部工具存在={ssAvailable}）",
-                ts, sw.ElapsedMilliseconds, [$"fallbackUsed={fbOk}", $"hostToolAvailable={ssAvailable}"]));
+                "模拟外部工具缺失时内置引擎按对应扫描档位独立产出有效候选结果且标记 FallbackUsed=true",
+                $"FallbackUsed={fbReport.SpaceSnifferFallbackUsed}，内置引擎候选数={fbCandidates}，估算字节={fbBytes} B（模拟缺失回退；当前环境实际外部工具存在={ssAvailable}，真实外部工具超时/崩溃需独立实机验证）",
+                ts, sw.ElapsedMilliseconds, [$"fallbackUsed={fbReport.SpaceSnifferFallbackUsed}", $"fallbackCandidates={fbCandidates}", $"fallbackBytes={fbBytes}", $"hostToolAvailable={ssAvailable}", "scope=simulated_missing_tool"]));
 
             // A13: Read-only asset protection check (positive & negative)
             ReportProgress(69, "A13", "正在校验只读资产保护规则...");
@@ -561,7 +1089,7 @@ public sealed class ReadOnlySelfCheckService
                 $"受保护规则条目数={protectedSet.RecursiveProtectedSubtrees.Count}，自定义个人目录已保护={customProtected}",
                 ts, sw.ElapsedMilliseconds, [$"protectedDirs={protectedSet.RecursiveProtectedSubtrees.Count}"]));
 
-            // A15: Capacity accounting consistency
+            // A15: Capacity accounting consistency (NEVER misreport missing accounting data as "未执行扫描"!)
             ReportProgress(75, "A15", "正在核对容量统计一致性...");
             ts = DateTime.UtcNow;
             if (scanExecuted && explainedBytes.HasValue && unexplainedBytes.HasValue)
@@ -573,11 +1101,18 @@ public sealed class ReadOnlySelfCheckService
                     $"已解释={explainedBytes.Value} B，未解释={unexplainedBytes.Value} B，覆盖率={coveragePct?.ToString("F1", CultureInfo.InvariantCulture) ?? "UNKNOWN"}%",
                     ts, 0, [$"explained={explainedBytes.Value}", $"unexplained={unexplainedBytes.Value}"]));
             }
+            else if (scanExecuted)
+            {
+                AddResult(new SelfCheckTestResult("A15", "扫描结果和容量统计一致性",
+                    SelfCheckItemStatus.NOT_RUN, "在生成空间会计汇总的扫描档位下核对容量口径",
+                    $"已执行扫描（档位={profileExecuted}），但该档位未生成空间会计汇总数据（SpaceAccounting 缺失，已记为未知，不按 0 处理）",
+                    ts, 0, [$"profileExecuted={profileExecuted}", "spaceAccounting=MISSING"]));
+            }
             else
             {
                 AddResult(new SelfCheckTestResult("A15", "扫描结果和容量统计一致性",
                     SelfCheckItemStatus.NOT_RUN, "在执行扫描后核对空间会计口径",
-                    "当前未执行扫描",
+                    "当前未执行扫描，尚未产生容量会计数据",
                     ts, 0, []));
             }
 
@@ -612,9 +1147,9 @@ public sealed class ReadOnlySelfCheckService
                              recBin.CallCount == 0 && recCmd.CallCount == 0 && File.Exists(fxCacheFile);
             AddResult(new SelfCheckTestResult("A17", "只读执行入口阻断状态",
                 blockedOk ? SelfCheckItemStatus.PASS : SelfCheckItemStatus.FAIL,
-                "只读执行器阻断真实写入且零回收/零命令调用",
-                $"Status={roBlock.Items.FirstOrDefault()?.Status}，recycleCalls={recBin.CallCount}，cmdCalls={recCmd.CallCount}",
-                ts, sw.ElapsedMilliseconds, [$"buildReadOnly={ProductBuildPolicy.IsReadOnlyDiagnosticBuild}", $"recycleCalls={recBin.CallCount}"]));
+                "只读执行器阻断真实写入且记录型替身零回收/零命令调用",
+                $"Status={roBlock.Items.FirstOrDefault()?.Status}，recordingMockRecycleCalls={recBin.CallCount}，recordingMockCmdCalls={recCmd.CallCount}（组件替身边界验证，不等同于全系统 ProcMon 零写入监测）",
+                ts, sw.ElapsedMilliseconds, [$"buildReadOnly={ProductBuildPolicy.IsReadOnlyDiagnosticBuild}", $"recycleCalls={recBin.CallCount}", "scope=recording_mock_boundary"]));
 
             // A18: Default report redaction (synthetic marker)
             ReportProgress(84, "A18", "正在校验默认报告脱敏...");
@@ -672,13 +1207,49 @@ public sealed class ReadOnlySelfCheckService
                 $"batchMatch={recovered.AuditBatchId == diskBatch}，diskFailed={diskFailed}，histRedacted={histRedacted}",
                 ts, sw.ElapsedMilliseconds, [$"batchId={diskBatch}", $"histRedacted={histRedacted}"]));
 
-            // A21: Resource usage & stage timings (plus optional UI responsiveness probe)
+            // A21: Resource usage & stage timings (plus optional UI responsiveness probe with explicit state classification)
             ReportProgress(94, "A21", "正在采集资源占用与响应延迟...");
             double? uiDelayMs = null;
-            if (options.UiResponsivenessProbe != null)
+            string uiProbeState;
+            if (options.UiResponsivenessProbe == null)
             {
-                try { uiDelayMs = await options.UiResponsivenessProbe().ConfigureAwait(false); } catch { uiDelayMs = null; }
+                uiProbeState = "NOT_CONFIGURED";
             }
+            else
+            {
+                try
+                {
+                    Task<double?> probeTask = options.UiResponsivenessProbe();
+                    double? sampled = cancellationToken.CanBeCanceled
+                        ? await probeTask.WaitAsync(cancellationToken).ConfigureAwait(false)
+                        : await probeTask.ConfigureAwait(false);
+                    if (sampled.HasValue && !double.IsNaN(sampled.Value) && !double.IsInfinity(sampled.Value) && sampled.Value >= 0)
+                    {
+                        uiDelayMs = sampled.Value;
+                        uiProbeState = "MEASURED";
+                    }
+                    else
+                    {
+                        uiDelayMs = null;
+                        uiProbeState = "NO_SAMPLE";
+                    }
+                }
+                catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+                {
+                    throw;
+                }
+                catch (TimeoutException)
+                {
+                    uiDelayMs = null;
+                    uiProbeState = "TIMEOUT";
+                }
+                catch
+                {
+                    uiDelayMs = null;
+                    uiProbeState = "ERROR";
+                }
+            }
+            cancellationToken.ThrowIfCancellationRequested();
             proc.Refresh();
             cpuSw.Stop();
             double? cpuPct = null;
@@ -691,9 +1262,9 @@ public sealed class ReadOnlySelfCheckService
             long peakWs = proc.PeakWorkingSet64;
             AddResult(new SelfCheckTestResult("A21", "应用资源占用及阶段耗时",
                 SelfCheckItemStatus.PASS,
-                "采集进程内存、CPU（可测时）及阶段耗时",
-                $"工作集 {curWs / (1024 * 1024)} MB，峰值 {peakWs / (1024 * 1024)} MB，UI 延迟={uiDelayMs?.ToString("F1", CultureInfo.InvariantCulture) ?? "UNKNOWN"} ms",
-                DateTime.UtcNow, 0, [$"workingSetBytes={curWs}", $"peakWorkingSetBytes={peakWs}"]));
+                "采集进程内存、CPU（可测时）及阶段耗时，并诚实区分 UI 探针状态（未配置/成功/超时/异常/无有效样本）",
+                $"工作集 {curWs / (1024 * 1024)} MB，峰值 {peakWs / (1024 * 1024)} MB，尾部单次 UI 探针状态={uiProbeState}，延迟={uiDelayMs?.ToString("F1", CultureInfo.InvariantCulture) ?? "UNKNOWN"} ms（仅尾部单次采样，非扫描全程最大卡顿）",
+                DateTime.UtcNow, 0, [$"workingSetBytes={curWs}", $"peakWorkingSetBytes={peakWs}", $"uiProbeState={uiProbeState}", "uiProbeScope=tail_single_sample"]));
 
             // A22: Error & event collection integrity
             ReportProgress(96, "A22", "正在核对事件与异常采集完整性...");
@@ -767,7 +1338,7 @@ public sealed class ReadOnlySelfCheckService
 
             var perf = new SelfCheckPerformanceMetrics(
                 SamplingIntervalMs: 0,
-                MeasurementMethod: "Process.GetCurrentProcess() start/end sampling + Stopwatch stage timings (no per-file logging)",
+                MeasurementMethod: "Process.GetCurrentProcess() start/end sampling + Stopwatch stage timings + tail single UI dispatcher probe (no per-file logging)",
                 StartupDurationMs: options.StartupDurationMs,
                 TotalSelfCheckDurationMs: totalSw.ElapsedMilliseconds,
                 ScanDurationMs: scanDurationMs,
@@ -775,7 +1346,7 @@ public sealed class ReadOnlySelfCheckService
                 ScannedFileCount: scannedFiles,
                 ScannedDirectoryCount: scannedDirs,
                 SkippedCount: skippedRegions,
-                AccessDeniedCount: null, // Only filled when explicitly instrumented
+                AccessDeniedCount: accessDeniedCount,
                 ExceptionCount: errors.Count,
                 ScanThroughputFilesPerSec: throughput,
                 ProcessCpuPercent: cpuPct,
@@ -803,7 +1374,8 @@ public sealed class ReadOnlySelfCheckService
                 Performance: perf,
                 ScanSummary: new SelfCheckScanAggregate(
                     scanExecuted, profileExecuted, scannedFiles, scannedDirs, totalCandidates,
-                    explainedBytes, coveragePct, unexplainedBytes, skippedRegions, dupGroups, deadFiles, ssFallbackUsed),
+                    explainedBytes, coveragePct, unexplainedBytes, skippedRegions, dupGroups, deadFiles, ssFallbackUsed,
+                    ProfileScans: profileScans.Count > 0 ? profileScans.ToArray() : null),
                 ProtectionSummary: new SelfCheckProtectionAggregate(
                     ProtectedRuleCount: ruleCount,
                     ProtectedReadOnlyAssetChecksPassed: roPassed,

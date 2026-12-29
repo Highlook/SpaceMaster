@@ -436,16 +436,16 @@ public sealed class ExecutionBoundaryComprehensiveTests
     }
 
     [Fact]
-    public void VersionSync_AllComponentsReport253()
+    public void VersionSync_AllComponentsReport254()
     {
         var vm = new MainViewModel(autoRefreshDrives: false);
-        Assert.Equal("v2.5.3", vm.AppVersion);
-        Assert.Equal("2.5.3", typeof(CleanupExecutor).Assembly.GetName().Version?.ToString(3));
+        Assert.Equal("v2.5.4", vm.AppVersion);
+        Assert.Equal("2.5.4", typeof(CleanupExecutor).Assembly.GetName().Version?.ToString(3));
 
         var report = new ScanReport(DateTime.UtcNow, @"C:\", 1000, 500, false, false, [], null, [], [], [], [], [], null, [], [], [], []);
         string json = DiagnosticReportExporter.ExportTechnicalJson(report);
         using JsonDocument doc = JsonDocument.Parse(json);
-        Assert.Equal("2.5.3", doc.RootElement.GetProperty("ToolVersion").GetString());
+        Assert.Equal("2.5.4", doc.RootElement.GetProperty("ToolVersion").GetString());
         Assert.Equal("2.1", doc.RootElement.GetProperty("SchemaVersion").GetString());
     }
 }

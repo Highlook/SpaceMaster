@@ -84,7 +84,7 @@ internal static class Program
 
         if (options!.ShowVersion)
         {
-            string ver = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.5.3";
+            string ver = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.5.4";
             string suffix = ProductBuildPolicy.IsReadOnlyDiagnosticBuild ? " (Read-Only Diagnostic)" : string.Empty;
             Console.WriteLine($"SpaceSnifferCleaner.Cli {ver}{suffix}");
             return ExitSuccess;
@@ -111,6 +111,12 @@ internal static class Program
                 return ExitInvalidArguments;
             }
 
+            bool targetDriveReady = Directory.Exists(normDrive);
+            if (!targetDriveReady)
+            {
+                Console.Error.WriteLine($"Error: Target drive '{normDrive}' does not exist or is not ready (will not borrow another volume).");
+            }
+
             var svc = new ReadOnlySelfCheckService();
             SelfCheckRunReport scReport = await svc.RunAsync(new SelfCheckOptions(
                 Profile: scProf,
@@ -119,7 +125,7 @@ internal static class Program
                 progress: new Progress<(int Percent, string Stage, string Message)>(p => Console.WriteLine($"[{p.Percent,3}%] [{p.Stage}] {p.Message}")))
                 .ConfigureAwait(false);
 
-            Console.WriteLine($"Self-check complete: PASS={scReport.Results.Count(r => r.Status == SelfCheckItemStatus.PASS)} WARN={scReport.Results.Count(r => r.Status == SelfCheckItemStatus.WARNING)} FAIL={scReport.Results.Count(r => r.Status == SelfCheckItemStatus.FAIL)}");
+            Console.WriteLine($"Self-check complete (pre-export, total={scReport.Results.Count}): {AiAcceptanceBundleExporter.FormatStatusSummaryLine(scReport.Results)}");
 
             if (!string.IsNullOrWhiteSpace(options.ExportAcceptanceDir))
             {
@@ -130,10 +136,18 @@ internal static class Program
                     Console.Error.WriteLine($"Acceptance bundle export failed: {exp.ErrorMessage}");
                     return ExitRuntimeError;
                 }
-                Console.WriteLine($"Acceptance bundle exported and verified ({exp.VerifiedFileCount} files): {exp.ZipPath}");
+                Console.WriteLine($"Acceptance bundle exported and verified ({exp.VerifiedFileCount} files, SHA256={exp.ZipSha256}): {exp.ZipPath}");
+                if (exp.UpdatedReport != null)
+                {
+                    Console.WriteLine($"Self-check post-export summary (total={exp.UpdatedReport.Results.Count}, A23 updated): {AiAcceptanceBundleExporter.FormatStatusSummaryLine(exp.UpdatedReport.Results)}");
+                }
             }
 
-            return scReport.Results.Any(r => r.Status == SelfCheckItemStatus.FAIL) ? ExitRuntimeError : ExitSuccess;
+            if (!targetDriveReady || scReport.Results.Any(r => r.Status == SelfCheckItemStatus.FAIL))
+            {
+                return ExitRuntimeError;
+            }
+            return ExitSuccess;
         }
 
         if (!options.Scan)
@@ -321,7 +335,7 @@ internal static class Program
                     Directory.CreateDirectory(reportDir);
                 }
 
-                string ver = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.5.3";
+                string ver = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.5.4";
                 ScanReport outScan = options.IncludeFullPaths ? scanReport : DiagnosticReportExporter.RedactScanReport(scanReport);
                 CleanupAuditReport? outAudit = options.IncludeFullPaths ? dryRunAudit : DiagnosticReportExporter.RedactAuditReport(dryRunAudit);
                 CleanupPlan? outPlan = options.IncludeFullPaths ? planSummary : DiagnosticReportExporter.RedactPlan(planSummary);

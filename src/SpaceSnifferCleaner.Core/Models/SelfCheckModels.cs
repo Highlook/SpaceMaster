@@ -172,6 +172,22 @@ public sealed record SelfCheckPrivacyAudit(
     bool Shareable
 );
 
+public sealed record SelfCheckProfileScanMetrics(
+    string Profile,
+    long DurationMs,
+    long? ScannedFileCount,
+    long? ScannedDirectoryCount,
+    long CandidateCount,
+    long? ExplainedUniqueAllocatedBytes,
+    double? CoveragePercent,
+    long? UnexplainedBytes,
+    int? SkippedRegionCount,
+    int? AccessDeniedCount,
+    int DuplicateGroupCount,
+    int DeadFileCandidateCount,
+    bool SpaceSnifferFallbackUsed
+);
+
 public sealed record SelfCheckScanAggregate(
     bool ScanExecuted,
     string ProfileExecuted,
@@ -184,7 +200,8 @@ public sealed record SelfCheckScanAggregate(
     int? SkippedRegionCount,
     int? DuplicateGroupCount,
     int? DeadFileCandidateCount,
-    bool? SpaceSnifferFallbackUsed
+    bool? SpaceSnifferFallbackUsed,
+    IReadOnlyList<SelfCheckProfileScanMetrics>? ProfileScans = null
 );
 
 public sealed record SelfCheckProtectionAggregate(
@@ -228,5 +245,6 @@ public sealed record AiAcceptanceExportResult(
     SelfCheckPrivacyAudit? PrivacyAudit,
     bool RoundTripVerified,
     int VerifiedFileCount,
-    SelfCheckRunReport? UpdatedReport = null
+    SelfCheckRunReport? UpdatedReport = null,
+    string? ZipSha256 = null
 );

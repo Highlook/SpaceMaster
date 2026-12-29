@@ -53,6 +53,9 @@ public partial class ConfirmationDialog : Window
         TargetDriveText.Text = string.IsNullOrWhiteSpace(_model.VolumeLabel)
             ? _model.TargetDriveRoot
             : $"{_model.TargetDriveRoot} ({_model.VolumeLabel})";
+        TargetDriveText.ToolTip = TargetDriveText.Text;
+        System.Windows.Automation.AutomationProperties.SetName(TargetDriveText, $"目标盘符 {TargetDriveText.Text}");
+        Loaded += (_, _) => CancelButton.Focus();
 
         ScanMetaText.Text = _model.ScanTimestampUtc.HasValue
             ? $"扫描时间：{_model.ScanTimestampUtc.Value.ToLocalTime():yyyy-MM-dd HH:mm:ss} · 原始勾选 {_model.SelectedCount} 项"

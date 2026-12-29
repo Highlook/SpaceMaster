@@ -74,7 +74,7 @@ public sealed class AiAcceptanceBundleExporter
 
         cancellationToken.ThrowIfCancellationRequested();
 
-        // Update A23 optimistically for serialization payload (will only be returned if round-trip passes!)
+        // Update A23 transparently for serialization payload (will only be returned if round-trip passes!)
         DateTime exportUtc = DateTime.UtcNow;
         var resultsWithA23 = report.Results
             .Where(r => r.TestId != "A23")
@@ -82,15 +82,28 @@ public sealed class AiAcceptanceBundleExporter
                 TestId: "A23",
                 Name: "验收证据导出与重新读取校验",
                 Status: SelfCheckItemStatus.PASS,
-                Expected: "导出 AI 验收 ZIP 后自动重新打开并校验校验和、JSON/JSONL 可解析性与隐私检查",
-                Actual: "已执行导出前隐私扫描与落盘后 ZIP 回读完整性校验（以本包外导出返回结果为准）",
+                Expected: "导出 AI 验收 ZIP 后自动重新打开并校验白名单、SHA-256、JSON/JSONL 可解析性与隐私检查",
+                Actual: "已通过导出前隐私扫描与校验清单生成；落盘后 ZIP 回读完整性与外部 SHA-256 以包外返回结果及回执为准",
                 StartedAtUtc: exportUtc,
                 DurationMs: 0,
-                Evidence: ["checksums.sha256", "privacy-check.json"]))
+                Evidence: ["checksums.sha256", "privacy-check.json", "roundtrip=external_receipt"]))
             .OrderBy(r => r.TestId, StringComparer.Ordinal)
             .ToArray();
 
-        SelfCheckRunReport updatedReport = report with { Results = resultsWithA23 };
+        int nextSeq = report.Events.Count > 0 ? report.Events.Max(e => e.Seq) + 1 : 1;
+        var eventsWithExport = report.Events
+            .Where(e => !(e.TestId == "A23" && e.EventType == "TestResult" && e.Message.Contains("NOT_RUN", StringComparison.Ordinal)))
+            .Append(new SelfCheckEventEntry(
+                exportUtc,
+                nextSeq,
+                "Export",
+                "ExportPreCheck",
+                "A23",
+                "INFO",
+                "A23 导出前隐私扫描与校验清单准备完成（最终回读结果以包外返回及外部回执为准）"))
+            .ToArray();
+
+        SelfCheckRunReport updatedReport = report with { Results = resultsWithA23, Events = eventsWithExport };
 
         var utf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
         var entries = new Dictionary<string, string>(StringComparer.Ordinal)
@@ -138,7 +151,19 @@ public sealed class AiAcceptanceBundleExporter
             CheckedFileCount: entries.Count,
             ViolationCount: violations.Count,
             Violations: violations.Take(20).ToArray(),
-            CheckedPatterns: ["USER_PATH", "UNC_PATH", "OS_USERNAME", "MACHINE_NAME", "EXTRA_FORBIDDEN_TOKENS"],
+            CheckedPatterns:
+            [
+                "USER_PATH",
+                "NON_SYSTEM_PATH",
+                "UNC_PATH",
+                "DEVICE_PATH",
+                "EMAIL_ADDRESS",
+                "VOLUME_GUID",
+                "OS_USERNAME",
+                "MACHINE_NAME",
+                "EXTRA_FORBIDDEN_TOKENS",
+                "INDEPENDENT_SECONDARY_RESIDUAL_AUDIT"
+            ],
             Shareable: violations.Count == 0);
 
         entries["privacy-check.json"] = JsonSerializer.Serialize(privacyAudit, CamelJsonOptions);
@@ -219,15 +244,17 @@ public sealed class AiAcceptanceBundleExporter
             try { if (File.Exists(tempZipPath)) File.Delete(tempZipPath); } catch { }
         }
 
-        // Round-trip re-open and verify EVERY entry, checksum, JSON/JSONL parseability & privacy gate!
+        // Round-trip re-open and verify EVERY entry, exact whitelist, checksums, JSON/JSONL parseability & privacy gate!
         try
         {
             int verifiedCount = VerifyBundleZip(finalZipPath, extraForbiddenTokens, out string? verifyError);
             if (verifyError != null)
             {
-                return new AiAcceptanceExportResult(false, finalZipPath, verifyError, privacyAudit, false, verifiedCount, report);
+                try { if (File.Exists(finalZipPath)) File.Delete(finalZipPath); } catch { }
+                return new AiAcceptanceExportResult(false, null, verifyError, privacyAudit, false, verifiedCount, report);
             }
 
+            string zipSha256 = ReadOnlySelfCheckService.ComputeFileSha256(finalZipPath);
             return new AiAcceptanceExportResult(
                 Succeeded: true,
                 ZipPath: finalZipPath,
@@ -235,11 +262,13 @@ public sealed class AiAcceptanceBundleExporter
                 PrivacyAudit: privacyAudit,
                 RoundTripVerified: true,
                 VerifiedFileCount: verifiedCount,
-                UpdatedReport: updatedReport);
+                UpdatedReport: updatedReport,
+                ZipSha256: zipSha256);
         }
         catch (Exception ex)
         {
-            return new AiAcceptanceExportResult(false, finalZipPath, $"导出后回读校验失败：{DiagnosticPrivacySanitizer.RedactFreeText(ex.Message)}", privacyAudit, false, 0, report);
+            try { if (File.Exists(finalZipPath)) File.Delete(finalZipPath); } catch { }
+            return new AiAcceptanceExportResult(false, null, $"导出后回读校验失败：{DiagnosticPrivacySanitizer.RedactFreeText(ex.Message)}", privacyAudit, false, 0, report);
         }
     }
 
@@ -253,7 +282,17 @@ public sealed class AiAcceptanceBundleExporter
         }
 
         using ZipArchive zip = ZipFile.OpenRead(zipPath);
-        var entryMap = zip.Entries.ToDictionary(e => e.FullName, StringComparer.Ordinal);
+        var entryMap = new Dictionary<string, ZipArchiveEntry>(StringComparer.Ordinal);
+        foreach (ZipArchiveEntry entry in zip.Entries)
+        {
+            if (!entryMap.TryAdd(entry.FullName, entry))
+            {
+                error = $"验收包存在重复文件项：{entry.FullName}";
+                return 0;
+            }
+        }
+
+        var requiredSet = new HashSet<string>(RequiredEntries, StringComparer.Ordinal);
         foreach (string req in RequiredEntries)
         {
             if (!entryMap.ContainsKey(req))
@@ -263,8 +302,18 @@ public sealed class AiAcceptanceBundleExporter
             }
         }
 
-        // Verify checksums.sha256
+        foreach (string actualName in entryMap.Keys)
+        {
+            if (!requiredSet.Contains(actualName))
+            {
+                error = $"验收包包含白名单之外的未授权文件：{actualName}";
+                return 0;
+            }
+        }
+
+        // Verify checksums.sha256 covers exact 13 unique non-checksum whitelist entries (1-to-1)
         string checksumText = ReadEntryText(entryMap["checksums.sha256"]);
+        var seenChecksumNames = new HashSet<string>(StringComparer.Ordinal);
         int verified = 0;
         foreach (string rawLine in checksumText.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
@@ -276,6 +325,16 @@ public sealed class AiAcceptanceBundleExporter
             }
             string expectedHash = parts[0].Trim().ToLowerInvariant();
             string name = parts[1].Trim();
+            if (string.Equals(name, "checksums.sha256", StringComparison.Ordinal))
+            {
+                error = "checksums.sha256 不应包含自身摘要。";
+                return verified;
+            }
+            if (!seenChecksumNames.Add(name))
+            {
+                error = $"checksums.sha256 包含重复条目：{name}";
+                return verified;
+            }
             if (!entryMap.TryGetValue(name, out ZipArchiveEntry? entry))
             {
                 error = $"校验清单引用的文件不存在：{name}";
@@ -308,20 +367,36 @@ public sealed class AiAcceptanceBundleExporter
             var pv = DiagnosticPrivacySanitizer.FindPrivacyViolations(text, extraForbiddenTokens);
             if (pv.Count > 0)
             {
-                error = $"回读隐私检查未通过（{name}）";
+                error = $"回读隐私检查未通过（{name}：{string.Join(",", pv)}）";
+                return verified;
+            }
+
+            var secPv = DiagnosticPrivacySanitizer.FindIndependentResidualPrivacyRisks(text, includeStrictFilenameCheck: true);
+            if (secPv.Count > 0)
+            {
+                error = $"回读独立二次隐私检查未通过（{name}：{string.Join(",", secPv)}）";
                 return verified;
             }
 
             verified++;
         }
 
-        // Confirm privacy-check.json reports passed=true & shareable=true
+        int expectedPayloadCount = RequiredEntries.Length - 1;
+        if (seenChecksumNames.Count != expectedPayloadCount)
+        {
+            error = $"checksums.sha256 条目数不完整：期望 {expectedPayloadCount} 项，实际 {seenChecksumNames.Count} 项。";
+            return verified;
+        }
+
+        // Confirm privacy-check.json reports passed=true, shareable=true, and violationCount==0
         using (JsonDocument pDoc = JsonDocument.Parse(ReadEntryText(entryMap["privacy-check.json"])))
         {
-            if (!pDoc.RootElement.GetProperty("passed").GetBoolean() ||
-                !pDoc.RootElement.GetProperty("shareable").GetBoolean())
+            bool passed = pDoc.RootElement.TryGetProperty("passed", out var pp) && pp.GetBoolean();
+            bool shareable = pDoc.RootElement.TryGetProperty("shareable", out var sp) && sp.GetBoolean();
+            int vCount = pDoc.RootElement.TryGetProperty("violationCount", out var vp) ? vp.GetInt32() : -1;
+            if (!passed || !shareable || vCount != 0)
             {
-                error = "privacy-check.json 未标记为可分享。";
+                error = "privacy-check.json 未标记为可分享或存在未清零违规项。";
                 return verified;
             }
         }
@@ -336,13 +411,41 @@ public sealed class AiAcceptanceBundleExporter
         return sr.ReadToEnd();
     }
 
+    public static IReadOnlyDictionary<SelfCheckItemStatus, int> CountStatusesExhaustively(IReadOnlyList<SelfCheckTestResult> results)
+    {
+        var counts = new Dictionary<SelfCheckItemStatus, int>();
+        foreach (SelfCheckItemStatus st in Enum.GetValues<SelfCheckItemStatus>())
+        {
+            counts[st] = 0;
+        }
+        foreach (SelfCheckTestResult r in results)
+        {
+            counts[r.Status] = counts.GetValueOrDefault(r.Status) + 1;
+        }
+        return counts;
+    }
+
+    public static string FormatStatusSummaryLine(IReadOnlyList<SelfCheckTestResult> results, bool markdownBackticks = false)
+    {
+        IReadOnlyDictionary<SelfCheckItemStatus, int> counts = CountStatusesExhaustively(results);
+        int sum = counts.Values.Sum();
+        if (sum != results.Count)
+        {
+            throw new InvalidOperationException($"Self-check status count mismatch: sum={sum}, actual={results.Count}");
+        }
+
+        var parts = new List<string>();
+        foreach (SelfCheckItemStatus st in Enum.GetValues<SelfCheckItemStatus>())
+        {
+            int c = counts[st];
+            parts.Add(markdownBackticks ? $"{st} `{c}`" : $"{st}={c}");
+        }
+        return string.Join(markdownBackticks ? " / " : " ", parts);
+    }
+
     private static string BuildSummaryMarkdown(SelfCheckRunReport report, DateTime exportUtc)
     {
-        int pass = report.Results.Count(r => r.Status == SelfCheckItemStatus.PASS);
-        int fail = report.Results.Count(r => r.Status == SelfCheckItemStatus.FAIL);
-        int warn = report.Results.Count(r => r.Status == SelfCheckItemStatus.WARNING);
-        int notRun = report.Results.Count(r => r.Status == SelfCheckItemStatus.NOT_RUN);
-        int manual = report.Results.Count(r => r.Status == SelfCheckItemStatus.MANUAL_REQUIRED);
+        string statusSummary = FormatStatusSummaryLine(report.Results, markdownBackticks: true);
 
         var sb = new StringBuilder();
         sb.AppendLine($"# SpaceMaster v{report.AppVersion} 只读自检与 AI 验收摘要");
@@ -358,7 +461,7 @@ public sealed class AiAcceptanceBundleExporter
         sb.AppendLine($"- **导出时间 (UTC)**：{exportUtc:yyyy-MM-dd HH:mm:ss}Z");
         sb.AppendLine($"- **检测档位**：`{report.Profile}` | **只读构建**：`{report.Environment.ReadOnlyDiagnosticBuild}`");
         sb.AppendLine($"- **清单校验状态**：`{report.Environment.PackageManifestStatus}`");
-        sb.AppendLine($"- **结果统计**：PASS `{pass}` / FAIL `{fail}` / WARNING `{warn}` / NOT_RUN `{notRun}` / MANUAL_REQUIRED `{manual}`");
+        sb.AppendLine($"- **结果统计**（共 `{report.Results.Count}` 项）：{statusSummary}");
         sb.AppendLine();
         sb.AppendLine("| 编号 | 检查项 | 状态 | 耗时(ms) | 实际结果 |");
         sb.AppendLine("|---|---|---|---:|---|");
@@ -384,7 +487,12 @@ public sealed class AiAcceptanceBundleExporter
                 ManualCheckStatus.Abnormal => "异常",
                 _ => "未测试"
             };
-            string note = string.IsNullOrWhiteSpace(m.Note) ? "—" : DiagnosticPrivacySanitizer.RedactFreeText(m.Note).Replace("|", "\\|", StringComparison.Ordinal);
+            string note = string.IsNullOrWhiteSpace(m.Note)
+                ? "—"
+                : DiagnosticPrivacySanitizer.RedactFreeText(m.Note)
+                    .Replace("\r", " ", StringComparison.Ordinal)
+                    .Replace("\n", " ", StringComparison.Ordinal)
+                    .Replace("|", "\\|", StringComparison.Ordinal);
             sb.AppendLine($"| {m.Id} | {m.Category} | {m.Prompt} | {st} | {note} |");
         }
         return sb.ToString();

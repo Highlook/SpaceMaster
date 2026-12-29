@@ -18,6 +18,7 @@ public sealed record FileManifestExpansionResult(
 public static class FileManifestExpander
 {
     private const long FullHashThresholdBytes = 4L * 1024L * 1024L;
+    private const long PartialCoversWholeFileMaxBytes = 3L * 64L * 1024L;
 
     private static readonly HashSet<string> NonRebuildableDocumentExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -306,8 +307,10 @@ public static class FileManifestExpander
         ScanEnvironmentContext env,
         DateTime nowUtc,
         CancellationToken cancellationToken = default,
-        IFileMetadataProvider? metadataProvider = null)
+        IFileMetadataProvider? metadataProvider = null,
+        Action<int>? onFileProcessed = null)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var files = new List<PlannedFileEntry>();
         var pruned = new List<string>();
         var notes = new List<string>();
@@ -357,7 +360,9 @@ public static class FileManifestExpander
                     return new FileManifestExpansionResult(files, pruned, skippedRecent, skippedReparse, skippedInaccessible, notes, authorizedSubdirs);
                 }
 
+                cancellationToken.ThrowIfCancellationRequested();
                 FileMetadataSnapshot? snap = metadataProvider.GetFileMetadata(normalizedTarget, isDirectory: false);
+                cancellationToken.ThrowIfCancellationRequested();
                 if (snap?.IsSparse == true || snap?.IsCloudPlaceholder == true)
                 {
                     pruned.Add($"{normalizedTarget} (ReadOnlySpecialAttr)");
@@ -365,9 +370,15 @@ public static class FileManifestExpander
                 }
 
                 (bool isVerified, string verifyEvidence) = EvaluateVerifiedRebuildableEvidence(item, catalogRule, normalizedTarget);
-                string? partialHash = ComputePartialHashSync(normalizedTarget, fi.Length);
+                string? partialHash = ComputePartialHashSync(normalizedTarget, fi.Length, cancellationToken);
+                cancellationToken.ThrowIfCancellationRequested();
                 bool needFullHash = fi.Length <= FullHashThresholdBytes || effectiveMode == DeletionMode.PermanentDelete || isVerified;
-                string? fullHash = needFullHash ? ComputeFullSha256Sync(normalizedTarget) : null;
+                string? fullHash = !needFullHash
+                    ? null
+                    : (fi.Length <= PartialCoversWholeFileMaxBytes && partialHash != null
+                        ? partialHash
+                        : ComputeFullSha256Sync(normalizedTarget, cancellationToken));
+                cancellationToken.ThrowIfCancellationRequested();
                 if (partialHash == null || (needFullHash && fullHash == null))
                 {
                     skippedInaccessible++;
@@ -393,6 +404,11 @@ public static class FileManifestExpander
                     IsVerifiedRebuildableCache: isVerified,
                     FullContentHash: fullHash,
                     VerificationEvidence: verifyEvidence));
+                onFileProcessed?.Invoke(1);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch (UnauthorizedAccessException)
             {
@@ -595,8 +611,11 @@ public static class FileManifestExpander
                 .ToHashSet(StringComparer.OrdinalIgnoreCase);
         }
 
+        int processedFiles = 0;
         foreach ((string canonicalPath, long sizeBytes, DateTime lastWriteUtc) in rawMatchedFiles)
         {
+            cancellationToken.ThrowIfCancellationRequested();
+
             if (keptRecentLogs != null && keptRecentLogs.Contains(canonicalPath))
             {
                 skippedRecent++;
@@ -625,6 +644,7 @@ public static class FileManifestExpander
             }
 
             FileMetadataSnapshot? snap = metadataProvider.GetFileMetadata(canonicalPath, isDirectory: false);
+            cancellationToken.ThrowIfCancellationRequested();
             if (snap?.IsCloudPlaceholder == true || snap?.IsSparse == true)
             {
                 pruned.Add($"{canonicalPath} (ReadOnlySpecialAttr)");
@@ -632,9 +652,15 @@ public static class FileManifestExpander
             }
 
             (bool isVerified, string verifyEvidence) = EvaluateVerifiedRebuildableEvidence(item, catalogRule, canonicalPath);
-            string? partialHash = ComputePartialHashSync(canonicalPath, sizeBytes);
+            string? partialHash = ComputePartialHashSync(canonicalPath, sizeBytes, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
             bool needFullHash = sizeBytes <= FullHashThresholdBytes || effectiveMode == DeletionMode.PermanentDelete || isVerified;
-            string? fullHash = needFullHash ? ComputeFullSha256Sync(canonicalPath) : null;
+            string? fullHash = !needFullHash
+                ? null
+                : (sizeBytes <= PartialCoversWholeFileMaxBytes && partialHash != null
+                    ? partialHash
+                    : ComputeFullSha256Sync(canonicalPath, cancellationToken));
+            cancellationToken.ThrowIfCancellationRequested();
             if (partialHash == null || (needFullHash && fullHash == null))
             {
                 skippedInaccessible++;
@@ -659,6 +685,16 @@ public static class FileManifestExpander
                 IsVerifiedRebuildableCache: isVerified,
                 FullContentHash: fullHash,
                 VerificationEvidence: verifyEvidence));
+
+            processedFiles++;
+            if (onFileProcessed != null && (processedFiles == 1 || (processedFiles & 15) == 0))
+            {
+                onFileProcessed(processedFiles);
+            }
+        }
+        if (onFileProcessed != null && processedFiles > 0)
+        {
+            onFileProcessed(processedFiles);
         }
 
         if (pruned.Count > 0)
@@ -676,13 +712,18 @@ public static class FileManifestExpander
         return new FileManifestExpansionResult(files, pruned, skippedRecent, skippedReparse, skippedInaccessible, notes, authorizedSubdirs);
     }
 
-    public static string? ComputePartialHashSync(string canonicalPath, long fileSize)
+    public static string? ComputePartialHashSync(string canonicalPath, long fileSize, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         try
         {
             return Analyzers.DuplicateAndDeadFileAnalyzer
-                .ComputePartialHashAsync(canonicalPath, fileSize, CancellationToken.None)
+                .ComputePartialHashAsync(canonicalPath, fileSize, cancellationToken)
                 .GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch
         {
@@ -690,13 +731,18 @@ public static class FileManifestExpander
         }
     }
 
-    public static string? ComputeFullSha256Sync(string canonicalPath)
+    public static string? ComputeFullSha256Sync(string canonicalPath, CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         try
         {
             return Analyzers.DuplicateAndDeadFileAnalyzer
-                .ComputeFullSha256Async(canonicalPath, CancellationToken.None)
+                .ComputeFullSha256Async(canonicalPath, cancellationToken)
                 .GetAwaiter().GetResult();
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
         }
         catch
         {
@@ -1587,9 +1633,11 @@ public sealed class CleanupPlanBuilder
         CancellationToken cancellationToken = default,
         IReadOnlyDictionary<string, string>? retainedCopyOverrides = null,
         bool allowPermanentFallbackForLongPaths = false,
-        long selectionRevision = 0)
+        long selectionRevision = 0,
+        IProgress<(int CurrentItem, int TotalItems, int FilesProcessed, string Stage)>? progress = null)
     {
         ArgumentNullException.ThrowIfNull(env);
+        cancellationToken.ThrowIfCancellationRequested();
         DateTime nowUtc = utcNowOverride ?? DateTime.UtcNow;
         var warnings = new List<string>();
 
@@ -1687,15 +1735,20 @@ public sealed class CleanupPlanBuilder
         }
 
         // Freeze retained copy snapshots using user-specified overrides BEFORE expanding items!
+        progress?.Report((0, items.Count, 0, "正在校验重复组保留副本..."));
         IReadOnlyDictionary<string, RetainedDuplicateSnapshot> retainedSnapshots =
-            BuildRetainedDuplicateSnapshots(duplicateGroups, retainedCopyOverrides, _metadataProvider);
+            BuildRetainedDuplicateSnapshots(duplicateGroups, retainedCopyOverrides, _metadataProvider, cancellationToken);
 
         // Phase 1: Evaluate guard/tier/elevation and freeze per-file manifests for ALL ordinary items AND WindowsUpdateDownload
         var draftItems = new List<PlannedItemSummary>(items.Count);
+        int totalFrozenFiles = 0;
+        int currentItemIdx = 0;
 
         foreach (ScanCandidateItem item in items)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            currentItemIdx++;
+            progress?.Report((currentItemIdx, items.Count, totalFrozenFiles, $"正在核对第 {currentItemIdx}/{items.Count} 项：{item.DisplayName}"));
             DeletionMode effectiveMode = ResolveEffectiveMode(item, l1DeletionMode, l2DeletionMode);
             string normPath = ProtectedPathCatalog.CanonicalizePath(item.TargetPath);
             long rawBytes = Math.Max(0L, item.EstimatedBytes);
@@ -1809,8 +1862,11 @@ public sealed class CleanupPlanBuilder
             DeletionMode expandMode = item.SpecialHandler == SpecialHandlerKind.WindowsUpdateDownload
                 ? DeletionMode.PermanentDelete
                 : effectiveMode;
+            int baseFrozenCount = totalFrozenFiles;
             FileManifestExpansionResult expansion = FileManifestExpander.ExpandAuthorizedFiles(
-                item, guard.NormalizedPath, expandMode, catalogRule, _pathGuard, installedApps, env, nowUtc, cancellationToken, _metadataProvider);
+                item, guard.NormalizedPath, expandMode, catalogRule, _pathGuard, installedApps, env, nowUtc, cancellationToken, _metadataProvider,
+                onFileProcessed: progress == null ? null : n => progress.Report((currentItemIdx, items.Count, baseFrozenCount + n, $"正在冻结第 {currentItemIdx}/{items.Count} 项（已核对 {baseFrozenCount + n} 个文件）")));
+            totalFrozenFiles += expansion.Files.Count;
 
             warnings.AddRange(expansion.Notes);
 
@@ -1888,6 +1944,8 @@ public sealed class CleanupPlanBuilder
                 ? PlanAuthorizationStage.FinalApproved
                 : PlanAuthorizationStage.ReadOnlyPreview);
 
+        cancellationToken.ThrowIfCancellationRequested();
+        progress?.Report((items.Count, items.Count, totalFrozenFiles, "正在汇总并校验最终只读计划..."));
         return NormalizeAndFinalizePlanItems(
             draftPlan,
             env,
@@ -1900,7 +1958,8 @@ public sealed class CleanupPlanBuilder
             duplicateGroups: duplicateGroups,
             incrementRevision: false,
             allowPermanentFallbackForLongPaths: allowPermanentFallbackForLongPaths,
-            shrinkOnly: false);
+            shrinkOnly: false,
+            cancellationToken: cancellationToken);
     }
 
     /// <summary>
@@ -2058,8 +2117,10 @@ public sealed class CleanupPlanBuilder
         IReadOnlyList<DuplicateGroup>? duplicateGroups,
         bool incrementRevision,
         bool allowPermanentFallbackForLongPaths,
-        bool shrinkOnly = false)
+        bool shrinkOnly = false,
+        CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         ProtectedPathSet protectedSet = ProtectedPathCatalog.Build(env, installedApps);
         var itemMap = selectedItems.ToDictionary(i => i.Id, StringComparer.OrdinalIgnoreCase);
         var retainedSnapshots = sourcePlan.RetainedDuplicates ?? new Dictionary<string, RetainedDuplicateSnapshot>(StringComparer.OrdinalIgnoreCase);
@@ -2218,6 +2279,7 @@ public sealed class CleanupPlanBuilder
 
         for (int i = 0; i < count; i++)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (!isEligibleExpandedItem[i]) continue;
             PlannedItemSummary p = sourcePlan.Items[i];
             ScanCandidateItem cand = itemMap[p.ItemId];
@@ -2263,6 +2325,7 @@ public sealed class CleanupPlanBuilder
 
         foreach (string physOrPathKey in hitOrder)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             List<FileSourceHit> hits = hitsByKey[physOrPathKey];
 
             // 1. If ANY hit is excluded/protected/read-only/retained/hardlink-alias/unverifiable-group -> prune from ALL hits!
@@ -2806,8 +2869,10 @@ public sealed class CleanupPlanBuilder
     public static IReadOnlyDictionary<string, RetainedDuplicateSnapshot> BuildRetainedDuplicateSnapshots(
         IReadOnlyList<DuplicateGroup>? duplicateGroups,
         IReadOnlyDictionary<string, string>? retainedCopyOverrides,
-        IFileMetadataProvider? metadataProvider = null)
+        IFileMetadataProvider? metadataProvider = null,
+        CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var result = new Dictionary<string, RetainedDuplicateSnapshot>(StringComparer.OrdinalIgnoreCase);
         if (duplicateGroups == null || duplicateGroups.Count == 0)
         {
@@ -2817,6 +2882,7 @@ public sealed class CleanupPlanBuilder
         metadataProvider ??= new WindowsFileMetadataProvider();
         foreach (DuplicateGroup grp in duplicateGroups)
         {
+            cancellationToken.ThrowIfCancellationRequested();
             if (grp.Files.Count == 0) continue;
 
             DuplicateFileEntry chosenEntry = grp.Files[0];
@@ -2873,13 +2939,19 @@ public sealed class CleanupPlanBuilder
             {
                 try
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     var fi = new FileInfo(longPath);
                     expectedSize = fi.Length;
                     expectedWrite = fi.LastWriteTimeUtc;
                     FileMetadataSnapshot? snap = metadataProvider.GetFileMetadata(retainedPath, isDirectory: false);
+                    cancellationToken.ThrowIfCancellationRequested();
                     physId = snap?.PhysicalFileId ?? physId;
-                    partialHash = FileManifestExpander.ComputePartialHashSync(retainedPath, fi.Length);
-                    string? liveFullSha = FileManifestExpander.ComputeFullSha256Sync(retainedPath);
+                    partialHash = FileManifestExpander.ComputePartialHashSync(retainedPath, fi.Length, cancellationToken);
+                    cancellationToken.ThrowIfCancellationRequested();
+                    string? liveFullSha = (fi.Length <= 3L * 64L * 1024L && partialHash != null)
+                        ? partialHash
+                        : FileManifestExpander.ComputeFullSha256Sync(retainedPath, cancellationToken);
+                    cancellationToken.ThrowIfCancellationRequested();
 
                     if (partialHash == null || liveFullSha == null)
                     {
@@ -2896,6 +2968,10 @@ public sealed class CleanupPlanBuilder
                     {
                         fullSha = liveFullSha;
                     }
+                }
+                catch (OperationCanceledException)
+                {
+                    throw;
                 }
                 catch (Exception ex)
                 {

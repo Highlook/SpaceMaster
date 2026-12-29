@@ -25,13 +25,24 @@ public partial class App : Application
         mainWindow.Show();
     }
 
-    private static string? ParseDriveArgument(string[] args)
+    public static string? ParseDriveArgument(string[] args)
     {
         for (int i = 0; i < args.Length; i++)
         {
-            if (string.Equals(args[i], "--drive", StringComparison.OrdinalIgnoreCase) && i + 1 < args.Length)
+            string arg = args[i];
+            if ((string.Equals(arg, "--drive", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(arg, "-d", StringComparison.OrdinalIgnoreCase)) &&
+                i + 1 < args.Length)
             {
                 return args[i + 1];
+            }
+            if (arg.StartsWith("--drive=", StringComparison.OrdinalIgnoreCase) && arg.Length > "--drive=".Length)
+            {
+                return arg["--drive=".Length..];
+            }
+            if (arg.StartsWith("-d=", StringComparison.OrdinalIgnoreCase) && arg.Length > "-d=".Length)
+            {
+                return arg["-d=".Length..];
             }
         }
 

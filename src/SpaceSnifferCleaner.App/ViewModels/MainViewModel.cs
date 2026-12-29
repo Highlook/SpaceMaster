@@ -29,6 +29,18 @@ public sealed class MainViewModel : ObservableObject
 
     private CancellationTokenSource? _operationCts;
     private long _activeScanRequestSeq;
+    private long _activePlanRequestSeq;
+    private long _selfCheckGeneration;
+    private long _selfCheckOpSeq;
+    private long _activeSelfCheckOpId;
+    private long _selfCheckCancelRequestedOpId;
+    private bool _isSelfCheckCancelling;
+    private string? _unresolvedExplicitDriveTarget;
+    private bool _showWorkspaceWithoutReport;
+    private string? _boundSelfCheckDriveRoot;
+    private string? _boundSelfCheckVolumeId;
+    private SelfCheckProfile? _boundSelfCheckProfile;
+    private string? _boundSelfCheckSessionId;
     private ScanEnvironmentContext? _lastScanEnvironment;
     private ScanReport? _lastScanReport;
     private CleanupAuditReport? _lastAuditReport;
@@ -124,7 +136,7 @@ public sealed class MainViewModel : ObservableObject
         _planBuilder = new CleanupPlanBuilder(_pathGuard);
 
         IsElevated = ElevationHelper.IsProcessElevated();
-        string rawVer = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.5.3";
+        string rawVer = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.5.4";
         AppVersion = $"v{rawVer}";
         WindowTitle = IsReadOnlyDiagnosticBuild
             ? $"SpaceSniffer Cleaner {AppVersion}（只读诊断版） — 技师级磁盘深度诊断与报告"
@@ -177,11 +189,27 @@ public sealed class MainViewModel : ObservableObject
 
         OpenSelfCheckTabCommand = new RelayCommand(() =>
         {
+            if (!HasReport && !_showWorkspaceWithoutReport)
+            {
+                _showWorkspaceWithoutReport = true;
+                OnPropertyChanged(nameof(ShowWorkspaceTabs));
+                OnPropertyChanged(nameof(ShowEmptyHome));
+                OnPropertyChanged(nameof(ShowBusyScanningPlaceholder));
+                RaiseCommandStates();
+            }
             SelectedTabIndex = 7;
             SelectedDiagnosticsSubTabIndex = 3;
         });
-        StartSelfCheckCommand = new RelayCommand(() => _ = RunSelfCheckAsync(), () => !IsSelfCheckRunning && !IsBusy);
-        CancelSelfCheckCommand = new RelayCommand(() => _selfCheckCts?.Cancel(), () => IsSelfCheckRunning);
+        ReturnToHomeCommand = new RelayCommand(() =>
+        {
+            _showWorkspaceWithoutReport = false;
+            OnPropertyChanged(nameof(ShowWorkspaceTabs));
+            OnPropertyChanged(nameof(ShowEmptyHome));
+            OnPropertyChanged(nameof(ShowBusyScanningPlaceholder));
+            RaiseCommandStates();
+        }, () => !IsBusy && !HasReport && _showWorkspaceWithoutReport);
+        StartSelfCheckCommand = new RelayCommand(() => _ = RunSelfCheckAsync(), () => !IsSelfCheckRunning && !IsBusy && SelectedDrive != null);
+        CancelSelfCheckCommand = new RelayCommand(RequestCancelSelfCheck, () => IsSelfCheckRunning && !_isSelfCheckCancelling);
         ExportAiAcceptanceBundleCommand = new RelayCommand(ExportAiAcceptanceBundleInteractive, () => _lastSelfCheckReport != null && !IsSelfCheckRunning);
         OpenAcceptanceBundleFolderCommand = new RelayCommand(OpenAcceptanceBundleFolder, () => !string.IsNullOrWhiteSpace(_lastAcceptanceZipPath));
 
@@ -198,6 +226,7 @@ public sealed class MainViewModel : ObservableObject
     }
 
     public Func<ConfirmationDialogModel, ConfirmationDialogModel?>? ConfirmCleanupCallback { get; set; }
+    public Func<string, string, bool>? ConfirmManualNotesShareCallback { get; set; }
     public Action<string, string>? NotifyInfoCallback { get; set; }
     public Action<string, string>? NotifyErrorCallback { get; set; }
     public Action<string>? CopyTextCallback { get; set; }
@@ -238,6 +267,7 @@ public sealed class MainViewModel : ObservableObject
     public ObservableCollection<AuditItemRowViewModel> AuditItemDisplayRows { get; } = [];
     public IReadOnlyList<string> AuditFilterOptions { get; } = ["全部", "已处理", "跳过/失败", "安全拦截", "未开始", "需人工恢复"];
     public ObservableCollection<AuditHistoryEntry> AuditHistory { get; } = [];
+    public ObservableCollection<string> SelfCheckSessionHistory { get; } = [];
     public ObservableCollection<SelfCheckTestResult> SelfCheckResults { get; } = [];
     public ObservableCollection<ManualCheckItemViewModel> ManualChecklist { get; } = [];
     public IReadOnlyList<SelfCheckProfile> SelfCheckProfileOptions { get; } = [SelfCheckProfile.Basic, SelfCheckProfile.StandardReadOnly, SelfCheckProfile.DeepPerformance];
@@ -288,6 +318,12 @@ public sealed class MainViewModel : ObservableObject
     public string AppVersion { get; }
     public string WindowTitle { get; }
     public bool IsReadOnlyDiagnosticBuild { get; }
+    public string HomeSafetyNoticeText => IsReadOnlyDiagnosticBuild
+        ? "只读诊断候选版：本版本已硬性禁用所有文件删除、移入回收站及系统维护执行操作，仅支持只读磁盘分析、只读计划核对与脱敏报告导出。"
+        : "提示：普通文件清理默认「移至回收站」并支持先做只读核对；不可恢复的系统维护（如更新缓存、传递优化、回收站清空、还原点、DISM）默认不勾选，须单独确认并与普通回收分批执行；受保护目录、聊天记录、个人文档与软件安装目录永不进入清理队列。";
+    public string ImmediateRankingHeading => IsReadOnlyDiagnosticBuild
+        ? "推荐核对占用最多（仅只读估算）"
+        : "推荐核对占用最多（默认移入回收站）";
     public bool IsElevated { get; }
     public string ElevationBadgeText => IsElevated ? "管理员权限" : "标准用户";
     public string ElevationBadgeBackground => IsElevated ? "#DCFCE7" : "#FEF3C7";
@@ -316,18 +352,41 @@ public sealed class MainViewModel : ObservableObject
 
             if (SetProperty(ref _selectedDrive, value))
             {
+                if (value != null)
+                {
+                    _unresolvedExplicitDriveTarget = null;
+                }
                 foreach (DriveOption d in Drives)
                 {
                     d.IsSelected = ReferenceEquals(d, value);
                 }
                 OnPropertyChanged(nameof(IsSelectedDriveSystemDrive));
-                bool changedTarget = !string.Equals(prevRoot, value?.DriveRoot, StringComparison.OrdinalIgnoreCase) ||
-                                     (!string.IsNullOrEmpty(prevVol) && !string.Equals(prevVol, value?.VolumeId, StringComparison.OrdinalIgnoreCase));
-                if (changedTarget && _lastScanReport != null)
+                OnPropertyChanged(nameof(BusyScanningTitle));
+                bool hadPreviousTarget = !string.IsNullOrEmpty(prevRoot) || !string.IsNullOrEmpty(prevVol);
+                bool changedTarget = hadPreviousTarget &&
+                                     (!string.Equals(prevRoot, value?.DriveRoot, StringComparison.OrdinalIgnoreCase) ||
+                                      (!string.IsNullOrEmpty(prevVol) && !string.Equals(prevVol, value?.VolumeId, StringComparison.OrdinalIgnoreCase)));
+                if (changedTarget)
                 {
-                    InvalidateCurrentReportAndSelection("已切换目标盘符，旧扫描结果和勾选已失效，请重新扫描。");
+                    ArchiveCurrentAuditReportToHistory();
+                    if (_lastScanReport != null || _lastReadOnlyPlan != null || ProgressPercent != 0 || HasAnySelected)
+                    {
+                        InvalidateCurrentReportAndSelection("已切换目标盘符，旧扫描结果、进度和勾选已清空，请重新扫描。");
+                    }
+                    else
+                    {
+                        ProgressPercent = 0;
+                        IsProgressIndeterminate = false;
+                        HiddenSelectedHint = string.Empty;
+                        RecalculateSelectedSummary();
+                    }
+
+                    ResetSelfCheckSessionForNewScope(
+                        "已切换目标磁盘/卷，上一会话的自检报告与人工检查清单已清空并隔离。",
+                        resetManualChecklist: true);
                 }
-                else if (value != null && !HasReport && !IsBusy)
+
+                if (value != null && !HasReport && !IsBusy && !changedTarget)
                 {
                     StatusMessage = $"当前目标：{value.DriveRoot}（{value.RoleBadge}）— 扫描为只读操作，不会删除任何文件。";
                 }
@@ -450,6 +509,12 @@ public sealed class MainViewModel : ObservableObject
             if (SetProperty(ref _isBusy, value))
             {
                 OnPropertyChanged(nameof(CanChangeDrive));
+                OnPropertyChanged(nameof(HasValidReport));
+                OnPropertyChanged(nameof(ShowEmptyHome));
+                OnPropertyChanged(nameof(ShowWorkspaceTabs));
+                OnPropertyChanged(nameof(ShowBusyScanningPlaceholder));
+                OnPropertyChanged(nameof(BusyScanningTitle));
+                OnPropertyChanged(nameof(CanSubmitPlan));
                 RaiseCommandStates();
             }
         }
@@ -484,7 +549,12 @@ public sealed class MainViewModel : ObservableObject
 
     public bool HasReport => _lastScanReport != null && !_hasActiveScanMismatch;
     public bool HasValidReport => HasReport && !IsBusy;
-    public bool ShowEmptyHome => !HasReport && !IsBusy;
+    public bool ShowWorkspaceTabs => HasReport || _showWorkspaceWithoutReport;
+    public bool ShowEmptyHome => !HasReport && !IsBusy && !_showWorkspaceWithoutReport;
+    public bool ShowBusyScanningPlaceholder => IsBusy && !HasReport && !_showWorkspaceWithoutReport;
+    public string BusyScanningTitle => SelectedDrive != null
+        ? $"正在只读扫描 {SelectedDrive.DriveRoot}（未修改任何文件）"
+        : "正在执行只读磁盘分析（未修改任何文件）";
     public bool HasAuditReport => _lastAuditReport != null;
     public bool HasAuditLogFile => !string.IsNullOrEmpty(_lastAuditReport?.MarkdownReportPath) || !string.IsNullOrEmpty(_lastAuditReport?.JsonReportPath);
     public bool HasAuditPersistenceFailure => _lastAuditReport?.AuditPersistenceFailed == true;
@@ -651,6 +721,7 @@ public sealed class MainViewModel : ObservableObject
     public RelayCommand SaveTechnicianProfileCommand { get; }
     public RelayCommand ResetTechnicianProfileCommand { get; }
     public RelayCommand OpenSelfCheckTabCommand { get; }
+    public RelayCommand ReturnToHomeCommand { get; }
     public RelayCommand StartSelfCheckCommand { get; }
     public RelayCommand CancelSelfCheckCommand { get; }
     public RelayCommand ExportAiAcceptanceBundleCommand { get; }
@@ -669,6 +740,7 @@ public sealed class MainViewModel : ObservableObject
     public void RefreshDrives()
     {
         string? prevRoot = SelectedDrive?.DriveRoot;
+        string? prevLetter = SelectedDrive?.DriveLetter;
         string? prevVolId = SelectedDrive?.VolumeId;
         string sysDriveRoot = ProtectedPathCatalog.GetDriveRoot(Environment.GetFolderPath(Environment.SpecialFolder.Windows));
 
@@ -700,24 +772,76 @@ public sealed class MainViewModel : ObservableObject
             catch { }
         }
 
-        string? desired = !string.IsNullOrWhiteSpace(prevRoot) ? prevRoot : _initialDriveArg;
         DriveOption? matched = null;
-        if (!string.IsNullOrWhiteSpace(desired))
+        DriveOption? next = null;
+        bool explicitInitialTargetMissing = false;
+        string? explicitDisplayTarget = null;
+
+        if (!string.IsNullOrWhiteSpace(prevRoot))
         {
-            string normDesired = desired.Trim().TrimEnd('\\', ':').ToUpperInvariant();
-            matched = Drives.FirstOrDefault(d => string.Equals(d.DriveLetter, normDesired, StringComparison.OrdinalIgnoreCase));
+            string normPrev = prevRoot.Trim().TrimEnd('\\', ':').ToUpperInvariant();
+            matched = Drives.FirstOrDefault(d => string.Equals(d.DriveLetter, normPrev, StringComparison.OrdinalIgnoreCase));
+            next = matched
+                ?? Drives.FirstOrDefault(d => d.IsSystemDrive)
+                ?? Drives.FirstOrDefault();
+            _unresolvedExplicitDriveTarget = null;
+        }
+        else if (!string.IsNullOrWhiteSpace(_initialDriveArg))
+        {
+            if (TryNormalizeExplicitDriveArg(_initialDriveArg, out string normLetter, out string displayRoot))
+            {
+                explicitDisplayTarget = displayRoot;
+                matched = Drives.FirstOrDefault(d => string.Equals(d.DriveLetter, normLetter, StringComparison.OrdinalIgnoreCase));
+            }
+            else
+            {
+                explicitDisplayTarget = _initialDriveArg.Trim();
+            }
+
+            if (matched != null)
+            {
+                next = matched;
+                _unresolvedExplicitDriveTarget = null;
+            }
+            else
+            {
+                // Explicit target requested via --drive is unavailable or invalid: NEVER silently fall back to system drive!
+                next = null;
+                explicitInitialTargetMissing = true;
+                _unresolvedExplicitDriveTarget = explicitDisplayTarget;
+            }
+        }
+        else
+        {
+            next = Drives.FirstOrDefault(d => d.IsSystemDrive)
+                ?? Drives.FirstOrDefault();
+            _unresolvedExplicitDriveTarget = null;
         }
 
-        DriveOption? next = matched
-            ?? Drives.FirstOrDefault(d => d.IsSystemDrive)
-            ?? Drives.FirstOrDefault();
-
-        // Detect same-drive-letter volume swap (P0-01)
-        if (!string.IsNullOrEmpty(prevVolId) && next != null &&
+        // Detect same-drive-letter volume swap OR target drive removal/fallback (P0-01)
+        bool hadPrevTarget = !string.IsNullOrEmpty(prevRoot) || !string.IsNullOrEmpty(prevVolId);
+        bool sameLetterVolumeSwap = !string.IsNullOrEmpty(prevVolId) && next != null &&
             string.Equals(prevRoot, next.DriveRoot, StringComparison.OrdinalIgnoreCase) &&
-            !string.Equals(prevVolId, next.VolumeId, StringComparison.OrdinalIgnoreCase))
+            !string.Equals(prevVolId, next.VolumeId, StringComparison.OrdinalIgnoreCase);
+        string? resolvedPrevLetter = !string.IsNullOrWhiteSpace(prevLetter)
+            ? prevLetter.Trim().TrimEnd('\\', ':').ToUpperInvariant()
+            : (!string.IsNullOrWhiteSpace(prevRoot) && prevRoot.Length >= 1 ? prevRoot[..1].ToUpperInvariant() : null);
+        bool driveRemovedOrSwitched = hadPrevTarget &&
+            (next == null ||
+             (!string.IsNullOrEmpty(resolvedPrevLetter) &&
+              !string.Equals(resolvedPrevLetter, next.DriveLetter, StringComparison.OrdinalIgnoreCase)));
+
+        if (sameLetterVolumeSwap || driveRemovedOrSwitched)
         {
-            InvalidateCurrentReportAndSelection("检测到同盘符更换了移动磁盘，旧扫描结果和勾选已失效。");
+            string reason = sameLetterVolumeSwap
+                ? "检测到同盘符更换了移动磁盘，旧扫描结果、进度和勾选已清空。"
+                : "原目标磁盘已移除或切换，旧扫描结果、进度和勾选已清空。";
+            string scReason = sameLetterVolumeSwap
+                ? "检测到同盘符更换了移动磁盘，上一会话的自检报告、导出位置与人工检查清单已清空并隔离。"
+                : "原目标磁盘已移除或切换，上一会话的自检报告、导出位置与人工检查清单已清空并隔离。";
+            ArchiveCurrentAuditReportToHistory();
+            InvalidateCurrentReportAndSelection(reason);
+            ResetSelfCheckSessionForNewScope(scReason, resetManualChecklist: true);
         }
 
         _selectedDrive = next;
@@ -731,11 +855,46 @@ public sealed class MainViewModel : ObservableObject
         {
             IncludeDism = false;
         }
-        if (next != null && !HasReport && !IsBusy)
+        if (explicitInitialTargetMissing)
+        {
+            string missingMsg = $"指定的磁盘（{explicitDisplayTarget}）不存在、已移除或尚未就绪，请重新选择目标磁盘。";
+            StatusMessage = missingMsg;
+            SessionBannerText = missingMsg;
+            SelfCheckStatusText = missingMsg;
+        }
+        else if (next == null && !IsBusy)
+        {
+            StatusMessage = "当前未检测到可用磁盘，请接入磁盘后点击刷新。";
+        }
+        else if (next != null && !HasReport && !IsBusy && !sameLetterVolumeSwap && !driveRemovedOrSwitched)
         {
             StatusMessage = $"当前目标：{next.DriveRoot}（{next.RoleBadge}）— 扫描为只读操作，不会删除任何文件。";
         }
         RaiseCommandStates();
+    }
+
+    private static bool TryNormalizeExplicitDriveArg(string raw, out string driveLetter, out string displayRoot)
+    {
+        driveLetter = string.Empty;
+        displayRoot = string.Empty;
+        if (string.IsNullOrWhiteSpace(raw)) return false;
+        string trimmed = raw.Trim().Trim('"');
+        if (trimmed.Length == 1 && char.IsLetter(trimmed[0]))
+        {
+            driveLetter = char.ToUpperInvariant(trimmed[0]).ToString();
+            displayRoot = $"{driveLetter}:\\";
+            return true;
+        }
+        if (trimmed.Length >= 2 && char.IsLetter(trimmed[0]) && trimmed[1] == ':')
+        {
+            if (trimmed.Length == 2 || (trimmed.Length == 3 && trimmed[2] is '\\' or '/'))
+            {
+                driveLetter = char.ToUpperInvariant(trimmed[0]).ToString();
+                displayRoot = $"{driveLetter}:\\";
+                return true;
+            }
+        }
+        return false;
     }
 
     public void LoadReportForTest(ScanReport report, ScanEnvironmentContext env)
@@ -749,15 +908,71 @@ public sealed class MainViewModel : ObservableObject
 
     public void InvalidateCurrentReportAndSelection(string reason)
     {
+        Interlocked.Increment(ref _activeScanRequestSeq);
+        Interlocked.Increment(ref _activePlanRequestSeq);
         _selectionStore.Invalidate(reason);
         _lastScanReport = null;
         _lastScanEnvironment = null;
         BumpSelectionRevision(invalidatePlan: true);
         _hasActiveScanMismatch = true;
+        _showWorkspaceWithoutReport = false;
         ClearAllResultCollections();
+        IsProgressIndeterminate = false;
+        ProgressPercent = 0;
+        HiddenSelectedHint = string.Empty;
         SessionBannerText = reason;
         StatusMessage = reason;
+        RecalculateSelectedSummary();
         NotifyReportStateChanged();
+    }
+
+    private void ResetManualChecklistItems()
+    {
+        foreach (ManualCheckItemViewModel item in ManualChecklist)
+        {
+            item.Status = ManualCheckStatus.Unchecked;
+            item.Note = string.Empty;
+        }
+    }
+
+    private void ArchiveCurrentSelfCheckReportIfPresent()
+    {
+        if (_lastSelfCheckReport == null) return;
+        string driveLabel = string.IsNullOrWhiteSpace(_boundSelfCheckDriveRoot) ? "未绑定盘符" : _boundSelfCheckDriveRoot!;
+        string volLabel = string.IsNullOrWhiteSpace(_boundSelfCheckVolumeId) ? "unknown-vol" : _boundSelfCheckVolumeId!;
+        string entry = $"[{_lastSelfCheckReport.SessionId}] 目标={driveLabel} ({volLabel}) 档位={_lastSelfCheckReport.Profile} PASS={_lastSelfCheckReport.Results.Count(r => r.Status == SelfCheckItemStatus.PASS)}";
+        if (!SelfCheckSessionHistory.Contains(entry))
+        {
+            SelfCheckSessionHistory.Insert(0, entry);
+        }
+    }
+
+    private void ResetSelfCheckSessionForNewScope(string reason, bool resetManualChecklist)
+    {
+        Interlocked.Increment(ref _selfCheckGeneration);
+        if (IsSelfCheckRunning)
+        {
+            _isSelfCheckCancelling = true;
+        }
+        try { _selfCheckCts?.Cancel(); } catch { }
+        ArchiveCurrentSelfCheckReportIfPresent();
+        _lastSelfCheckReport = null;
+        _lastAcceptanceZipPath = null;
+        SelfCheckExportFolderOverride = null;
+        _boundSelfCheckDriveRoot = null;
+        _boundSelfCheckVolumeId = null;
+        _boundSelfCheckProfile = null;
+        _boundSelfCheckSessionId = null;
+        SelfCheckResults.Clear();
+        SelfCheckProgressPercent = 0;
+        if (resetManualChecklist)
+        {
+            ResetManualChecklistItems();
+        }
+        SelfCheckStatusText = reason;
+        OnPropertyChanged(nameof(LastSelfCheckReport));
+        OnPropertyChanged(nameof(LastAcceptanceZipPath));
+        RaiseCommandStates();
     }
 
     private void BumpSelectionRevision(bool invalidatePlan)
@@ -1541,6 +1756,7 @@ public sealed class MainViewModel : ObservableObject
         }
 
         long capturedRev = Volatile.Read(ref _selectionRevision);
+        long planSeq = Interlocked.Increment(ref _activePlanRequestSeq);
         ScanCandidateItem[] snapshotSelected = GetUniqueSelectedCandidates().ToArray();
         IReadOnlyDictionary<string, string> snapshotRetained = _selectionStore.GetRetainedCopyMap();
         string capturedDriveRoot = SelectedDrive.DriveRoot;
@@ -1553,8 +1769,20 @@ public sealed class MainViewModel : ObservableObject
 
         _isBuildingPlan = true;
         IsBusy = true;
-        IsProgressIndeterminate = true;
-        StatusMessage = "正在核对并冻结执行计划...";
+        IsProgressIndeterminate = snapshotSelected.Length <= 1;
+        ProgressPercent = 0;
+        StatusMessage = $"正在核对并冻结执行计划（共 {snapshotSelected.Length} 项）...";
+
+        var planProgress = new Progress<(int CurrentItem, int TotalItems, int FilesProcessed, string Stage)>(p =>
+        {
+            if (planSeq != Volatile.Read(ref _activePlanRequestSeq) || ct.IsCancellationRequested) return;
+            if (p.TotalItems > 0)
+            {
+                IsProgressIndeterminate = false;
+                ProgressPercent = Math.Clamp((int)Math.Round((p.CurrentItem * 100.0) / p.TotalItems), 0, 99);
+            }
+            StatusMessage = p.Stage;
+        });
 
         CleanupPlan plan;
         try
@@ -1572,16 +1800,23 @@ public sealed class MainViewModel : ObservableObject
                 duplicateGroups: capturedReport.DuplicateGroups,
                 cancellationToken: ct,
                 retainedCopyOverrides: snapshotRetained,
-                selectionRevision: capturedRev), ct);
+                selectionRevision: capturedRev,
+                progress: planProgress), ct);
         }
         catch (OperationCanceledException)
         {
-            StatusMessage = "已取消计划核对。";
+            _lastReadOnlyPlan = null;
+            ProgressPercent = 0;
+            StatusMessage = "已取消计划核对，目标盘已解锁。";
+            RecalculateSelectedSummary();
             return;
         }
         catch (Exception ex)
         {
+            _lastReadOnlyPlan = null;
+            ProgressPercent = 0;
             StatusMessage = $"核对计划失败：{ex.Message}";
+            RecalculateSelectedSummary();
             NotifyErrorCallback?.Invoke("核对计划失败", ex.Message);
             return;
         }
@@ -1593,18 +1828,23 @@ public sealed class MainViewModel : ObservableObject
             RaiseCommandStates();
         }
 
-        // Discard stale plan if selection/exclusion/drive/report changed during async build
-        if (Volatile.Read(ref _selectionRevision) != capturedRev ||
+        // Discard stale or cancelled plan BEFORE mutating state or opening any dialog!
+        if (ct.IsCancellationRequested ||
+            planSeq != Volatile.Read(ref _activePlanRequestSeq) ||
+            Volatile.Read(ref _selectionRevision) != capturedRev ||
             !ReferenceEquals(_lastScanReport, capturedReport) ||
             SelectedDrive == null ||
             !string.Equals(SelectedDrive.DriveRoot, capturedDriveRoot, StringComparison.OrdinalIgnoreCase) ||
             !string.Equals(SelectedDrive.VolumeId, capturedVolumeId, StringComparison.OrdinalIgnoreCase))
         {
             _lastReadOnlyPlan = null;
-            StatusMessage = "选择已改变，请重新核对。";
+            ProgressPercent = 0;
+            RecalculateSelectedSummary();
+            StatusMessage = ct.IsCancellationRequested ? "已取消计划核对，目标盘已解锁。" : "选择已改变，请重新核对。";
             return;
         }
 
+        ProgressPercent = 100;
         _lastReadOnlyPlan = plan;
         RecalculateSelectedSummary();
 
@@ -1708,6 +1948,7 @@ public sealed class MainViewModel : ObservableObject
         else
         {
             boundRev = currentRev;
+            long execPlanSeq = Interlocked.Increment(ref _activePlanRequestSeq);
             boundSelected = GetUniqueSelectedCandidates().ToArray();
             boundRetained = _selectionStore.GetRetainedCopyMap();
 
@@ -1739,7 +1980,9 @@ public sealed class MainViewModel : ObservableObject
             }
             catch (OperationCanceledException)
             {
-                StatusMessage = "已取消计划核对。";
+                _lastReadOnlyPlan = null;
+                ProgressPercent = 0;
+                StatusMessage = "已取消计划核对，目标盘已解锁。";
                 return;
             }
             finally
@@ -1750,13 +1993,17 @@ public sealed class MainViewModel : ObservableObject
                 RaiseCommandStates();
             }
 
-            if (Volatile.Read(ref _selectionRevision) != boundRev ||
+            if (buildCt.IsCancellationRequested ||
+                execPlanSeq != Volatile.Read(ref _activePlanRequestSeq) ||
+                Volatile.Read(ref _selectionRevision) != boundRev ||
                 !ReferenceEquals(_lastScanReport, capturedReport) ||
                 SelectedDrive == null ||
-                !string.Equals(SelectedDrive.DriveRoot, capturedDriveRoot, StringComparison.OrdinalIgnoreCase))
+                !string.Equals(SelectedDrive.DriveRoot, capturedDriveRoot, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(SelectedDrive.VolumeId, capturedVolumeId, StringComparison.OrdinalIgnoreCase))
             {
                 _lastReadOnlyPlan = null;
-                StatusMessage = "选择已改变，请重新核对。";
+                ProgressPercent = 0;
+                StatusMessage = buildCt.IsCancellationRequested ? "已取消计划核对，目标盘已解锁。" : "选择已改变，请重新核对。";
                 return;
             }
         }
@@ -2090,6 +2337,8 @@ public sealed class MainViewModel : ObservableObject
     public void CancelCurrentOperation()
     {
         if (!IsBusy) return;
+        Interlocked.Increment(ref _activeScanRequestSeq);
+        Interlocked.Increment(ref _activePlanRequestSeq);
         StatusMessage = "正在取消当前操作...";
         _operationCts?.Cancel();
     }
@@ -2143,9 +2392,12 @@ public sealed class MainViewModel : ObservableObject
     {
         OnPropertyChanged(nameof(HasReport));
         OnPropertyChanged(nameof(HasValidReport));
+        OnPropertyChanged(nameof(ShowWorkspaceTabs));
         OnPropertyChanged(nameof(ShowEmptyHome));
+        OnPropertyChanged(nameof(ShowBusyScanningPlaceholder));
         OnPropertyChanged(nameof(HasAnySelected));
         OnPropertyChanged(nameof(CanSubmitPlan));
+        OnPropertyChanged(nameof(SelectedTabHeader));
         RaiseCommandStates();
     }
 
@@ -2178,6 +2430,7 @@ public sealed class MainViewModel : ObservableObject
         ExcludeParentDirCommand.RaiseCanExecuteChanged();
         SaveTechnicianProfileCommand.RaiseCanExecuteChanged();
         ResetTechnicianProfileCommand.RaiseCanExecuteChanged();
+        ReturnToHomeCommand?.RaiseCanExecuteChanged();
         StartSelfCheckCommand?.RaiseCanExecuteChanged();
         CancelSelfCheckCommand?.RaiseCanExecuteChanged();
         ExportAiAcceptanceBundleCommand?.RaiseCanExecuteChanged();
@@ -2515,14 +2768,76 @@ public sealed class MainViewModel : ObservableObject
     private static string FormatNullableBytes(long? bytes) =>
         bytes.HasValue ? AuditReportWriter.FormatBytes(bytes.Value) : "未知";
 
+    public void CancelActiveOperationsForClose()
+    {
+        RequestCancelSelfCheck();
+        try { _operationCts?.Cancel(); } catch (ObjectDisposedException) { }
+    }
+
+    private void RequestCancelSelfCheck()
+    {
+        long activeOp = Volatile.Read(ref _activeSelfCheckOpId);
+        if (!IsSelfCheckRunning || activeOp == 0)
+        {
+            return;
+        }
+
+        _isSelfCheckCancelling = true;
+        Volatile.Write(ref _selfCheckCancelRequestedOpId, activeOp);
+        Interlocked.Increment(ref _selfCheckGeneration);
+        SelfCheckStatusText = "正在取消只读自检，请稍候...";
+        try { _selfCheckCts?.Cancel(); } catch (ObjectDisposedException) { }
+        RaiseCommandStates();
+    }
+
     public async Task<SelfCheckRunReport?> RunSelfCheckAsync(
         SelfCheckProfile? profileOverride = null,
         bool isSyntheticFixture = false)
     {
-        if (IsSelfCheckRunning) return _lastSelfCheckReport;
-        _selfCheckCts?.Dispose();
-        _selfCheckCts = new CancellationTokenSource();
-        CancellationToken ct = _selfCheckCts.Token;
+        if (IsSelfCheckRunning || Volatile.Read(ref _activeSelfCheckOpId) != 0)
+        {
+            return _lastSelfCheckReport;
+        }
+
+        string? capturedDriveRoot = SelectedDrive?.DriveRoot;
+        string? capturedVolumeId = SelectedDrive?.VolumeId;
+        if (capturedDriveRoot == null)
+        {
+            if (!string.IsNullOrWhiteSpace(_unresolvedExplicitDriveTarget))
+            {
+                SelfCheckStatusText = $"指定的磁盘（{_unresolvedExplicitDriveTarget}）不存在、已移除或尚未就绪，请重新选择目标磁盘后再运行只读自检。";
+                RaiseCommandStates();
+                return null;
+            }
+            if (!isSyntheticFixture)
+            {
+                SelfCheckStatusText = "当前未选择目标磁盘，请先选择有效目标磁盘后再运行只读自检。";
+                RaiseCommandStates();
+                return null;
+            }
+        }
+
+        long opId = Interlocked.Increment(ref _selfCheckOpSeq);
+        long runGen = Interlocked.Increment(ref _selfCheckGeneration);
+        Volatile.Write(ref _activeSelfCheckOpId, opId);
+        _isSelfCheckCancelling = false;
+
+        ArchiveCurrentSelfCheckReportIfPresent();
+        _lastSelfCheckReport = null;
+        _lastAcceptanceZipPath = null;
+        // R7: Starting a brand-new self-check session (even on the same volume) must NOT inherit the previous session's export folder override.
+        SelfCheckExportFolderOverride = null;
+        _boundSelfCheckDriveRoot = null;
+        _boundSelfCheckVolumeId = null;
+        _boundSelfCheckProfile = null;
+        _boundSelfCheckSessionId = null;
+        ResetManualChecklistItems();
+        OnPropertyChanged(nameof(LastSelfCheckReport));
+        OnPropertyChanged(nameof(LastAcceptanceZipPath));
+
+        var localCts = new CancellationTokenSource();
+        _selfCheckCts = localCts;
+        CancellationToken ct = localCts.Token;
 
         IsSelfCheckRunning = true;
         SelfCheckProgressPercent = 5;
@@ -2534,7 +2849,7 @@ public sealed class MainViewModel : ObservableObject
             SelfCheckProfile profile = profileOverride ?? SelectedSelfCheckProfile;
             (double? wDip, double? hDip, double? dpiPct, double? swPx, double? shPx) =
                 UiMetricsProvider != null ? UiMetricsProvider() : (null, null, null, null, null);
-            string targetDrive = SelectedDrive?.DriveRoot
+            string targetDrive = capturedDriveRoot
                                  ?? Path.GetPathRoot(Environment.SystemDirectory)
                                  ?? @"C:\";
             var opts = new SelfCheckOptions(
@@ -2552,55 +2867,144 @@ public sealed class MainViewModel : ObservableObject
 
             var progress = new Progress<(int Percent, string Stage, string Message)>(p =>
             {
+                if (Volatile.Read(ref _activeSelfCheckOpId) != opId ||
+                    runGen != Volatile.Read(ref _selfCheckGeneration) ||
+                    ct.IsCancellationRequested)
+                {
+                    return;
+                }
                 SelfCheckProgressPercent = p.Percent;
                 SelfCheckStatusText = $"[{p.Stage}] {p.Message}";
             });
 
             SelfCheckRunReport report = await Task.Run(() => _selfCheckService.RunAsync(opts, progress, ct), ct);
+
+            // Prevent late or cross-target callback from contaminating current session
+            bool targetSwitchedDuringRun =
+                capturedDriveRoot != null &&
+                (SelectedDrive == null ||
+                 !string.Equals(SelectedDrive.DriveRoot, capturedDriveRoot, StringComparison.OrdinalIgnoreCase) ||
+                 (!string.IsNullOrEmpty(capturedVolumeId) && !string.Equals(SelectedDrive.VolumeId, capturedVolumeId, StringComparison.OrdinalIgnoreCase)));
+
+            if (ct.IsCancellationRequested ||
+                runGen != Volatile.Read(ref _selfCheckGeneration) ||
+                targetSwitchedDuringRun)
+            {
+                if (Volatile.Read(ref _activeSelfCheckOpId) == opId)
+                {
+                    SelfCheckProgressPercent = 0;
+                    if (!targetSwitchedDuringRun && Volatile.Read(ref _selfCheckCancelRequestedOpId) == opId)
+                    {
+                        SelfCheckStatusText = "只读自检已取消（未修改任何文件，本轮未产生可导出报告）。";
+                    }
+                }
+                return null;
+            }
+
             _lastSelfCheckReport = report;
+            _boundSelfCheckDriveRoot = capturedDriveRoot;
+            _boundSelfCheckVolumeId = capturedVolumeId;
+            _boundSelfCheckProfile = profile;
+            _boundSelfCheckSessionId = report.SessionId;
+            OnPropertyChanged(nameof(LastSelfCheckReport));
             foreach (SelfCheckTestResult r in report.Results)
             {
                 SelfCheckResults.Add(r);
             }
 
-            int passCount = report.Results.Count(r => r.Status == SelfCheckItemStatus.PASS);
-            int warnCount = report.Results.Count(r => r.Status == SelfCheckItemStatus.WARNING);
-            int failCount = report.Results.Count(r => r.Status == SelfCheckItemStatus.FAIL);
+            string summaryLine = AiAcceptanceBundleExporter.FormatStatusSummaryLine(report.Results);
             SelfCheckProgressPercent = 100;
-            SelfCheckStatusText = $"只读自检完成：PASS {passCount} / WARNING {warnCount} / FAIL {failCount}。可点击「导出 AI 验收包」生成脱敏证据压缩包。";
+            SelfCheckStatusText = $"只读自检完成（会话 {report.SessionId}，导出前共 {report.Results.Count} 项，A23 待导出）：{summaryLine}。可点击「导出 AI 验收包」生成脱敏证据压缩包。";
             return report;
         }
         catch (OperationCanceledException)
         {
-            SelfCheckProgressPercent = 0;
-            SelfCheckStatusText = "只读自检已取消（未修改任何文件）。";
-            return _lastSelfCheckReport;
+            if (Volatile.Read(ref _activeSelfCheckOpId) == opId)
+            {
+                SelfCheckProgressPercent = 0;
+                if (Volatile.Read(ref _selfCheckCancelRequestedOpId) == opId)
+                {
+                    SelfCheckStatusText = "只读自检已取消（未修改任何文件，本轮未产生可导出报告）。";
+                }
+            }
+            return null;
         }
         catch (Exception ex)
         {
-            SelfCheckProgressPercent = 0;
-            SelfCheckStatusText = $"只读自检出现异常：{DiagnosticPrivacySanitizer.RedactFreeText(ex.Message)}";
-            return _lastSelfCheckReport;
+            if (Volatile.Read(ref _activeSelfCheckOpId) == opId)
+            {
+                SelfCheckProgressPercent = 0;
+                if (Volatile.Read(ref _selfCheckCancelRequestedOpId) == opId)
+                {
+                    SelfCheckStatusText = "只读自检已取消（未修改任何文件，本轮未产生可导出报告）。";
+                }
+                else if (!ct.IsCancellationRequested && runGen == Volatile.Read(ref _selfCheckGeneration))
+                {
+                    SelfCheckStatusText = $"只读自检出现异常：{DiagnosticPrivacySanitizer.RedactFreeText(ex.Message)}";
+                }
+            }
+            return null;
         }
         finally
         {
-            IsSelfCheckRunning = false;
+            if (Interlocked.CompareExchange(ref _activeSelfCheckOpId, 0, opId) == opId)
+            {
+                _isSelfCheckCancelling = false;
+                if (ReferenceEquals(_selfCheckCts, localCts))
+                {
+                    _selfCheckCts = null;
+                }
+                IsSelfCheckRunning = false;
+            }
+            try { localCts.Dispose(); } catch { }
             RaiseCommandStates();
         }
+    }
+
+    public IReadOnlyList<(string Id, string OriginalNote, string SanitizedNote, bool WasRedacted)> PreviewRedactedManualChecklist()
+    {
+        var list = new List<(string, string, string, bool)>(ManualChecklist.Count);
+        foreach (ManualCheckItemViewModel item in ManualChecklist)
+        {
+            string orig = item.Note ?? string.Empty;
+            string sanitized = string.IsNullOrWhiteSpace(orig) ? string.Empty : DiagnosticPrivacySanitizer.RedactFreeText(orig);
+            list.Add((item.Id, orig, sanitized, !string.Equals(orig, sanitized, StringComparison.Ordinal)));
+        }
+        return list;
     }
 
     public AiAcceptanceExportResult ExportAiAcceptanceBundleToDirectory(
         string targetDirectory,
         IReadOnlyList<string>? extraForbiddenTokens = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default) =>
+        ExportAiAcceptanceBundleToDirectoryCore(targetDirectory, extraForbiddenTokens, confirmedManualChecklistOverride: null, cancellationToken);
+
+    private AiAcceptanceExportResult ExportAiAcceptanceBundleToDirectoryCore(
+        string targetDirectory,
+        IReadOnlyList<string>? extraForbiddenTokens,
+        IReadOnlyList<ManualCheckItem>? confirmedManualChecklistOverride,
+        CancellationToken cancellationToken)
     {
         if (_lastSelfCheckReport == null)
         {
-            return new AiAcceptanceExportResult(false, null, "尚未运行只读自检，请先完成检测后再导出。", null, false, 0, null);
+            return new AiAcceptanceExportResult(false, null, "尚未运行只读自检，或目标盘已切换导致旧会话失效，请先完成当前目标检测后再导出。", null, false, 0, null);
         }
 
-        // Sync latest user-entered manual checklist selections without re-running self-check or scanning!
-        IReadOnlyList<ManualCheckItem> syncedManual = ManualChecklist.Select(m => m.ToModel()).ToArray();
+        if (_boundSelfCheckDriveRoot != null && SelectedDrive != null &&
+            (!string.Equals(_boundSelfCheckDriveRoot, SelectedDrive.DriveRoot, StringComparison.OrdinalIgnoreCase) ||
+             (!string.IsNullOrEmpty(_boundSelfCheckVolumeId) && !string.Equals(_boundSelfCheckVolumeId, SelectedDrive.VolumeId, StringComparison.OrdinalIgnoreCase))))
+        {
+            return new AiAcceptanceExportResult(false, null, "当前选中的磁盘/卷与本轮自检会话不一致，已阻断跨会话导出，请先对当前目标重新执行只读自检。", null, false, 0, null);
+        }
+
+        if (!string.IsNullOrEmpty(_boundSelfCheckSessionId) &&
+            !string.Equals(_boundSelfCheckSessionId, _lastSelfCheckReport.SessionId, StringComparison.Ordinal))
+        {
+            return new AiAcceptanceExportResult(false, null, "自检会话标识不一致，已阻断导出，请重新运行只读自检。", null, false, 0, null);
+        }
+
+        // Use exact confirmed immutable snapshot when invoked from interactive preview; otherwise sync latest manual checklist without re-scanning.
+        IReadOnlyList<ManualCheckItem> syncedManual = confirmedManualChecklistOverride ?? ManualChecklist.Select(m => m.ToModel()).ToArray();
         SelfCheckRunReport reportToExport = _lastSelfCheckReport with { ManualChecklist = syncedManual };
 
         var exporter = new AiAcceptanceBundleExporter();
@@ -2609,12 +3013,16 @@ public sealed class MainViewModel : ObservableObject
         {
             _lastSelfCheckReport = res.UpdatedReport;
             _lastAcceptanceZipPath = res.ZipPath;
+            OnPropertyChanged(nameof(LastSelfCheckReport));
+            OnPropertyChanged(nameof(LastAcceptanceZipPath));
             SelfCheckResults.Clear();
             foreach (SelfCheckTestResult r in res.UpdatedReport.Results)
             {
                 SelfCheckResults.Add(r);
             }
-            SelfCheckStatusText = $"AI 验收包已导出并完成回读校验（{res.VerifiedFileCount} 个文件）：{Path.GetFileName(res.ZipPath)}（未重复扫描）。";
+            string postSummary = AiAcceptanceBundleExporter.FormatStatusSummaryLine(res.UpdatedReport.Results);
+            string shaShort = string.IsNullOrWhiteSpace(res.ZipSha256) ? string.Empty : $"，SHA256={res.ZipSha256[..Math.Min(12, res.ZipSha256.Length)]}...";
+            SelfCheckStatusText = $"AI 验收包已导出并完成回读校验（{res.VerifiedFileCount} 个文件{shaShort}）：{Path.GetFileName(res.ZipPath)}（导出后统计：{postSummary}，未重复扫描）。";
         }
         else
         {
@@ -2626,17 +3034,212 @@ public sealed class MainViewModel : ObservableObject
         return res;
     }
 
+    private sealed record ImmutableManualShareSnapshot(
+        string SessionId,
+        string? DriveRoot,
+        string? VolumeId,
+        IReadOnlyList<(string Id, ManualCheckStatus Status, string OriginalNote)> RawItems,
+        IReadOnlyList<ManualCheckItem> ConfirmedSanitizedChecklist,
+        IReadOnlyList<(string Id, string OriginalNote, string SanitizedNote, bool WasRedacted)> NonEmptyNotes,
+        string PreviewMessage);
+
+    private ImmutableManualShareSnapshot CaptureImmutableManualShareSnapshot(SelfCheckRunReport report)
+    {
+        var rawItems = new List<(string, ManualCheckStatus, string)>(ManualChecklist.Count);
+        var confirmedChecklist = new List<ManualCheckItem>(ManualChecklist.Count);
+        var nonEmptyNotes = new List<(string, string, string, bool)>();
+
+        foreach (ManualCheckItemViewModel item in ManualChecklist)
+        {
+            string orig = item.Note ?? string.Empty;
+            string sanitized = string.IsNullOrWhiteSpace(orig) ? string.Empty : DiagnosticPrivacySanitizer.RedactFreeText(orig);
+            rawItems.Add((item.Id, item.Status, orig));
+            confirmedChecklist.Add(item.ToModel() with { Note = sanitized });
+            if (!string.IsNullOrWhiteSpace(orig))
+            {
+                nonEmptyNotes.Add((item.Id, orig, sanitized, !string.Equals(orig, sanitized, StringComparison.Ordinal)));
+            }
+        }
+
+        string previewMsg = nonEmptyNotes.Count > 0 ? BuildManualNotesSharePreviewMessage(nonEmptyNotes) : string.Empty;
+        return new ImmutableManualShareSnapshot(
+            SessionId: report.SessionId,
+            DriveRoot: SelectedDrive?.DriveRoot,
+            VolumeId: SelectedDrive?.VolumeId,
+            RawItems: rawItems,
+            ConfirmedSanitizedChecklist: confirmedChecklist,
+            NonEmptyNotes: nonEmptyNotes,
+            PreviewMessage: previewMsg);
+    }
+
+    private bool IsShareSnapshotStillCurrent(ImmutableManualShareSnapshot snapshot)
+    {
+        if (_lastSelfCheckReport == null ||
+            !string.Equals(_lastSelfCheckReport.SessionId, snapshot.SessionId, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (!string.Equals(SelectedDrive?.DriveRoot, snapshot.DriveRoot, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(SelectedDrive?.VolumeId, snapshot.VolumeId, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (ManualChecklist.Count != snapshot.RawItems.Count)
+        {
+            return false;
+        }
+
+        for (int i = 0; i < ManualChecklist.Count; i++)
+        {
+            var cur = ManualChecklist[i];
+            var snap = snapshot.RawItems[i];
+            if (!string.Equals(cur.Id, snap.Id, StringComparison.Ordinal) ||
+                cur.Status != snap.Status ||
+                !string.Equals(cur.Note ?? string.Empty, snap.OriginalNote, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex ManualNotePhoneRegex = new(
+        @"(?<!\d)(?:\+?86[-\s]?)?1[3-9]\d(?:[-\s]?\d{4}){2}(?!\d)",
+        System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    private static readonly System.Text.RegularExpressions.Regex ManualNoteChinaIdRegex = new(
+        @"(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?!\d)",
+        System.Text.RegularExpressions.RegexOptions.Compiled);
+
+    private static bool ContainsSuspectedPersonalNumber(string text) =>
+        !string.IsNullOrWhiteSpace(text) &&
+        (ManualNotePhoneRegex.IsMatch(text) || ManualNoteChinaIdRegex.IsMatch(text));
+
+    public string BuildManualNotesSharePreviewMessage(
+        IReadOnlyList<(string Id, string OriginalNote, string SanitizedNote, bool WasRedacted)> nonEmptyNotes)
+    {
+        int redactedCount = nonEmptyNotes.Count(n => n.WasRedacted);
+        bool anyResidualViolation = false;
+        bool anySuspectedPersonalNumber = false;
+        var sb = new System.Text.StringBuilder();
+        sb.AppendLine($"导出前请逐条完整核对以下人工体验备注的脱敏预览（共 {nonEmptyNotes.Count} 条，其中 {redactedCount} 条已自动脱敏；以下展示全部待导出内容，未做任何截断）：");
+        sb.AppendLine();
+        foreach (var item in nonEmptyNotes)
+        {
+            IReadOnlyList<string> remaining = DiagnosticPrivacySanitizer.FindPrivacyViolations(item.SanitizedNote);
+            bool suspectedNumber = ContainsSuspectedPersonalNumber(item.SanitizedNote);
+            string tag;
+            if (remaining.Count > 0)
+            {
+                anyResidualViolation = true;
+                tag = "[仍含疑似敏感信息，导出将被拦截]";
+            }
+            else if (suspectedNumber)
+            {
+                anySuspectedPersonalNumber = true;
+                tag = item.WasRedacted
+                    ? "[已自动脱敏；另含疑似电话/证件号码，建议核对或清除]"
+                    : "[含疑似电话/证件号码，建议核对或清除]";
+            }
+            else if (item.WasRedacted)
+            {
+                tag = "[已自动脱敏]";
+            }
+            else
+            {
+                tag = "[原样保留]";
+            }
+
+            // Show 100% of the sanitized note (NO truncation / NO ellipsis!) so the user sees every character that will be shipped in the ZIP.
+            string fullNormalized = item.SanitizedNote
+                .Replace("\r\n", "\n", StringComparison.Ordinal)
+                .Replace("\r", "\n", StringComparison.Ordinal)
+                .Trim();
+            string displayBody = fullNormalized.Contains('\n')
+                ? fullNormalized.Replace("\n", "\n    ", StringComparison.Ordinal)
+                : fullNormalized;
+            sb.AppendLine($"- {item.Id} {tag}：{displayBody}");
+        }
+
+        sb.AppendLine();
+        if (anyResidualViolation)
+        {
+            sb.AppendLine("警告：检测到上述备注仍存在未消除的疑似敏感项；即使继续，隐私门禁也会拒绝生成可分享压缩包。");
+        }
+        if (anySuspectedPersonalNumber)
+        {
+            sb.AppendLine("提醒：检测到上述备注包含疑似手机号或证件号码，若属客户私人信息请先选择「取消导出并保留草稿」清除后再重导。");
+        }
+        sb.AppendLine("若不确定内容是否包含客户姓名、手机号等未自动识别的隐私信息，请取消导出；取消后会保留当前自检结果与本地草稿，修改后可直接重新导出。");
+        sb.Append("确认以上完整脱敏预览安全并继续导出可分享 AI 验收包吗？");
+        return sb.ToString();
+    }
+
     private void ExportAiAcceptanceBundleInteractive()
     {
         string targetDir = !string.IsNullOrWhiteSpace(SelfCheckExportFolderOverride)
             ? SelfCheckExportFolderOverride!
             : Path.Combine(AuditReportWriter.GetDefaultLogDirectory(), "AcceptanceBundles");
-        AiAcceptanceExportResult res = ExportAiAcceptanceBundleToDirectory(targetDir);
+
+        bool sessionReadyForPreview = _lastSelfCheckReport != null &&
+            (_boundSelfCheckDriveRoot == null || SelectedDrive == null ||
+             (string.Equals(_boundSelfCheckDriveRoot, SelectedDrive.DriveRoot, StringComparison.OrdinalIgnoreCase) &&
+              (string.IsNullOrEmpty(_boundSelfCheckVolumeId) || string.Equals(_boundSelfCheckVolumeId, SelectedDrive.VolumeId, StringComparison.OrdinalIgnoreCase)))) &&
+            (string.IsNullOrEmpty(_boundSelfCheckSessionId) ||
+             string.Equals(_boundSelfCheckSessionId, _lastSelfCheckReport.SessionId, StringComparison.Ordinal));
+
+        IReadOnlyList<ManualCheckItem>? confirmedChecklistOverride = null;
+        if (sessionReadyForPreview && _lastSelfCheckReport != null)
+        {
+            ImmutableManualShareSnapshot snapshot = CaptureImmutableManualShareSnapshot(_lastSelfCheckReport);
+            if (snapshot.NonEmptyNotes.Count > 0)
+            {
+                if (ConfirmManualNotesShareCallback == null)
+                {
+                    SelfCheckStatusText = "导出已中止：包含人工备注但未完成分享前逐条预览确认（已保留本地草稿与自检结果）。";
+                    NotifyErrorCallback?.Invoke(
+                        "需要分享前预览确认",
+                        "检测到非空人工体验备注，必须先逐条完整预览脱敏结果并经人工明确确认后才可导出可分享验收包。本地草稿与自检结果已保留。");
+                    RaiseCommandStates();
+                    return;
+                }
+
+                bool approved = ConfirmManualNotesShareCallback("分享前人工备注脱敏预览确认", snapshot.PreviewMessage);
+                if (!approved)
+                {
+                    SelfCheckStatusText = "已取消导出 AI 验收包（已保留本次自检结果与人工备注草稿，可修改后重新导出）。";
+                    RaiseCommandStates();
+                    return;
+                }
+
+                // Invalidate confirmation if notes, drive, volume, or session changed after preview was generated!
+                if (!IsShareSnapshotStillCurrent(snapshot))
+                {
+                    SelfCheckStatusText = "导出已中止：预览确认期间人工备注、目标磁盘/卷或自检会话发生变化，原确认已失效，请重新核对预览后再导出。";
+                    NotifyErrorCallback?.Invoke(
+                        "预览确认已失效",
+                        "检测到分享预览确认期间人工备注、目标磁盘/卷或自检会话已变化，原确认已失效。为防止导出未经核对的内容，已中止本次导出并保留本地草稿，请重新点击导出并核对最新预览。");
+                    RaiseCommandStates();
+                    return;
+                }
+
+                confirmedChecklistOverride = snapshot.ConfirmedSanitizedChecklist;
+            }
+        }
+
+        AiAcceptanceExportResult res = ExportAiAcceptanceBundleToDirectoryCore(
+            targetDir,
+            extraForbiddenTokens: null,
+            confirmedManualChecklistOverride: confirmedChecklistOverride,
+            cancellationToken: default);
         if (res.Succeeded)
         {
             NotifyInfoCallback?.Invoke(
                 "AI 验收包导出成功",
-                $"已生成并通过隐私检查与回读校验：\n{res.ZipPath}\n可将此 ZIP 交给第三方审核或 AI 模型分析（未自动上传）。");
+                $"已生成并通过隐私检查与回读校验：\n{res.ZipPath}\nSHA-256：{res.ZipSha256}\n可将此 ZIP 交给第三方审核或 AI 模型分析（未自动上传）。");
         }
         else
         {
