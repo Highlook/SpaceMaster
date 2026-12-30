@@ -112,9 +112,9 @@ public static class ThemeManager
             _currentMode = mode;
         }
 
-        if (persist && !ProductBuildPolicy.IsReadOnlyDiagnosticBuild)
+        if (persist)
         {
-            TrySaveMode(mode);
+            TryPersistMode(mode, ProductBuildPolicy.IsReadOnlyDiagnosticBuild);
         }
 
         ApplyToApplication();
@@ -161,13 +161,29 @@ public static class ThemeManager
         return false;
     }
 
-    private static string GetConfigFilePath()
+    internal static string? ConfigFilePathOverrideForTests { get; set; }
+
+    internal static string GetConfigFilePath()
     {
+        if (!string.IsNullOrWhiteSpace(ConfigFilePathOverrideForTests))
+        {
+            return ConfigFilePathOverrideForTests!;
+        }
         return Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "SpaceSnifferCleaner",
             "Config",
             "ui_theme.txt");
+    }
+
+    internal static bool TryPersistMode(AppThemeMode mode, bool isReadOnlyBuild)
+    {
+        if (isReadOnlyBuild)
+        {
+            return false;
+        }
+        TrySaveMode(mode);
+        return true;
     }
 
     private static AppThemeMode LoadSavedMode()

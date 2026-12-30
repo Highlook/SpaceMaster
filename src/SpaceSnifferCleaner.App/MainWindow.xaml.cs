@@ -91,8 +91,12 @@ public partial class MainWindow : Window
         viewModel.TelemetryChartUpdated += OnTelemetryUpdated;
         ThemeManager.ThemeChanged += OnTelemetryUpdated;
 
-        SizeChanged += (_, e) => UpdateResponsiveLayout(e.NewSize.Width);
-        Loaded += (_, _) => UpdateResponsiveLayout(ActualWidth > 0 ? ActualWidth : Width);
+        SizeChanged += (_, e) => UpdateResponsiveLayout(e.NewSize.Width, e.NewSize.Height);
+        Loaded += (_, _) =>
+        {
+            ApplyWorkAreaBounds(SystemParameters.WorkArea);
+            UpdateResponsiveLayout(ActualWidth > 0 ? ActualWidth : Width, ActualHeight > 0 ? ActualHeight : Height);
+        };
         PreviewKeyDown += (_, e) =>
         {
             if (e.Key == Key.Escape && viewModel.IsBusy && viewModel.CancelAndUnlockDriveCommand.CanExecute(null))
@@ -123,7 +127,22 @@ public partial class MainWindow : Window
         };
     }
 
-    private void UpdateResponsiveLayout(double width)
+    internal void ApplyWorkAreaBounds(Rect workAreaDip)
+    {
+        if (workAreaDip.Width <= 0 || workAreaDip.Height <= 0)
+        {
+            return;
+        }
+
+        double maxW = Math.Max(780, workAreaDip.Width - 12);
+        double maxH = Math.Max(430, workAreaDip.Height - 12);
+        MinWidth = Math.Min(960, maxW);
+        MinHeight = Math.Min(620, maxH);
+        if (Width > maxW) Width = maxW;
+        if (Height > maxH) Height = maxH;
+    }
+
+    private void UpdateResponsiveLayout(double width, double height = 0)
     {
         if (double.IsNaN(width) || width <= 0)
         {
@@ -146,7 +165,7 @@ public partial class MainWindow : Window
                 CleanupInspectorRow.Height = GridLength.Auto;
                 Grid.SetColumn(CleanupInspectorBorder, 0);
                 Grid.SetRow(CleanupInspectorBorder, 1);
-                CleanupInspectorBorder.MaxHeight = 168;
+                CleanupInspectorBorder.MaxHeight = height > 0 && height < 560 ? 124 : 168;
                 CleanupInspectorBorder.BorderThickness = new Thickness(0, 1, 0, 0);
             }
             else

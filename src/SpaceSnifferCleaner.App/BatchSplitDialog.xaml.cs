@@ -1,5 +1,6 @@
 using System.Windows;
 using System.Windows.Input;
+using System.Windows.Media;
 using SpaceSnifferCleaner.App.Themes;
 using SpaceSnifferCleaner.App.ViewModels;
 using SpaceSnifferCleaner.Core.Execution;
@@ -62,13 +63,49 @@ public partial class BatchSplitDialog : Window
         BatchSplitIrrevLabel.Text = $"确认执行 {_maintenanceNames}（{AuditReportWriter.FormatBytes(_maintenanceEstimate)}，不可恢复）";
         BatchSplitIrrevCheck.IsChecked = preAckIrreversible;
 
+        PreviewKeyDown += OnDialogPreviewKeyDown;
         Loaded += (_, _) =>
         {
-            MaxHeight = Math.Max(380, SystemParameters.WorkArea.Height - 48);
+            ApplyWorkAreaBounds(SystemParameters.WorkArea);
             SplitCancelButton.Focus();
         };
         _isInitializing = false;
         UpdateVisualState();
+    }
+
+    internal void ApplyWorkAreaBounds(Rect workAreaDip)
+    {
+        double maxW = Math.Max(440, workAreaDip.Width - 24);
+        double maxH = Math.Max(360, workAreaDip.Height - 24);
+        MaxWidth = maxW;
+        MaxHeight = maxH;
+        Width = Math.Min(Width, maxW);
+    }
+
+    private void OnDialogPreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key is not (Key.Enter or Key.Return))
+        {
+            return;
+        }
+
+        DependencyObject? focused = Keyboard.FocusedElement as DependencyObject ?? e.OriginalSource as DependencyObject;
+        if (IsInsideElement(focused, SplitCancelButton))
+        {
+            return;
+        }
+
+        e.Handled = true;
+    }
+
+    private static bool IsInsideElement(DependencyObject? node, DependencyObject target)
+    {
+        while (node != null)
+        {
+            if (ReferenceEquals(node, target)) return true;
+            node = VisualTreeHelper.GetParent(node);
+        }
+        return false;
     }
 
     private void OrdinaryCard_Click(object sender, MouseButtonEventArgs e)

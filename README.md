@@ -7,7 +7,7 @@
 ![version](https://img.shields.io/badge/version-2.6.0-2563eb)
 ![platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0ea5e9)
 ![dotnet](https://img.shields.io/badge/.NET-8%20WPF-512bd4)
-![tests](https://img.shields.io/badge/tests-690%20passing-16a34a)
+![tests](https://img.shields.io/badge/tests-706%20passing-16a34a)
 ![portable](https://img.shields.io/badge/portable-no%20install-64748b)
 
 解压即用，目标机无需安装 .NET 运行时。内置扫描引擎可独立完成诊断，也可调用 SpaceSniffer 生成矩形树图做交叉验证。
@@ -47,7 +47,7 @@
 - **首页与实时扫描遥测**：单套磁盘卡片 + `快速 / 深度 / 穷举` 三档一跳分段控件；Core 接入 `VolumeInventoryEngine.BuildInventory` 节流（`≤5 次/秒`）只读进度回调与 Rules 60%–76% 规则名/序号心跳，并将各阶段真实 `Stopwatch` 耗时记入既有 `StageStatusInfo.DurationMs`（零持久化 Schema 变更）；前端展示吞吐折线、当前读取路径、最近目录流、5 项 KPI、`>5s` 停滞告警与 `≤1s` 取消响应。
 - **清理核对、防误触与分批护栏**：清理项精简为 4 列语义徽标表 + 右侧详情 Inspector（禁止排除维护项与盘符根目录）+ 快扫 0 推荐空态；重做 `ConfirmationDialog`（两步指示、消除单选回收站 `0 B` 矛盾、隐藏全 0 卡片、永久删除可重建缓存就地零跳变高亮并实时切换红标、高危/永久复选框 `DockPanel` 拆分仅点方框生效、`Enter` 永不触发执行）；新增居中 `BatchSplitDialog` 分批选择弹窗与执行报告「继续处理下一批」。
 - **空间分析、诊断脱敏与响应式**：空间分析增加 5 色空间分布条卡与全视图空态/上下文底栏；诊断页默认隐藏完整本地 `SpaceSniffer.exe` 路径（收进可展开详情），并在展示层本地化跳过/DISM 英文警告；全部窗口启用 `UseLayoutRounding`/`SnapsToDevicePixels`，完整适配 `960×620`、`1024×720`、`1280×800`、`1366×768`、`1920×1080` 及 `100%/150%` DPI，只读版保持全同构与高对比度禁用态。
-- **测试**：新增独立测试 `V260UiAndTelemetryTests`（9 项，覆盖品牌/ICO/锁定控件、进度单调与快取消、Rules 心跳与零路径泄露、三态主题切换、931 MB 回收站零矛盾、仅点方框热区、零跳变、排除护栏、诊断脱敏本地化与响应式断点），源码标准回归 **690/690**、只读专项 **181/181**（原 172 + 新 9）。
+- **测试与整改复验**：除初始 `V260UiAndTelemetryTests`（9 项）外，另增整改回归 `V260RemediationR1Tests`（16 项，覆盖操作状态隔离、确认弹窗容量一致性与混排公式、窗体级 `Enter` 拦截与 `16×16` 方框热区、分批异步重建与延后队列生命周期、`重新扫描` 沿用上次档位、`910×480` DIP 动态工作区适配、分阶段遥测语义/停滞恢复/Rules 中途取消延迟、主题落盘与合成哨兵路径零泄露、中文本地化及运行期加载模块探针）。源码标准回归 **706/706**（原 690 + 新 16），源码只读专项 **194/194**（原 181 + 新 13）；独立发布包实加载复验与双包重发布一致性见下方“验证状态”。
 
 ### v2.5.4
 
@@ -121,11 +121,13 @@
 | 验证项 | 结果 |
 | --- | --- |
 | 源码构建（Release 全量非增量） | 0 错误 / 1 警告（冻结原件 `WorkflowAcceptance.cs` 的既有 `xUnit2031`） |
-| 源码测试 | 690 / 690 通过（0 失败 0 跳过，含 v2.6.0 新增 9 项独立测试） |
-| 内部发布包 DLL 复验 | 见本次 M6 发布验收记录（`manifest.json` 校验通过） |
-| 只读候选包 DLL 复验 | 181 / 181 通过（`SSC_EXPECT_READONLY_BUILD=1`，含原 172 + 新 9，只读标志为真） |
-| 双包重发布一致性 | Core / App / Cli 的 DLL 与 EXE 独立重建结果与发布件逐项一致 |
-| 真实 Windows 主机与桌面交互 | 未验证：`wuauserv` SCM 启停边界、回收站还原、`vssadmin` / DISM / 传递优化的实际效果、WPF 渲染与 DPI、大规模真实磁盘性能 |
+| 源码回归测试（Source — 标准） | 706 / 706 通过（0 失败 0 跳过；原 690 + R1 新增 16） |
+| 源码回归测试（Source — 只读） | 194 / 194 通过（0 失败 0 跳过；`SSC_EXPECT_READONLY_BUILD=1`，原 181 + R1 新增 13） |
+| 发布包 DLL 实加载复验（Published DLL — 标准） | 以 `SpaceMaster-v2.6.0-win-x64` 发布件实加载执行 `vstest` 并校验运行时 SHA-256，见当批次 `published-dll-tests/` |
+| 发布包 DLL 实加载复验（Published DLL — 只读） | 以 `SpaceMaster-v2.6.0-readonly-win-x64` 发布件实加载执行 `vstest` 并校验只读标志与运行时 SHA-256，见当批次 `published-dll-tests/` |
+| 双包独立重发布一致性 | 使用 `build\publish-portable.ps1` 从同一 clean commit 独立构建两次，比对核心 DLL/EXE SHA-256，见当批次 `publish/reproducibility-check.txt` |
+| 本机桌面截图与 DPI 验证 | 已覆盖 `1280×800`、`1024×720`、`960×620`、`1920×1080` 及 `910×480` DIP @ 150% DPI 工作区适配截图 |
+| 真实客户机破坏性清理交互 | 未验证：`wuauserv` SCM 启停边界、回收站还原、`vssadmin` / DISM / 传递优化的实际效果、大规模冷热盘基准 |
 
 自动化测试全部通过仅说明隔离夹具与模拟接口符合预期，不代表可在客户机执行无人值守清理。客户机上的清理权限应以实机或可回滚虚拟机的验证结果为准。
 
@@ -247,33 +249,29 @@ SpaceSnifferCleaner.Cli.exe --scan --drive C --profile deep --dry-run --report C
 
 It supports the four conclusions a technician usually needs within ten minutes: **what occupies the space, why the volume grew, what is actually safe to act on, and how much will be released immediately**. Logical size, allocated size, planned recycle bytes and immediate release are reported as separate figures.
 
-### Highlights in v2.5.1
+### Highlights in v2.6.0
 
-- **Read-only build isolation (P0)**: every write entry point (`SpecialCleanupHandlers`, `DismComponentStoreAnalyzer`, `HandleBoundFileDeleter`, `RecycleBinService`) is gated by `ProductBuildPolicy.IsReadOnlyDiagnosticBuild`; that build issues no commands, launches no shell and performs no delete or move operations.
-- **Structured report redaction (P0)**: serialization-level redaction for scan, audit, plan and snapshot-diff payloads across the client, technical and CLI channels, with `redactPersonalInfo: false` as an explicit opt-in.
-- **Audit pre-flight and fault preservation (P0)**: `ValidateDestinationWritable` separates permission and path errors from filename collisions; `BlockedAuditDestinationUnavailable` on pre-flight failure; a frozen in-memory report with `AuditPersistenceFailed`; `NotStarted` marking on mid-run failure; and a "Re-save audit report" command in the UI.
-- **Preview, approval, execution and audit consistency (P0)**: `PreviewPolicyOnFrozenPlan` (`ReadOnlyPreview`); non-dry-run execution requires a `FinalApproved` plan matching the requested mode (`BlockedNoApprovedPlan` / `BlockedPlanNotApproved` / `BlockedPlanPolicyMismatch`).
-- **`wuauserv` state machine (P0)**: fail-closed `Unknown` on conflicting states, a bounded `sc query` re-check in `finally`, never a blind `sc start`, and manual recovery guidance in the audit.
-- **Evidence-based cache deletion (P0)**: generic, media and script extension allow-lists removed; deletion now requires engine-native directory structures or compiler-cache extensions.
-- **Parsing and localization (P1)**: strict European and US number and unit validation (`0,5 GB` → 512 MiB), complete Chinese status mappings, and separate README files for the standard and read-only packages.
-
-27 boundary and regression tests were added (`V251ReadOnlyAndRedactionTests`, `V251AuditFaultPreservationTests`, `V251ConsistencyServiceEvidenceAndParsingTests`).
+- **Native Windows 11 Fluent shell & branding**: upgraded main executable to `SpaceMaster.exe` (`v2.6.0`) while preserving `SpaceSnifferCleaner.Core.dll`, `SpaceSnifferCleaner.Cli.exe`, and `tools\SpaceSniffer.exe`; added Logo Scheme A (vector header + 6-size `.ico`), single-axis `NavigationView`, `AboutWindow`, and a 3-state theme engine (`System / Light / Dark`) with DWM dark title bar sync and zero disk config writes in read-only builds.
+- **Live scan telemetry & stage timing**: unified drive cards with a `Quick / Deep / Exhaustive` launch bar, throttled read-only `VolumeInventoryEngine` progress (`<=5/s`), Rules 60%–76% heartbeats, real `StageStatusInfo.DurationMs`, stage-aware rate/stall semantics (`VolumeIndex` disk stall vs neutral `Rules` copy with instant recovery), and fast mid-scan cancellation (`<=1000 ms`).
+- **Operation isolation, safety guardrails & responsive layout**: isolated `ActiveOperationKind` (`Idle / Scanning / Planning / DryRun / Executing / Cancelling`) so non-scan flows never claim no files were modified; unified fallback/mixed-batch capacity math preserving non-rebuildable Recycle Bin amounts; added window-level `Enter` guards and explicit `16×16` DIP box-only checkboxes in `ConfirmationDialog` and `BatchSplitDialog`; async cancellable batch-split plan rebuild with tracked deferred-batch lifecycle; `RescanLastProfileCommand` honoring the last scan profile; and dynamic `WorkArea` clamping supporting `910×480` DIP (`1366×768 @ 150%` DPI with taskbar).
+- **Zero Core algorithm changes**: cleanup rules, `PathGuard`, `CleanupExecutor`, and the 3-stage safety model remain untouched.
 
 ### Verification status
 
 | Check | Result |
 | --- | --- |
-| Release build (`--no-incremental`) | 0 errors / 1 pre-existing warning |
-| Source tests | 511 / 511 passed (Core 207 + App 304) |
-| Published internal package DLL suite | 511 / 511 passed |
-| Published read-only package DLL suite | 20 / 20 passed |
-| Real Windows host and desktop interaction | Not verified |
+| Release build (`--no-incremental`) | 0 errors / 1 pre-existing warning (`WorkflowAcceptance.cs` `xUnit2031`) |
+| Source tests (Standard) | 706 / 706 passed (0 failed, 0 skipped; 690 baseline + 16 R1 remediation tests) |
+| Source tests (Read-Only) | 194 / 194 passed (0 failed, 0 skipped; `SSC_EXPECT_READONLY_BUILD=1`; 181 baseline + 13 R1 RO-safe tests) |
+| Published DLL regression (Standard & Read-Only) | Verified separately by loading actual published `dist\` DLLs under `dotnet vstest` with runtime SHA-256 probe (see batch `published-dll-tests/`) |
+| Independent dual-build reproducibility | Built twice cleanly via `build\publish-portable.ps1` and compared key DLL/EXE SHA-256 hashes (see batch `publish/reproducibility-check.txt`) |
+| Customer-PC real cleanup interaction | Not verified (`wuauserv` SCM, Recycle Bin restore, `vssadmin`/DISM, TB-scale drives) |
 
 Passing automated tests only shows that the isolated fixtures and simulated interfaces behave as expected; they do not authorize unattended cleanup on customer machines. Cleanup permissions on a customer machine should be based on results from a real host or a rollback-capable virtual machine.
 
 ### Quick start
 
-1. Download `SpaceMaster-v2.5.1-win-x64.zip` from [Releases](https://github.com/Highlook/SpaceMaster/releases/latest).
+1. Download `SpaceMaster-v2.6.0-win-x64.zip` from [Releases](https://github.com/Highlook/SpaceMaster/releases/latest).
 2. Extract anywhere (a USB drive works) and run `SpaceMaster.exe`.
 3. Select a drive → Quick Scan or Deep Analysis → Review Plan (read-only) → separate execution confirmation → Execution Report.
 

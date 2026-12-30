@@ -60,6 +60,16 @@ public enum HomeScanTier
     Exhaustive
 }
 
+public enum ActiveOperationKind
+{
+    Idle,
+    Scanning,
+    Planning,
+    DryRun,
+    Executing,
+    Cancelling
+}
+
 public sealed class MainViewModel : ObservableObject
 {
     private const int PageSize = 100;
@@ -116,6 +126,8 @@ public sealed class MainViewModel : ObservableObject
     private string _pagingSummaryText = string.Empty;
 
     private bool _isBusy;
+    private ActiveOperationKind _activeOperation = ActiveOperationKind.Idle;
+    private ScanProfileKind _lastScanProfileKind = ScanProfileKind.Quick;
     private bool _isProgressIndeterminate;
     private int _progressPercent;
     private string _statusMessage = "选择目标磁盘后开始扫描（扫描严格只读，不修改文件）。";
@@ -153,7 +165,12 @@ public sealed class MainViewModel : ObservableObject
     private int _lastTelemetryFiles;
     private int _lastSampleFiles;
     private double _lastSampleElapsedSec;
+    private double _lastComputedRate;
     private int _activeScanStageIdx;
+    private string _activeScanStageKey = "Inventory";
+    private int _lastRuleIndex;
+    private int _lastRuleTotal;
+    private string _activeRuleName = string.Empty;
     private ScanProfileKind _activeScanProfileKind = ScanProfileKind.Quick;
     private string _activeScanDriveLetter = string.Empty;
     private string _scanStageLabel = "准备中…";
@@ -164,7 +181,7 @@ public sealed class MainViewModel : ObservableObject
     private string _scanElapsedText = "00:00";
     private string _scanCurrentPathDisplay = string.Empty;
     private string _scanCurrentPathFull = string.Empty;
-    private string _scanThroughputRateText = "0 文件/秒";
+    private string _scanThroughputRateText = "准备中";
     private bool _isScanStalled;
     private string _scanStallText = string.Empty;
     private string _backgroundScanStripText = "正在扫描…";
@@ -172,6 +189,7 @@ public sealed class MainViewModel : ObservableObject
     private bool _hasRemainingDeferredBatch;
     private int _remainingDeferredBatchCount;
     private string _remainingDeferredBatchSummary = string.Empty;
+    private readonly HashSet<string> _deferredBatchItemIds = new(StringComparer.OrdinalIgnoreCase);
     private readonly ReadOnlySelfCheckService _selfCheckService = new();
     private CancellationTokenSource? _selfCheckCts;
     private SelfCheckProfile _selectedSelfCheckProfile = SelfCheckProfile.Basic;
@@ -231,6 +249,7 @@ public sealed class MainViewModel : ObservableObject
         RefreshDrivesCommand = new RelayCommand(RefreshDrives, () => !IsBusy);
         QuickScanCommand = new RelayCommand(() => _ = StartScanAsync(ScanProfileKind.Quick), () => !IsBusy && SelectedDrive != null);
         DeepScanCommand = new RelayCommand(() => _ = StartScanAsync(IsExhaustiveMode ? ScanProfileKind.Exhaustive : ScanProfileKind.Deep), () => !IsBusy && SelectedDrive != null);
+        RescanLastProfileCommand = new RelayCommand(() => _ = StartScanAsync(_lastScanProfileKind), () => !IsBusy && SelectedDrive != null);
         StartScanCommand = new RelayCommand(() => _ = StartScanAsync(IsExhaustiveMode ? ScanProfileKind.Exhaustive : ScanProfileKind.Deep), () => !IsBusy && SelectedDrive != null);
         PrimaryScanCommand = new RelayCommand(() => _ = StartScanAsync(SelectedHomeScanTier switch
         {
@@ -867,6 +886,8 @@ public sealed class MainViewModel : ObservableObject
             {
                 OnPropertyChanged(nameof(CanChangeDrive));
                 OnPropertyChanged(nameof(HasValidReport));
+                OnPropertyChanged(nameof(IsScanningOperation));
+                OnPropertyChanged(nameof(IsNonScanOperation));
                 OnPropertyChanged(nameof(ShowEmptyHome));
                 OnPropertyChanged(nameof(ShowWorkspaceTabs));
                 OnPropertyChanged(nameof(ShowBusyScanningPlaceholder));
@@ -875,9 +896,59 @@ public sealed class MainViewModel : ObservableObject
                 OnPropertyChanged(nameof(ShowHomeViewOnScanTab));
                 OnPropertyChanged(nameof(HeaderContextText));
                 OnPropertyChanged(nameof(BusyScanningTitle));
+                OnPropertyChanged(nameof(CancelOperationButtonText));
                 OnPropertyChanged(nameof(CanSubmitPlan));
+                UpdateBackgroundScanStripText();
                 RaiseCommandStates();
             }
+        }
+    }
+
+    public ActiveOperationKind ActiveOperation
+    {
+        get => _activeOperation;
+        private set
+        {
+            if (SetProperty(ref _activeOperation, value))
+            {
+                OnPropertyChanged(nameof(IsScanningOperation));
+                OnPropertyChanged(nameof(IsNonScanOperation));
+                OnPropertyChanged(nameof(ShowBusyScanningPlaceholder));
+                OnPropertyChanged(nameof(ShowBackgroundScanStrip));
+                OnPropertyChanged(nameof(ShowScanningTelemetryView));
+                OnPropertyChanged(nameof(HeaderContextText));
+                OnPropertyChanged(nameof(BusyScanningTitle));
+                OnPropertyChanged(nameof(CancelOperationButtonText));
+                UpdateBackgroundScanStripText();
+            }
+        }
+    }
+
+    public bool IsScanningOperation => _activeOperation == ActiveOperationKind.Scanning;
+    public bool IsNonScanOperation => IsBusy && !IsScanningOperation;
+    public ScanProfileKind LastScanProfileKind => _lastScanProfileKind;
+
+    public string CancelOperationButtonText => _activeOperation switch
+    {
+        ActiveOperationKind.Scanning => "取消扫描",
+        ActiveOperationKind.Planning => "取消核对",
+        ActiveOperationKind.DryRun => "取消模拟",
+        ActiveOperationKind.Executing => "取消执行",
+        ActiveOperationKind.Cancelling => "正在取消…",
+        _ => "取消"
+    };
+
+    public string CleanupInspectorEmptyHintText
+    {
+        get
+        {
+            int count = _activeCleanupTab switch
+            {
+                CleanupSubTab.Review => ReviewRows.Count,
+                CleanupSubTab.Selected => SelectedRows.Count,
+                _ => RecommendedRows.Count
+            };
+            return count == 0 ? "当前列表为空，无项目可查看" : "选择左侧任一项目查看详情";
         }
     }
 
@@ -1090,12 +1161,20 @@ public sealed class MainViewModel : ObservableObject
         {
             if (IsBusy && SelectedDrive != null)
             {
-                return $"正在扫描 {SelectedDrive.DriveLetter}:";
+                return _activeOperation switch
+                {
+                    ActiveOperationKind.Scanning => $"正在扫描 {SelectedDrive.DriveLetter}:",
+                    ActiveOperationKind.Planning => $"正在核对计划 {SelectedDrive.DriveLetter}:",
+                    ActiveOperationKind.DryRun => $"正在只读模拟 {SelectedDrive.DriveLetter}:",
+                    ActiveOperationKind.Executing => $"正在执行清理 {SelectedDrive.DriveLetter}:",
+                    ActiveOperationKind.Cancelling => $"正在取消 {SelectedDrive.DriveLetter}:",
+                    _ => $"正在处理 {SelectedDrive.DriveLetter}:"
+                };
             }
             if (HasReport && _lastScanReport != null)
             {
                 string letter = string.IsNullOrWhiteSpace(_lastScanReport.TargetDriveRoot) ? "-" : _lastScanReport.TargetDriveRoot[..1];
-                string profileName = _lastScanEnvironment?.Profile?.DisplayName ?? "扫描";
+                string profileName = FormatScanProfileDisplayName(_lastScanEnvironment?.Profile?.DisplayName ?? _lastScanReport.Session?.ProfileName);
                 return $"{letter}: · {profileName}";
             }
             if (SelectedDrive != null)
@@ -1116,9 +1195,24 @@ public sealed class MainViewModel : ObservableObject
     public bool HasCleanupNavBadge => HasReport && (SelectedCount > 0 || CleanupCandidates.Count > 0);
     public bool CleanupNavBadgeIsAccent => SelectedCount > 0;
     public string CleanupNavBadgeText => SelectedCount > 0 ? SelectedCount.ToString() : CleanupCandidates.Count.ToString();
-    public string BusyScanningTitle => SelectedDrive != null
-        ? $"正在只读扫描 {SelectedDrive.DriveRoot}（未修改任何文件）"
-        : "正在执行只读磁盘分析（未修改任何文件）";
+    public string BusyScanningTitle
+    {
+        get
+        {
+            string drive = SelectedDrive?.DriveRoot ?? "目标磁盘";
+            return _activeOperation switch
+            {
+                ActiveOperationKind.Scanning => SelectedDrive != null
+                    ? $"正在只读扫描 {SelectedDrive.DriveRoot}（未修改任何文件）"
+                    : "正在执行只读磁盘分析（未修改任何文件）",
+                ActiveOperationKind.Planning => $"正在核对并冻结执行计划（{drive} · 只读）",
+                ActiveOperationKind.DryRun => $"正在执行只读模拟预览（{drive}）",
+                ActiveOperationKind.Executing => $"正在执行磁盘清理（{drive}）",
+                ActiveOperationKind.Cancelling => $"正在取消当前操作（{drive}）",
+                _ => "准备就绪"
+            };
+        }
+    }
     public bool HasAuditReport => _lastAuditReport != null;
     public bool HasAuditLogFile => !string.IsNullOrEmpty(_lastAuditReport?.MarkdownReportPath) || !string.IsNullOrEmpty(_lastAuditReport?.JsonReportPath);
     public bool HasAuditPersistenceFailure => _lastAuditReport?.AuditPersistenceFailed == true;
@@ -1302,6 +1396,7 @@ public sealed class MainViewModel : ObservableObject
     public RelayCommand RefreshDrivesCommand { get; }
     public RelayCommand QuickScanCommand { get; }
     public RelayCommand DeepScanCommand { get; }
+    public RelayCommand RescanLastProfileCommand { get; }
     public RelayCommand StartScanCommand { get; }
     public RelayCommand PrimaryScanCommand { get; }
     public RelayCommand SelectHomeScanTierCommand { get; }
@@ -1599,9 +1694,8 @@ public sealed class MainViewModel : ObservableObject
         BumpSelectionRevision(invalidatePlan: true);
         _hasActiveScanMismatch = true;
         _showWorkspaceWithoutReport = false;
-        HasRemainingDeferredBatch = false;
-        RemainingDeferredBatchCount = 0;
-        RemainingDeferredBatchSummary = string.Empty;
+        _deferredBatchItemIds.Clear();
+        UpdateDeferredBatchState();
         ActiveNavSection = NavSection.Scan;
         ClearAllResultCollections();
         IsProgressIndeterminate = false;
@@ -1687,6 +1781,8 @@ public sealed class MainViewModel : ObservableObject
         _operationCts = new CancellationTokenSource();
         CancellationToken ct = _operationCts.Token;
 
+        _lastScanProfileKind = profileKind;
+        ActiveOperation = ActiveOperationKind.Scanning;
         IsBusy = true;
         IsProgressIndeterminate = true;
         ProgressPercent = 0;
@@ -1795,6 +1891,7 @@ public sealed class MainViewModel : ObservableObject
                 _cancelLatencySw = null;
             }
             IsBusy = false;
+            ActiveOperation = ActiveOperationKind.Idle;
             IsProgressIndeterminate = false;
             RaiseCommandStates();
         }
@@ -1806,6 +1903,9 @@ public sealed class MainViewModel : ObservableObject
 
         _operationCts?.Dispose();
         _operationCts = new CancellationTokenSource();
+        _activeScanStageKey = "SpaceSniffer";
+        ScanStageLabel = "运行外部空间导出";
+        ActiveOperation = ActiveOperationKind.Scanning;
         IsBusy = true;
         IsProgressIndeterminate = true;
         StatusMessage = "正在单独重试空间分布分析...";
@@ -1829,6 +1929,7 @@ public sealed class MainViewModel : ObservableObject
         finally
         {
             IsBusy = false;
+            ActiveOperation = ActiveOperationKind.Idle;
             IsProgressIndeterminate = false;
             RaiseCommandStates();
         }
@@ -1863,6 +1964,14 @@ public sealed class MainViewModel : ObservableObject
                 .ToArray();
 
             _selectionStore.BindSession(session, allCandidates, report.DuplicateGroups);
+            if (_lastScanEnvironment?.Profile != null)
+            {
+                _lastScanProfileKind = _lastScanEnvironment.Profile.Kind;
+            }
+            else if (Enum.TryParse<ScanProfileKind>(session.ProfileName, ignoreCase: true, out ScanProfileKind parsedProfile))
+            {
+                _lastScanProfileKind = parsedProfile;
+            }
             BumpSelectionRevision(invalidatePlan: true);
 
             foreach (ScanCandidateItem item in report.CleanupCandidates)
@@ -1997,7 +2106,7 @@ public sealed class MainViewModel : ObservableObject
             RefreshExclusionsObservable();
             BuildTopRankings(report);
 
-            SessionBannerText = $"{report.TargetDriveRoot} · {session.ProfileName} · 扫描时间 {report.TimestampUtc.ToLocalTime():HH:mm:ss}" +
+            SessionBannerText = $"{report.TargetDriveRoot} · {FormatScanProfileDisplayName(session.ProfileName)} · 扫描时间 {report.TimestampUtc.ToLocalTime():HH:mm:ss}" +
                                 (report.SpaceAccounting != null
                                     ? $" · 已覆盖 {report.SpaceAccounting.CoveragePercent:F1}%（未解释 {AuditReportWriter.FormatBytes(report.SpaceAccounting.UnexplainedBytes)}）"
                                     : string.Empty);
@@ -2294,9 +2403,6 @@ public sealed class MainViewModel : ObservableObject
         if (uniqueSelected.Count == 0)
         {
             SelectedSummaryText = "已选 0 项";
-            HasRemainingDeferredBatch = false;
-            RemainingDeferredBatchCount = 0;
-            RemainingDeferredBatchSummary = string.Empty;
         }
         else
         {
@@ -2334,7 +2440,51 @@ public sealed class MainViewModel : ObservableObject
         OnPropertyChanged(nameof(HasCleanupNavBadge));
         OnPropertyChanged(nameof(CleanupNavBadgeIsAccent));
         OnPropertyChanged(nameof(CleanupNavBadgeText));
+        OnPropertyChanged(nameof(CleanupInspectorEmptyHintText));
+        UpdateDeferredBatchState();
+    }
+
+    private void UpdateDeferredBatchState()
+    {
+        if (_deferredBatchItemIds.Count == 0)
+        {
+            HasRemainingDeferredBatch = false;
+            RemainingDeferredBatchCount = 0;
+            RemainingDeferredBatchSummary = string.Empty;
+            ContinueNextBatchCommand?.RaiseCanExecuteChanged();
+            return;
+        }
+
+        IReadOnlyList<ScanCandidateItem> uniqueSelected = GetUniqueSelectedCandidates();
+        var selectedIds = uniqueSelected.Select(i => i.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        _deferredBatchItemIds.IntersectWith(selectedIds);
+
+        if (_deferredBatchItemIds.Count == 0)
+        {
+            HasRemainingDeferredBatch = false;
+            RemainingDeferredBatchCount = 0;
+            RemainingDeferredBatchSummary = string.Empty;
+            ContinueNextBatchCommand?.RaiseCanExecuteChanged();
+            return;
+        }
+
+        var remainingItems = uniqueSelected.Where(i => _deferredBatchItemIds.Contains(i.Id)).ToArray();
+        HasRemainingDeferredBatch = remainingItems.Length > 0;
+        RemainingDeferredBatchCount = remainingItems.Length;
+        RemainingDeferredBatchSummary = remainingItems.Length > 0
+            ? $"待处理下一批（{remainingItems.Length} 项）：{string.Join("、", remainingItems.Select(i => $"{i.DisplayName} ({AuditReportWriter.FormatBytes(i.EstimatedBytes)})"))}"
+            : string.Empty;
         ContinueNextBatchCommand?.RaiseCanExecuteChanged();
+    }
+
+    public static string FormatScanProfileDisplayName(string? rawName)
+    {
+        if (string.IsNullOrWhiteSpace(rawName)) return "扫描";
+        string trimmed = rawName.Trim();
+        if (trimmed.Equals("Quick", StringComparison.OrdinalIgnoreCase)) return "快速扫描";
+        if (trimmed.Equals("Deep", StringComparison.OrdinalIgnoreCase)) return "深度分析";
+        if (trimmed.Equals("Exhaustive", StringComparison.OrdinalIgnoreCase)) return "技师穷举";
+        return trimmed;
     }
 
     public void SelectRecommendedOnly()
@@ -2501,6 +2651,7 @@ public sealed class MainViewModel : ObservableObject
         OnPropertyChanged(nameof(HasNoDuplicateRows));
         OnPropertyChanged(nameof(HasNoDeadFileRows));
         OnPropertyChanged(nameof(HasNoSpaceSnifferRows));
+        OnPropertyChanged(nameof(CleanupInspectorEmptyHintText));
         RecalculateSelectedSummary();
     }
 
@@ -2531,6 +2682,7 @@ public sealed class MainViewModel : ObservableObject
         CancellationToken ct = _operationCts.Token;
 
         _isBuildingPlan = true;
+        ActiveOperation = ActiveOperationKind.Planning;
         IsBusy = true;
         IsProgressIndeterminate = snapshotSelected.Length <= 1;
         ProgressPercent = 0;
@@ -2587,6 +2739,7 @@ public sealed class MainViewModel : ObservableObject
         {
             _isBuildingPlan = false;
             IsBusy = false;
+            ActiveOperation = ActiveOperationKind.Idle;
             IsProgressIndeterminate = false;
             RaiseCommandStates();
         }
@@ -2725,6 +2878,7 @@ public sealed class MainViewModel : ObservableObject
             CancellationToken buildCt = _operationCts.Token;
 
             _isBuildingPlan = true;
+            ActiveOperation = ActiveOperationKind.Planning;
             IsBusy = true;
             IsProgressIndeterminate = true;
             StatusMessage = "正在核对并冻结执行计划...";
@@ -2757,6 +2911,7 @@ public sealed class MainViewModel : ObservableObject
             {
                 _isBuildingPlan = false;
                 IsBusy = false;
+                ActiveOperation = ActiveOperationKind.Idle;
                 IsProgressIndeterminate = false;
                 RaiseCommandStates();
             }
@@ -2856,19 +3011,71 @@ public sealed class MainViewModel : ObservableObject
                 return;
             }
 
-            basePlanForPolicy = _planBuilder.BuildPlan(
-                env: latestEnv,
-                selectedItems: executionItems,
-                installedApps: capturedReport.InstalledSoftware,
-                l1DeletionMode: DeletionMode.MoveToRecycleBin,
-                l2DeletionMode: DeletionMode.MoveToRecycleBin,
-                explicitHighRiskConfirmed: false,
-                session: capturedReport.Session,
-                activeTargetDriveRoot: capturedDriveRoot,
-                activeVolumeId: capturedVolumeId,
-                duplicateGroups: capturedReport.DuplicateGroups,
-                retainedCopyOverrides: boundRetained,
-                selectionRevision: boundRev);
+            long splitPlanSeq = Interlocked.Increment(ref _activePlanRequestSeq);
+            _operationCts?.Dispose();
+            _operationCts = new CancellationTokenSource();
+            CancellationToken splitBuildCt = _operationCts.Token;
+
+            _isBuildingPlan = true;
+            ActiveOperation = ActiveOperationKind.Planning;
+            IsBusy = true;
+            IsProgressIndeterminate = true;
+            StatusMessage = "正在按分批选择重建执行计划...";
+
+            try
+            {
+                basePlanForPolicy = await Task.Run(() => _planBuilder.BuildPlan(
+                    env: latestEnv,
+                    selectedItems: executionItems,
+                    installedApps: capturedReport.InstalledSoftware,
+                    l1DeletionMode: DeletionMode.MoveToRecycleBin,
+                    l2DeletionMode: DeletionMode.MoveToRecycleBin,
+                    explicitHighRiskConfirmed: false,
+                    session: capturedReport.Session,
+                    activeTargetDriveRoot: capturedDriveRoot,
+                    activeVolumeId: capturedVolumeId,
+                    duplicateGroups: capturedReport.DuplicateGroups,
+                    cancellationToken: splitBuildCt,
+                    retainedCopyOverrides: boundRetained,
+                    selectionRevision: boundRev), splitBuildCt);
+            }
+            catch (OperationCanceledException)
+            {
+                _lastReadOnlyPlan = null;
+                ProgressPercent = 0;
+                StatusMessage = "已取消分批计划重建，目标盘已解锁。";
+                return;
+            }
+            catch (Exception ex)
+            {
+                _lastReadOnlyPlan = null;
+                ProgressPercent = 0;
+                StatusMessage = $"分批计划重建失败：{ex.Message}";
+                NotifyErrorCallback?.Invoke("分批计划重建失败", ex.Message);
+                return;
+            }
+            finally
+            {
+                _isBuildingPlan = false;
+                IsBusy = false;
+                ActiveOperation = ActiveOperationKind.Idle;
+                IsProgressIndeterminate = false;
+                RaiseCommandStates();
+            }
+
+            if (splitBuildCt.IsCancellationRequested ||
+                splitPlanSeq != Volatile.Read(ref _activePlanRequestSeq) ||
+                Volatile.Read(ref _selectionRevision) != boundRev ||
+                !ReferenceEquals(_lastScanReport, capturedReport) ||
+                SelectedDrive == null ||
+                !string.Equals(SelectedDrive.DriveRoot, capturedDriveRoot, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(SelectedDrive.VolumeId, capturedVolumeId, StringComparison.OrdinalIgnoreCase))
+            {
+                _lastReadOnlyPlan = null;
+                ProgressPercent = 0;
+                StatusMessage = splitBuildCt.IsCancellationRequested ? "已取消分批计划重建，目标盘已解锁。" : "选择已改变，请重新核对。";
+                return;
+            }
         }
 
         CleanupPlan finalApprovedPlan = _planBuilder.ApplyConfirmedPolicyToFrozenPlan(
@@ -2893,6 +3100,7 @@ public sealed class MainViewModel : ObservableObject
         _operationCts = new CancellationTokenSource();
         CancellationToken ct = _operationCts.Token;
 
+        ActiveOperation = confirmed.IsDryRun ? ActiveOperationKind.DryRun : ActiveOperationKind.Executing;
         IsBusy = true;
         IsProgressIndeterminate = false;
         ProgressPercent = 5;
@@ -2928,29 +3136,39 @@ public sealed class MainViewModel : ObservableObject
 
             CleanupAuditReport audit = await Task.Run(() => _cleanupExecutor.ExecuteAsync(execRequest, progress, ct), ct);
             ApplyAuditReport(audit);
-            if (deferredItems.Length > 0)
+            if (!confirmed.IsDryRun)
             {
                 var execIds = executionItems.Select(i => i.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
-                foreach (CandidateRowViewModel row in GetAllKnownCandidateRows())
+                bool anyItemStartedOrFinished = !audit.WasCancelled ||
+                    audit.Items.Any(i => i.Status is not "NotStarted" and not "Cancelled");
+
+                if (anyItemStartedOrFinished)
                 {
-                    if (execIds.Contains(row.Item.Id))
+                    // Remove executed items from any tracked deferred queue (clears banner on Batch 2 completion even when ChosenBatchSplit == None).
+                    _deferredBatchItemIds.ExceptWith(execIds);
+
+                    if (deferredItems.Length > 0)
                     {
-                        row.SetSelectedDirect(false);
-                        _selectionStore.TrySetSelected(row.Item, false, out _);
+                        foreach (CandidateRowViewModel row in GetAllKnownCandidateRows())
+                        {
+                            if (execIds.Contains(row.Item.Id))
+                            {
+                                row.SetSelectedDirect(false);
+                                _selectionStore.TrySetSelected(row.Item, false, out _);
+                            }
+                        }
+                        foreach (ScanCandidateItem deferred in deferredItems)
+                        {
+                            _deferredBatchItemIds.Add(deferred.Id);
+                        }
+                        BumpSelectionRevision(invalidatePlan: true);
+                        SyncAllViewsAndRecalculate();
+                    }
+                    else
+                    {
+                        UpdateDeferredBatchState();
                     }
                 }
-                BumpSelectionRevision(invalidatePlan: true);
-                HasRemainingDeferredBatch = true;
-                RemainingDeferredBatchCount = deferredItems.Length;
-                RemainingDeferredBatchSummary =
-                    $"待处理下一批（{deferredItems.Length} 项）：{string.Join("、", deferredItems.Select(i => $"{i.DisplayName} ({AuditReportWriter.FormatBytes(i.EstimatedBytes)})"))}";
-                RecalculateSelectedSummary();
-            }
-            else if (confirmed.ChosenBatchSplit != BatchSplitChoice.None)
-            {
-                HasRemainingDeferredBatch = false;
-                RemainingDeferredBatchCount = 0;
-                RemainingDeferredBatchSummary = string.Empty;
             }
             RefreshDrives();
             ProgressPercent = 100;
@@ -2987,6 +3205,7 @@ public sealed class MainViewModel : ObservableObject
         finally
         {
             IsBusy = false;
+            ActiveOperation = ActiveOperationKind.Idle;
             RaiseCommandStates();
         }
     }
@@ -3175,6 +3394,7 @@ public sealed class MainViewModel : ObservableObject
         if (!IsBusy) return;
         _cancelLatencySw = Stopwatch.StartNew();
         StopTelemetryTimer();
+        ActiveOperation = ActiveOperationKind.Cancelling;
         Interlocked.Increment(ref _activeScanRequestSeq);
         Interlocked.Increment(ref _activePlanRequestSeq);
         StatusMessage = "正在取消当前操作...";
@@ -3366,6 +3586,10 @@ public sealed class MainViewModel : ObservableObject
         OnPropertyChanged(nameof(HasNoDuplicateRows));
         OnPropertyChanged(nameof(HasNoDeadFileRows));
         OnPropertyChanged(nameof(HasNoSpaceSnifferRows));
+        OnPropertyChanged(nameof(CleanupInspectorEmptyHintText));
+        OnPropertyChanged(nameof(IsScanningOperation));
+        OnPropertyChanged(nameof(IsNonScanOperation));
+        OnPropertyChanged(nameof(CancelOperationButtonText));
     }
 
     private void NotifyScanTierProperties()
@@ -3412,6 +3636,7 @@ public sealed class MainViewModel : ObservableObject
         RefreshDrivesCommand.RaiseCanExecuteChanged();
         QuickScanCommand.RaiseCanExecuteChanged();
         DeepScanCommand.RaiseCanExecuteChanged();
+        RescanLastProfileCommand.RaiseCanExecuteChanged();
         StartScanCommand.RaiseCanExecuteChanged();
         PrimaryScanCommand.RaiseCanExecuteChanged();
         RetrySpaceAnalysisCommand.RaiseCanExecuteChanged();
@@ -3833,7 +4058,12 @@ public sealed class MainViewModel : ObservableObject
         _lastTelemetryFiles = 0;
         _lastSampleFiles = 0;
         _lastSampleElapsedSec = 0;
+        _lastComputedRate = 0;
         _activeScanStageIdx = 0;
+        _activeScanStageKey = "Inventory";
+        _lastRuleIndex = 0;
+        _lastRuleTotal = 0;
+        _activeRuleName = string.Empty;
         _scanElapsedSw = Stopwatch.StartNew();
         _lastHeartbeatSw = Stopwatch.StartNew();
         _stageElapsedSw = Stopwatch.StartNew();
@@ -3846,7 +4076,7 @@ public sealed class MainViewModel : ObservableObject
         ScanElapsedText = "00:00";
         ScanCurrentPathFull = targetDriveRoot;
         ScanCurrentPathDisplay = MiddleEllipsis(targetDriveRoot, 68);
-        ScanThroughputRateText = "0 文件/秒";
+        ScanThroughputRateText = "准备中";
         IsScanStalled = false;
         ScanStallText = string.Empty;
 
@@ -3904,13 +4134,18 @@ public sealed class MainViewModel : ObservableObject
 
     private void OnTelemetryTick()
     {
-        if (!IsBusy || _scanElapsedSw == null || _lastHeartbeatSw == null)
+        if (!IsBusy || !IsScanningOperation || _scanElapsedSw == null || _lastHeartbeatSw == null)
         {
             return;
         }
 
-        double elapsedSec = _scanElapsedSw.Elapsed.TotalSeconds;
-        ScanElapsedText = FormatMmSs(_scanElapsedSw.Elapsed);
+        EvaluateTelemetryTick(_scanElapsedSw.Elapsed, _lastHeartbeatSw.Elapsed);
+    }
+
+    internal void EvaluateTelemetryTick(TimeSpan elapsed, TimeSpan sinceHeartbeat)
+    {
+        double elapsedSec = elapsed.TotalSeconds;
+        ScanElapsedText = FormatMmSs(elapsed);
 
         if (_stageElapsedSw != null && _activeScanStageIdx >= 0 && _activeScanStageIdx < LiveScanStages.Count)
         {
@@ -3923,30 +4158,77 @@ public sealed class MainViewModel : ObservableObject
         double dt = elapsedSec - _lastSampleElapsedSec;
         if (dt >= 0.4)
         {
-            double rate = Math.Max(0, (_lastTelemetryFiles - _lastSampleFiles) / dt);
-            _lastSampleFiles = _lastTelemetryFiles;
-            _lastSampleElapsedSec = elapsedSec;
-            ShiftThroughputSample(rate);
-            if (!IsScanStalled)
+            if (string.Equals(_activeScanStageKey, "VolumeIndex", StringComparison.OrdinalIgnoreCase))
             {
-                ScanThroughputRateText = $"{rate:N0} 文件/秒";
+                double rate = Math.Max(0, (_lastTelemetryFiles - _lastSampleFiles) / dt);
+                _lastSampleFiles = _lastTelemetryFiles;
+                _lastSampleElapsedSec = elapsedSec;
+                _lastComputedRate = rate;
+                ShiftThroughputSample(rate);
+                if (!IsScanStalled)
+                {
+                    ScanThroughputRateText = FormatActiveStageRateText(rate);
+                }
+            }
+            else
+            {
+                _lastSampleFiles = _lastTelemetryFiles;
+                _lastSampleElapsedSec = elapsedSec;
+                if (!IsScanStalled)
+                {
+                    ScanThroughputRateText = FormatActiveStageRateText(null);
+                }
             }
         }
 
-        double sinceHeartbeat = _lastHeartbeatSw.Elapsed.TotalSeconds;
-        if (sinceHeartbeat >= 5.0)
+        double sinceSec = sinceHeartbeat.TotalSeconds;
+        if (sinceSec >= 5.0)
         {
             IsScanStalled = true;
-            ScanStallText = $"等待磁盘响应（已停留 {(int)sinceHeartbeat} 秒）";
-            ScanThroughputRateText = "等待磁盘响应";
+            int sec = (int)sinceSec;
+            if (string.Equals(_activeScanStageKey, "Rules", StringComparison.OrdinalIgnoreCase))
+            {
+                ScanStallText = $"正在核对应用缓存规则（已停留 {sec} 秒，可随时取消）";
+                ScanThroughputRateText = "规则核对中";
+            }
+            else if (string.Equals(_activeScanStageKey, "VolumeIndex", StringComparison.OrdinalIgnoreCase) ||
+                     string.Equals(_activeScanStageKey, "SpaceSniffer", StringComparison.OrdinalIgnoreCase))
+            {
+                ScanStallText = $"等待磁盘响应（已停留 {sec} 秒，可随时取消）";
+                ScanThroughputRateText = "等待磁盘响应";
+            }
+            else
+            {
+                ScanStallText = $"当前阶段处理耗时较长（已停留 {sec} 秒，可随时取消）";
+                ScanThroughputRateText = "处理中";
+            }
         }
         else if (IsScanStalled)
         {
             IsScanStalled = false;
+            ScanStallText = string.Empty;
+            ScanThroughputRateText = FormatActiveStageRateText(
+                string.Equals(_activeScanStageKey, "VolumeIndex", StringComparison.OrdinalIgnoreCase) ? _lastComputedRate : null);
         }
 
         UpdateBackgroundScanStripText();
         TelemetryChartUpdated?.Invoke(this, EventArgs.Empty);
+    }
+
+    internal void ApplyScanTelemetryUpdateForTest(ScanProgressUpdate u) => ApplyScanTelemetryUpdate(u);
+
+    private string FormatActiveStageRateText(double? filesPerSec)
+    {
+        return _activeScanStageKey switch
+        {
+            "VolumeIndex" => filesPerSec.HasValue ? $"{filesPerSec.Value:N0} 文件/秒" : "扫描索引中",
+            "Rules" => _lastRuleTotal > 0 ? $"规则 {_lastRuleIndex}/{_lastRuleTotal}" : "核对规则中",
+            "Inventory" or "ExternalTools" => "读取软件清单",
+            "SpaceSniffer" => "外部空间导出中",
+            "DISM" => "检查系统组件",
+            "Heuristics" or "LargeItems" or "Complete" => "整理分析结果",
+            _ => "处理中"
+        };
     }
 
     private void ApplyScanTelemetryUpdate(ScanProgressUpdate u)
@@ -3954,6 +4236,20 @@ public sealed class MainViewModel : ObservableObject
         _lastHeartbeatSw?.Restart();
         IsScanStalled = false;
         ScanStallText = string.Empty;
+
+        if (!string.IsNullOrWhiteSpace(u.Stage))
+        {
+            _activeScanStageKey = u.Stage;
+        }
+        if (u.RuleTotal > 0 || u.RuleIndex > 0)
+        {
+            _lastRuleIndex = u.RuleIndex;
+            _lastRuleTotal = u.RuleTotal;
+        }
+        if (!string.IsNullOrWhiteSpace(u.CurrentRuleName))
+        {
+            _activeRuleName = u.CurrentRuleName;
+        }
 
         if (_scanElapsedSw != null)
         {
@@ -3977,6 +4273,11 @@ public sealed class MainViewModel : ObservableObject
         {
             ScanSkippedText = u.SkippedCount.ToString("N0");
         }
+
+        ScanThroughputRateText = FormatActiveStageRateText(
+            string.Equals(_activeScanStageKey, "VolumeIndex", StringComparison.OrdinalIgnoreCase) && _lastComputedRate > 0
+                ? _lastComputedRate
+                : null);
 
         if (!string.IsNullOrWhiteSpace(u.CurrentPath))
         {
@@ -4065,16 +4366,43 @@ public sealed class MainViewModel : ObservableObject
 
     private void UpdateBackgroundScanStripText()
     {
+        string drive = string.IsNullOrWhiteSpace(_activeScanDriveLetter)
+            ? (SelectedDrive?.DriveLetter ?? "-")
+            : _activeScanDriveLetter;
+        switch (_activeOperation)
+        {
+            case ActiveOperationKind.Planning:
+                BackgroundScanStripText = $"正在核对执行计划（{drive}: · 只读）";
+                return;
+            case ActiveOperationKind.DryRun:
+                BackgroundScanStripText = $"正在执行只读模拟预览（{drive}:）";
+                return;
+            case ActiveOperationKind.Executing:
+                BackgroundScanStripText = $"正在执行磁盘清理（{drive}: · {ProgressPercent}%）";
+                return;
+            case ActiveOperationKind.Cancelling:
+                BackgroundScanStripText = $"正在取消当前操作（{drive}:）…";
+                return;
+        }
+
         string modeLabel = _activeScanProfileKind switch
         {
             ScanProfileKind.Deep => "深度",
             ScanProfileKind.Exhaustive => "穷举",
             _ => "快速"
         };
-        string stallSuffix = IsScanStalled && _lastHeartbeatSw != null
-            ? $" · 等待磁盘响应 ({(int)_lastHeartbeatSw.Elapsed.TotalSeconds}s)"
-            : string.Empty;
-        BackgroundScanStripText = $"正在{modeLabel}扫描 {_activeScanDriveLetter}: · {ScanFilesText} 文件 · {ScanElapsedText}{stallSuffix}";
+        string stallSuffix = string.Empty;
+        if (IsScanStalled && _lastHeartbeatSw != null)
+        {
+            int sec = (int)_lastHeartbeatSw.Elapsed.TotalSeconds;
+            stallSuffix = string.Equals(_activeScanStageKey, "Rules", StringComparison.OrdinalIgnoreCase)
+                ? $" · 规则核对中 ({sec}s)"
+                : (string.Equals(_activeScanStageKey, "VolumeIndex", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(_activeScanStageKey, "SpaceSniffer", StringComparison.OrdinalIgnoreCase))
+                    ? $" · 等待磁盘响应 ({sec}s)"
+                    : $" · 当前阶段耗时较长 ({sec}s)";
+        }
+        BackgroundScanStripText = $"正在{modeLabel}扫描 {drive}: · {ScanFilesText} 文件 · {ScanElapsedText}{stallSuffix}";
     }
 
     public static string MiddleEllipsis(string? path, int maxLen = 68)

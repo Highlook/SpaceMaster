@@ -1,5 +1,8 @@
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Input;
+using System.Windows.Media;
 using SpaceSnifferCleaner.App.Themes;
 using SpaceSnifferCleaner.App.ViewModels;
 using SpaceSnifferCleaner.Core.Execution;
@@ -25,7 +28,8 @@ public partial class ConfirmationDialog : Window
     private readonly bool _isRecycleBinOnly;
     private readonly string _driveLetter;
     private CleanupPlan? _currentPreviewPlan;
-    private long _verifiedRebuildableCacheBytes;
+    private long _verifiedRebuildableCacheLogicalBytes;
+    private long _verifiedRebuildableCacheAllocatedBytes;
     private bool _isInitializing;
 
     public ConfirmationDialog(ConfirmationDialogModel model)
@@ -77,10 +81,10 @@ public partial class ConfirmationDialog : Window
             : $"{_model.TargetDriveRoot} ({_model.VolumeLabel})";
         TargetDriveText.ToolTip = TargetDriveText.Text;
         System.Windows.Automation.AutomationProperties.SetName(TargetDriveText, $"目标盘符 {TargetDriveText.Text}");
+        PreviewKeyDown += OnDialogPreviewKeyDown;
         Loaded += (_, _) =>
         {
-            MaxHeight = Math.Max(420, SystemParameters.WorkArea.Height - 40);
-            MaxWidth = Math.Max(540, SystemParameters.WorkArea.Width - 40);
+            ApplyWorkAreaBounds(SystemParameters.WorkArea);
             CancelButton.Focus();
         };
 
@@ -204,6 +208,61 @@ public partial class ConfirmationDialog : Window
         return $"{action} · {h.DisplayName}（{AuditReportWriter.FormatBytes(h.EstimatedBytes)}）— {pathLabel}";
     }
 
+    internal void ApplyWorkAreaBounds(Rect workAreaDip)
+    {
+        double maxW = Math.Max(520, workAreaDip.Width - 24);
+        double maxH = Math.Max(380, workAreaDip.Height - 24);
+        MaxWidth = maxW;
+        MaxHeight = maxH;
+        Width = Math.Min(Width, maxW);
+        if (ActualHeight > maxH)
+        {
+            Height = maxH;
+        }
+    }
+
+    private void OnDialogPreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key is not (Key.Enter or Key.Return))
+        {
+            return;
+        }
+
+        // Enter/Return MUST NEVER trigger destructive execution from anywhere inside ConfirmationDialog.
+        DependencyObject? focused = Keyboard.FocusedElement as DependencyObject ?? e.OriginalSource as DependencyObject;
+        if (IsInsideElement(focused, CancelButton) ||
+            IsInsideElement(focused, ReadOnlyExportButton) ||
+            IsInsideExpanderHeader(focused))
+        {
+            return;
+        }
+
+        e.Handled = true;
+    }
+
+    private static bool IsInsideElement(DependencyObject? node, DependencyObject target)
+    {
+        while (node != null)
+        {
+            if (ReferenceEquals(node, target)) return true;
+            node = VisualTreeHelper.GetParent(node);
+        }
+        return false;
+    }
+
+    private static bool IsInsideExpanderHeader(DependencyObject? node)
+    {
+        while (node != null)
+        {
+            if (node is ToggleButton tb && tb.TemplatedParent is Expander)
+            {
+                return true;
+            }
+            node = VisualTreeHelper.GetParent(node);
+        }
+        return false;
+    }
+
     private void PolicyOptionChanged(object sender, RoutedEventArgs e)
     {
         if (_isInitializing) return;
@@ -220,55 +279,88 @@ public partial class ConfirmationDialog : Window
             : _model.Plan;
 
         CleanupPlan? plan = _currentPreviewPlan;
-        long maintEstBytes = _model.HasMixBatchConflict
-            ? _model.SelectedItemsSnapshot.Where(i => i.SpecialHandler != SpecialHandlerKind.None).Sum(i => Math.Max(0L, i.EstimatedBytes))
-            : (plan?.Items.Where(p => p.SpecialHandler != SpecialHandlerKind.None).Sum(p => Math.Max(0L, p.RawBytes))
-               ?? _model.HighRiskItems.Where(i => i.SpecialHandler != SpecialHandlerKind.None).Sum(i => Math.Max(0L, i.EstimatedBytes)));
+        bool useSnapshotMath = _model.HasMixBatchConflict || plan == null;
 
-        long execBytes = _model.HasMixBatchConflict
-            ? _model.SelectedItemsSnapshot.Sum(i => Math.Max(0L, i.EstimatedBytes))
-            : (_isSpecialMaintenanceOnly && (plan?.ExecutableUniqueBytes ?? 0L) == 0 && maintEstBytes > 0)
-                ? maintEstBytes
-                : (plan?.ExecutableUniqueBytes ?? _model.EstimatedReclaimBytes);
-
-        long allocBytes = _model.HasMixBatchConflict
-            ? _model.SelectedItemsSnapshot.Sum(i => Math.Max(0L, i.AllocatedBytes ?? i.EstimatedBytes))
-            : (plan?.Items
-                .Where(p => p.Disposition == PlannedItemDisposition.ReadyToExecute)
-                .SelectMany(p => p.ExpandedFiles)
-                .Sum(f => Math.Max(0L, f.AllocatedBytes)) ?? execBytes);
-
-        long fallbackRebuildableLogical = _model.SelectedItemsSnapshot
+        long snapshotOrdinaryRebuildableLogical = _model.SelectedItemsSnapshot
             .Where(i => i.SpecialHandler == SpecialHandlerKind.None && i.IsRebuildable)
             .Sum(i => Math.Max(0L, i.EstimatedBytes));
+        long snapshotOrdinaryRebuildableAllocated = _model.SelectedItemsSnapshot
+            .Where(i => i.SpecialHandler == SpecialHandlerKind.None && i.IsRebuildable)
+            .Sum(i => Math.Max(0L, i.AllocatedBytes ?? i.EstimatedBytes));
+        long snapshotOrdinaryNonRebuildableLogical = _model.SelectedItemsSnapshot
+            .Where(i => i.SpecialHandler == SpecialHandlerKind.None && !i.IsRebuildable)
+            .Sum(i => Math.Max(0L, i.EstimatedBytes));
+        long snapshotOrdinaryLogical = snapshotOrdinaryRebuildableLogical + snapshotOrdinaryNonRebuildableLogical;
+        long snapshotOrdinaryAllocated = _model.SelectedItemsSnapshot
+            .Where(i => i.SpecialHandler == SpecialHandlerKind.None)
+            .Sum(i => Math.Max(0L, i.AllocatedBytes ?? i.EstimatedBytes));
+        long snapshotMaintEstBytes = _model.SelectedItemsSnapshot
+            .Where(i => i.SpecialHandler != SpecialHandlerKind.None)
+            .Sum(i => Math.Max(0L, i.EstimatedBytes));
 
-        long recycleBytes = _model.HasMixBatchConflict
-            ? (perm ? 0L : _model.SelectedItemsSnapshot.Where(i => i.SpecialHandler == SpecialHandlerKind.None).Sum(i => Math.Max(0L, i.EstimatedBytes)))
-            : (plan != null
-                ? plan.PlannedRecycleBytes
-                : (_isSpecialMaintenanceOnly ? 0L : (perm ? Math.Max(0L, execBytes - fallbackRebuildableLogical) : execBytes)));
+        long maintEstBytes = _model.HasMixBatchConflict
+            ? snapshotMaintEstBytes
+            : (plan?.Items.Where(p => p.SpecialHandler != SpecialHandlerKind.None).Sum(p => Math.Max(0L, p.RawBytes))
+               ?? (snapshotMaintEstBytes > 0
+                   ? snapshotMaintEstBytes
+                   : _model.HighRiskItems.Where(i => i.SpecialHandler != SpecialHandlerKind.None).Sum(i => Math.Max(0L, i.EstimatedBytes))));
 
-        long immediateBytes = _model.HasMixBatchConflict
-            ? (perm
-                ? fallbackRebuildableLogical + maintEstBytes
-                : maintEstBytes)
-            : (plan != null
-                ? plan.PlannedImmediateReleaseBytes
-                : (_isSpecialMaintenanceOnly ? maintEstBytes : (perm ? fallbackRebuildableLogical : 0L)));
+        long execBytes;
+        long allocBytes;
+        long recycleBytes;
+        long immediateBytes;
 
-        _verifiedRebuildableCacheBytes = _model.HasMixBatchConflict
-            ? _model.SelectedItemsSnapshot
-                .Where(i => i.SpecialHandler == SpecialHandlerKind.None && i.IsRebuildable)
-                .Sum(i => Math.Max(0L, i.AllocatedBytes ?? i.EstimatedBytes))
-            : (plan != null
-                ? plan.Items
-                    .Where(p => p.Disposition == PlannedItemDisposition.ReadyToExecute)
-                    .SelectMany(p => p.ExpandedFiles)
-                    .Where(f => f.IsVerifiedRebuildableCache)
-                    .Sum(f => Math.Max(0L, f.AllocatedBytes))
-                : _model.SelectedItemsSnapshot
-                    .Where(i => i.SpecialHandler == SpecialHandlerKind.None && i.IsRebuildable)
-                    .Sum(i => Math.Max(0L, i.AllocatedBytes ?? i.EstimatedBytes)));
+        if (_model.HasMixBatchConflict)
+        {
+            execBytes = _model.SelectedItemsSnapshot.Sum(i => Math.Max(0L, i.EstimatedBytes));
+            allocBytes = _model.SelectedItemsSnapshot.Sum(i => Math.Max(0L, i.AllocatedBytes ?? i.EstimatedBytes));
+            recycleBytes = perm ? snapshotOrdinaryNonRebuildableLogical : snapshotOrdinaryLogical;
+            immediateBytes = perm ? snapshotOrdinaryRebuildableLogical + maintEstBytes : maintEstBytes;
+        }
+        else if (plan != null)
+        {
+            execBytes = (_isSpecialMaintenanceOnly && plan.ExecutableUniqueBytes == 0 && maintEstBytes > 0)
+                ? maintEstBytes
+                : plan.ExecutableUniqueBytes;
+            allocBytes = plan.Items
+                .Where(p => p.Disposition == PlannedItemDisposition.ReadyToExecute)
+                .SelectMany(p => p.ExpandedFiles)
+                .Sum(f => Math.Max(0L, f.AllocatedBytes));
+            recycleBytes = plan.PlannedRecycleBytes;
+            immediateBytes = plan.PlannedImmediateReleaseBytes;
+        }
+        else
+        {
+            bool hasSnapshot = _model.SelectedItemsSnapshot.Count > 0;
+            execBytes = hasSnapshot
+                ? (_isSpecialMaintenanceOnly ? maintEstBytes : snapshotOrdinaryLogical)
+                : Math.Max(0L, _model.EstimatedReclaimBytes);
+            allocBytes = hasSnapshot
+                ? (_isSpecialMaintenanceOnly ? maintEstBytes : snapshotOrdinaryAllocated)
+                : 0L;
+            recycleBytes = _isSpecialMaintenanceOnly
+                ? 0L
+                : (perm ? (hasSnapshot ? snapshotOrdinaryNonRebuildableLogical : execBytes) : (hasSnapshot ? snapshotOrdinaryLogical : execBytes));
+            immediateBytes = _isSpecialMaintenanceOnly
+                ? maintEstBytes
+                : (perm && hasSnapshot ? snapshotOrdinaryRebuildableLogical : 0L);
+        }
+
+        if (useSnapshotMath)
+        {
+            _verifiedRebuildableCacheLogicalBytes = snapshotOrdinaryRebuildableLogical;
+            _verifiedRebuildableCacheAllocatedBytes = snapshotOrdinaryRebuildableAllocated;
+        }
+        else
+        {
+            var verifiedFiles = plan!.Items
+                .Where(p => p.Disposition == PlannedItemDisposition.ReadyToExecute)
+                .SelectMany(p => p.ExpandedFiles)
+                .Where(f => f.IsVerifiedRebuildableCache)
+                .ToArray();
+            _verifiedRebuildableCacheLogicalBytes = verifiedFiles.Sum(f => Math.Max(0L, f.SizeBytes));
+            _verifiedRebuildableCacheAllocatedBytes = verifiedFiles.Sum(f => Math.Max(0L, f.AllocatedBytes));
+        }
 
         ExecutableSizeText.Text = AuditReportWriter.FormatBytes(execBytes);
         ImmediateSizeText.Text = AuditReportWriter.FormatBytes(immediateBytes);
@@ -403,12 +495,16 @@ public partial class ConfirmationDialog : Window
         // Zero-jump in-place highlight for PermanentVerifiedCacheCheck row
         if (!_model.IsReadOnlyReview)
         {
-            PermanentVerifiedCacheCheck.IsEnabled = _verifiedRebuildableCacheBytes > 0;
-            PermanentVerifiedCacheLabel.Text = _verifiedRebuildableCacheBytes > 0
-                ? $"永久删除已核实可重建缓存（{AuditReportWriter.FormatBytes(_verifiedRebuildableCacheBytes)}）"
+            bool hasVerified = _verifiedRebuildableCacheLogicalBytes > 0 || _verifiedRebuildableCacheAllocatedBytes > 0;
+            PermanentVerifiedCacheCheck.IsEnabled = hasVerified;
+            string allocSuffix = (_verifiedRebuildableCacheAllocatedBytes > 0 && _verifiedRebuildableCacheAllocatedBytes != _verifiedRebuildableCacheLogicalBytes)
+                ? $"，分配 {AuditReportWriter.FormatBytes(_verifiedRebuildableCacheAllocatedBytes)}"
+                : string.Empty;
+            PermanentVerifiedCacheLabel.Text = hasVerified
+                ? $"永久删除已核实可重建缓存（{AuditReportWriter.FormatBytes(_verifiedRebuildableCacheLogicalBytes)}{allocSuffix}）"
                 : "永久删除已核实可重建缓存（当前无符合项）";
 
-            bool activePerm = perm && _verifiedRebuildableCacheBytes > 0;
+            bool activePerm = perm && hasVerified;
             ExecutionOptionsPanel.SetResourceReference(Border.BackgroundProperty, activePerm ? "Brush.DangerBg" : "Brush.LayerBg");
             ExecutionOptionsPanel.SetResourceReference(Border.BorderBrushProperty, activePerm ? "Brush.DangerBorder" : "Brush.StrokeDivider");
             PermanentVerifiedCacheLabel.SetResourceReference(TextBlock.ForegroundProperty, activePerm ? "Brush.DangerText" : "Brush.TextPrimary");
@@ -485,7 +581,8 @@ public partial class ConfirmationDialog : Window
     private void UpdateExecutionButtonVisual()
     {
         if (_model.IsReadOnlyReview) return;
-        bool perm = PermanentVerifiedCacheCheck.IsChecked == true && _verifiedRebuildableCacheBytes > 0;
+        bool perm = PermanentVerifiedCacheCheck.IsChecked == true &&
+                    (_verifiedRebuildableCacheLogicalBytes > 0 || _verifiedRebuildableCacheAllocatedBytes > 0);
         CleanupPlan? plan = _currentPreviewPlan;
         bool hasAnyPermanentAction =
             perm ||
@@ -575,7 +672,8 @@ public partial class ConfirmationDialog : Window
         {
             var ordinaryItems = _model.SelectedItemsSnapshot.Where(i => i.SpecialHandler == SpecialHandlerKind.None).ToArray();
             var maintItems = _model.SelectedItemsSnapshot.Where(i => i.SpecialHandler != SpecialHandlerKind.None).ToArray();
-            bool ordPerm = PermanentVerifiedCacheCheck.IsChecked == true && _verifiedRebuildableCacheBytes > 0;
+            bool ordPerm = PermanentVerifiedCacheCheck.IsChecked == true &&
+                           (_verifiedRebuildableCacheLogicalBytes > 0 || _verifiedRebuildableCacheAllocatedBytes > 0);
 
             var splitDlg = new BatchSplitDialog(
                 _driveLetter,
