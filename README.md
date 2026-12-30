@@ -123,9 +123,9 @@
 | 源码构建（Release 全量非增量） | 0 错误 / 1 警告（冻结原件 `WorkflowAcceptance.cs` 的既有 `xUnit2031`） |
 | 源码回归测试（Source — 标准） | 706 / 706 通过（0 失败 0 跳过；原 690 + R1 新增 16） |
 | 源码回归测试（Source — 只读） | 194 / 194 通过（0 失败 0 跳过；`SSC_EXPECT_READONLY_BUILD=1`，原 181 + R1 新增 13） |
-| 发布包 DLL 实加载复验（Published DLL — 标准） | 以 `SpaceMaster-v2.6.0-win-x64` 发布件实加载执行 `vstest` 并校验运行时 SHA-256，见当批次 `published-dll-tests/` |
-| 发布包 DLL 实加载复验（Published DLL — 只读） | 以 `SpaceMaster-v2.6.0-readonly-win-x64` 发布件实加载执行 `vstest` 并校验只读标志与运行时 SHA-256，见当批次 `published-dll-tests/` |
-| 双包独立重发布一致性 | 使用 `build\publish-portable.ps1` 从同一 clean commit 独立构建两次，比对核心 DLL/EXE SHA-256，见当批次 `publish/reproducibility-check.txt` |
+| 发布包 DLL 实加载复验（Published DLL — 标准） | 706 / 706 通过（0 失败 0 跳过）；以 `SpaceMaster-v2.6.0-win-x64` 发布件实加载执行 `vstest`，运行时加载路径、版本与 SHA-256 经探针核对，见当批次 `published-dll-tests/` |
+| 发布包 DLL 实加载复验（Published DLL — 只读） | 194 / 194 通过（0 失败 0 跳过）；以 `SpaceMaster-v2.6.0-readonly-win-x64` 发布件实加载执行 `vstest`，只读标志与运行时 SHA-256 经探针核对，见当批次 `published-dll-tests/` |
+| 双包独立重发布一致性 | 两种便携版各 470 / 470 个负载文件与清单逐字节一致（清单本身另计）；核心 DLL/EXE SHA-256 比对见当批次 `publish/reproducibility-check.txt` |
 | 本机桌面截图与 DPI 验证 | 已覆盖 `1280×800`、`1024×720`、`960×620`、`1920×1080` 及 `910×480` DIP @ 150% DPI 工作区适配截图 |
 | 真实客户机破坏性清理交互 | 未验证：`wuauserv` SCM 启停边界、回收站还原、`vssadmin` / DISM / 传递优化的实际效果、大规模冷热盘基准 |
 
@@ -219,7 +219,8 @@ SpaceSnifferCleaner.Cli.exe --scan --drive C --profile deep --dry-run --report C
 
 | 版本 | 日期 | 备份内容 |
 | --- | --- | --- |
-| [v2.5.4](https://github.com/Highlook/SpaceMaster/releases/tag/v2.5.4) | 2026-12-29 | 源码快照 + 软件包 + 更新日志（当前 Latest，正式版） |
+| [v2.6.0](https://github.com/Highlook/SpaceMaster/releases/tag/v2.6.0) | 2026-12-30 | 源码快照 + 软件包 + 更新日志（当前 Latest，正式版） |
+| [v2.5.4](https://github.com/Highlook/SpaceMaster/releases/tag/v2.5.4) | 2026-12-29 | 源码快照 + 软件包 + 更新日志（正式版） |
 | [v2.5.3](https://github.com/Highlook/SpaceMaster/releases/tag/v2.5.3) | 2026-12-28 | 源码快照 + 软件包（过渡版：已通过验收，非稳定版） |
 | [v2.5.2](https://github.com/Highlook/SpaceMaster/releases/tag/v2.5.2) | 2026-12-28 | 源码快照 + 软件包（过渡版：已通过验收，非稳定版） |
 | [v2.5.1](https://github.com/Highlook/SpaceMaster/releases/tag/v2.5.1) | 2026-12-28 | 源码快照 + 软件包 + 更新日志 |
