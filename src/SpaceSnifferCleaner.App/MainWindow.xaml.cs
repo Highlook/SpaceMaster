@@ -50,6 +50,8 @@ public partial class MainWindow : Window
         set => SetValue(IsWideLayoutProperty, value);
     }
 
+    private IntPtr _lastMonitorHandle;
+
     public MainWindow()
         : this(null)
     {
@@ -94,8 +96,25 @@ public partial class MainWindow : Window
         SizeChanged += (_, e) => UpdateResponsiveLayout(e.NewSize.Width, e.NewSize.Height);
         Loaded += (_, _) =>
         {
-            ApplyWorkAreaBounds(SystemParameters.WorkArea);
+            _lastMonitorHandle = MonitorWorkAreaHelper.GetMonitorHandle(this);
+            ApplyWorkAreaBounds(MonitorWorkAreaHelper.GetMonitorWorkAreaDip(this));
             UpdateResponsiveLayout(ActualWidth > 0 ? ActualWidth : Width, ActualHeight > 0 ? ActualHeight : Height);
+        };
+        DpiChanged += (_, _) =>
+        {
+            _lastMonitorHandle = MonitorWorkAreaHelper.GetMonitorHandle(this);
+            ApplyWorkAreaBounds(MonitorWorkAreaHelper.GetMonitorWorkAreaDip(this));
+            UpdateResponsiveLayout(ActualWidth > 0 ? ActualWidth : Width, ActualHeight > 0 ? ActualHeight : Height);
+        };
+        LocationChanged += (_, _) =>
+        {
+            IntPtr hMon = MonitorWorkAreaHelper.GetMonitorHandle(this);
+            if (hMon != IntPtr.Zero && hMon != _lastMonitorHandle)
+            {
+                _lastMonitorHandle = hMon;
+                ApplyWorkAreaBounds(MonitorWorkAreaHelper.GetMonitorWorkAreaDip(this));
+                UpdateResponsiveLayout(ActualWidth > 0 ? ActualWidth : Width, ActualHeight > 0 ? ActualHeight : Height);
+            }
         };
         PreviewKeyDown += (_, e) =>
         {

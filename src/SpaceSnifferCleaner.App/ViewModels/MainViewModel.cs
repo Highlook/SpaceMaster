@@ -3139,8 +3139,13 @@ public sealed class MainViewModel : ObservableObject
             if (!confirmed.IsDryRun)
             {
                 var execIds = executionItems.Select(i => i.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
-                bool anyItemStartedOrFinished = !audit.WasCancelled ||
-                    audit.Items.Any(i => i.Status is not "NotStarted" and not "Cancelled");
+                bool cancelledViaToken = ct.IsCancellationRequested || audit.WasCancelled;
+                bool anyItemActuallyProcessed = audit.TotalDeletedFiles > 0 ||
+                    audit.Items.Any(i => i.DeletedFiles > 0 ||
+                        i.Status is "Cleaned" or "Recycled" or "MixedCleaned" or "PartialMixedCleaned" or "PartialCleaned" or "GuidedExternalLaunch" ||
+                        i.Status.StartsWith("CleanedWithServiceRestoreWarning", StringComparison.OrdinalIgnoreCase) ||
+                        i.Status.StartsWith("CleanedAfterQuery", StringComparison.OrdinalIgnoreCase));
+                bool anyItemStartedOrFinished = !cancelledViaToken || anyItemActuallyProcessed;
 
                 if (anyItemStartedOrFinished)
                 {

@@ -66,9 +66,10 @@ public partial class BatchSplitDialog : Window
         PreviewKeyDown += OnDialogPreviewKeyDown;
         Loaded += (_, _) =>
         {
-            ApplyWorkAreaBounds(SystemParameters.WorkArea);
+            ApplyWorkAreaBounds(MonitorWorkAreaHelper.GetMonitorWorkAreaDip(this));
             SplitCancelButton.Focus();
         };
+        DpiChanged += (_, _) => ApplyWorkAreaBounds(MonitorWorkAreaHelper.GetMonitorWorkAreaDip(this));
         _isInitializing = false;
         UpdateVisualState();
     }

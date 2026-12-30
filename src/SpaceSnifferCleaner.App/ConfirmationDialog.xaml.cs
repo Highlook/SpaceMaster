@@ -84,9 +84,10 @@ public partial class ConfirmationDialog : Window
         PreviewKeyDown += OnDialogPreviewKeyDown;
         Loaded += (_, _) =>
         {
-            ApplyWorkAreaBounds(SystemParameters.WorkArea);
+            ApplyWorkAreaBounds(MonitorWorkAreaHelper.GetMonitorWorkAreaDip(this));
             CancelButton.Focus();
         };
+        DpiChanged += (_, _) => ApplyWorkAreaBounds(MonitorWorkAreaHelper.GetMonitorWorkAreaDip(this));
 
         ScanMetaText.Text = _model.ScanTimestampUtc.HasValue
             ? $"扫描时间：{_model.ScanTimestampUtc.Value.ToLocalTime():yyyy-MM-dd HH:mm:ss} · 已选 {_model.SelectedCount} 项"

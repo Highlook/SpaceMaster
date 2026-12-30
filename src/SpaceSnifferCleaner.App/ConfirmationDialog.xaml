@@ -220,13 +220,14 @@
                         <DockPanel>
                             <Border x:Name="PermCacheTagBorder"
                                     DockPanel.Dock="Right"
+                                    MinWidth="60"
                                     CornerRadius="4"
                                     BorderThickness="1"
                                     Padding="7,1"
                                     VerticalAlignment="Center"
                                     Background="{DynamicResource Brush.TagNeutralBg}"
                                     BorderBrush="{DynamicResource Brush.TagNeutralBorder}">
-                                <TextBlock x:Name="PermCacheTagText" Text="可选" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource Brush.TagNeutralText}" />
+                                <TextBlock x:Name="PermCacheTagText" Text="可选" FontSize="11" FontWeight="SemiBold" HorizontalAlignment="Center" Foreground="{DynamicResource Brush.TagNeutralText}" />
                             </Border>
                             <!-- Box-only DockPanel split: clicking label text NEVER toggles! -->
                             <DockPanel VerticalAlignment="Center" Margin="0,0,10,0">
