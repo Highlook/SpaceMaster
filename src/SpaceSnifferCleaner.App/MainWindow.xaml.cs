@@ -1,7 +1,9 @@
 using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Shapes;
 using SpaceSnifferCleaner.App.Themes;
 using SpaceSnifferCleaner.App.ViewModels;
 
@@ -59,10 +61,24 @@ public partial class MainWindow : Window
         };
 
         DataContext = viewModel;
+        void OnTelemetryUpdated(object? _, EventArgs __) => RenderThroughputSparkline();
+        viewModel.TelemetryChartUpdated += OnTelemetryUpdated;
+        ThemeManager.ThemeChanged += OnTelemetryUpdated;
+
         SizeChanged += (_, e) => IsCompactRail = e.NewSize.Width < 1120;
+        PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Escape && viewModel.IsBusy && viewModel.CancelAndUnlockDriveCommand.CanExecute(null))
+            {
+                viewModel.CancelAndUnlockDriveCommand.Execute(null);
+                e.Handled = true;
+            }
+        };
         Closing += (_, _) => viewModel.CancelActiveOperationsForClose();
         Closed += (_, _) =>
         {
+            viewModel.TelemetryChartUpdated -= OnTelemetryUpdated;
+            ThemeManager.ThemeChanged -= OnTelemetryUpdated;
             viewModel.CancelActiveOperationsForClose();
             viewModel.CleanupSubscriptions();
         };
@@ -78,6 +94,91 @@ public partial class MainWindow : Window
                     }
                 }));
         };
+    }
+
+    private void ThroughputSparklineCanvas_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        RenderThroughputSparkline();
+    }
+
+    private void RenderThroughputSparkline()
+    {
+        if (ThroughputSparklineCanvas == null || DataContext is not MainViewModel vm)
+        {
+            return;
+        }
+
+        double w = ThroughputSparklineCanvas.ActualWidth;
+        double h = ThroughputSparklineCanvas.ActualHeight;
+        if (w < 20 || h < 20)
+        {
+            return;
+        }
+
+        ThroughputSparklineCanvas.Children.Clear();
+
+        Brush gridBrush = TryFindResource("Brush.SparkGrid") as Brush ?? Brushes.LightGray;
+        Brush strokeBrush = TryFindResource(vm.IsScanStalled ? "Brush.WarnText" : "Brush.Accent") as Brush ?? Brushes.SteelBlue;
+        Brush fillBrush = TryFindResource(vm.IsScanStalled ? "Brush.SparkStallFill" : "Brush.SparkFill") as Brush ?? Brushes.Transparent;
+
+        for (int i = 1; i <= 3; i++)
+        {
+            double y = Math.Round((h / 4.0) * i) + 0.5;
+            ThroughputSparklineCanvas.Children.Add(new Line
+            {
+                X1 = 0, Y1 = y, X2 = w, Y2 = y,
+                Stroke = gridBrush, StrokeThickness = 1
+            });
+        }
+        for (int i = 1; i <= 5; i++)
+        {
+            double x = Math.Round((w / 6.0) * i) + 0.5;
+            ThroughputSparklineCanvas.Children.Add(new Line
+            {
+                X1 = x, Y1 = 0, X2 = x, Y2 = h,
+                Stroke = gridBrush, StrokeThickness = 1
+            });
+        }
+
+        IReadOnlyList<double> rates = vm.ThroughputRates;
+        if (rates.Count == 0)
+        {
+            return;
+        }
+
+        double maxVal = 100.0;
+        for (int i = 0; i < rates.Count; i++)
+        {
+            double candidate = rates[i] * 1.15;
+            if (candidate > maxVal) maxVal = candidate;
+        }
+
+        double stepX = w / Math.Max(1, rates.Count - 1);
+        var linePoints = new PointCollection(rates.Count);
+        var areaPoints = new PointCollection(rates.Count + 2);
+        for (int i = 0; i < rates.Count; i++)
+        {
+            double x = i * stepX;
+            double y = h - 6.0 - (Math.Max(0, rates[i]) / maxVal) * (h - 16.0);
+            var pt = new Point(x, y);
+            linePoints.Add(pt);
+            areaPoints.Add(pt);
+        }
+        areaPoints.Add(new Point(w, h));
+        areaPoints.Add(new Point(0, h));
+
+        ThroughputSparklineCanvas.Children.Add(new Polygon
+        {
+            Points = areaPoints,
+            Fill = fillBrush
+        });
+        ThroughputSparklineCanvas.Children.Add(new Polyline
+        {
+            Points = linePoints,
+            Stroke = strokeBrush,
+            StrokeThickness = 2,
+            StrokeLineJoin = PenLineJoin.Round
+        });
     }
 
     private void AboutButton_Click(object sender, RoutedEventArgs e)

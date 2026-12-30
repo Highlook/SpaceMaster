@@ -4,6 +4,14 @@ using SpaceSnifferCleaner.Core.Safety;
 
 namespace SpaceSnifferCleaner.Core.Analyzers;
 
+public sealed record VolumeInventoryProgress(
+    string CurrentPath,
+    int FilesEnumerated,
+    int DirectoriesEnumerated,
+    long LogicalBytes,
+    int SkippedCount
+);
+
 public sealed record VolumeInventoryResult(
     VolumeInventorySummary Summary,
     IReadOnlyList<IndexedVolumeEntry> IndexedEntries,
@@ -46,12 +54,24 @@ public sealed class VolumeInventoryEngine
         ScanProfile profile,
         DateTime? utcNowOverride = null,
         CancellationToken cancellationToken = default)
+        => BuildInventory(env, installedApps, driveTotalBytes, driveFreeBytes, profile, utcNowOverride, progress: null, cancellationToken);
+
+    public VolumeInventoryResult BuildInventory(
+        ScanEnvironmentContext env,
+        IReadOnlyList<InstalledSoftwareEntry> installedApps,
+        long driveTotalBytes,
+        long driveFreeBytes,
+        ScanProfile profile,
+        DateTime? utcNowOverride,
+        IProgress<VolumeInventoryProgress>? progress,
+        CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(env);
         ArgumentNullException.ThrowIfNull(profile);
 
         DateTime nowUtc = utcNowOverride ?? DateTime.UtcNow;
         var sw = Stopwatch.StartNew();
+        long lastProgressMs = -250;
 
         string targetRoot = ProtectedPathCatalog.CanonicalizePath(env.TargetDriveRoot);
         ProtectedPathSet protectedSet = ProtectedPathCatalog.Build(env, installedApps);
@@ -84,6 +104,20 @@ public sealed class VolumeInventoryEngine
         dirAggregates[targetRoot] = new DirAccumulator(targetRoot, null);
         knownDirNames.Add(targetRoot);
 
+        void TryReportProgress(string path, bool force = false)
+        {
+            if (progress == null) return;
+            long elapsedMs = sw.ElapsedMilliseconds;
+            if (!force && elapsedMs - lastProgressMs < 200) return;
+            lastProgressMs = elapsedMs;
+            progress.Report(new VolumeInventoryProgress(
+                path,
+                totalFiles,
+                totalDirs,
+                totalLogicalBytes,
+                skippedRegions.Count));
+        }
+
         while (stack.Count > 0)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -102,6 +136,7 @@ public sealed class VolumeInventoryEngine
             }
 
             totalDirs++;
+            TryReportProgress(currentDir);
             bool isRecycleBinDir = currentDir.Contains(@"\$RECYCLE.BIN", StringComparison.OrdinalIgnoreCase) ||
                                    string.Equals(Path.GetFileName(currentDir), "$RECYCLE.BIN", StringComparison.OrdinalIgnoreCase);
 
@@ -248,6 +283,10 @@ public sealed class VolumeInventoryEngine
                     }
 
                     totalFiles++;
+                    if ((totalFiles & 63) == 0)
+                    {
+                        TryReportProgress(currentDir);
+                    }
                     long logical = Math.Max(0L, meta.LogicalBytes);
                     long allocated = meta.IsAllocatedKnown ? Math.Max(0L, meta.AllocatedBytes) : logical;
                     string ext = Path.GetExtension(normFile).ToLowerInvariant();
@@ -378,6 +417,8 @@ public sealed class VolumeInventoryEngine
                 skippedRegions.Add(new SkippedRegion(currentDir, "IoError", ex.Message));
             }
         }
+
+        TryReportProgress(targetRoot, force: true);
 
         // Bottom-up directory aggregation (post-order traversal without recursion overflow)
         var postOrderDirs = ComputePostOrder(targetRoot, childDirsByParent);

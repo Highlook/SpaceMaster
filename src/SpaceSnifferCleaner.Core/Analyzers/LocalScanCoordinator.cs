@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Text.RegularExpressions;
 using SpaceSnifferCleaner.Core.Models;
 using SpaceSnifferCleaner.Core.Rules;
@@ -6,7 +7,17 @@ using SpaceSnifferCleaner.Core.SpaceSniffer;
 
 namespace SpaceSnifferCleaner.Core.Analyzers;
 
-public sealed record ScanProgressUpdate(string Stage, int Percent, string Message);
+public sealed record ScanProgressUpdate(string Stage, int Percent, string Message)
+{
+    public string? CurrentPath { get; init; }
+    public int FilesEnumerated { get; init; }
+    public int DirectoriesEnumerated { get; init; }
+    public long ScannedLogicalBytes { get; init; }
+    public int SkippedCount { get; init; }
+    public int RuleIndex { get; init; }
+    public int RuleTotal { get; init; }
+    public string? CurrentRuleName { get; init; }
+}
 
 public sealed class LocalScanCoordinator
 {
@@ -87,21 +98,58 @@ public sealed class LocalScanCoordinator
             StartedUtc: DateTime.UtcNow,
             IsElevated: env.IsElevated);
 
+        var invSw = Stopwatch.StartNew();
         progress?.Report(new ScanProgressUpdate("Inventory", 8, "正在读取已安装软件清单与受保护目录..."));
         IReadOnlyList<InstalledSoftwareEntry> installedApps = _softwareInventory.GetInstalledSoftware();
 
         progress?.Report(new ScanProgressUpdate("ExternalTools", 15, "正在检测本机可用诊断与清理工具..."));
         IReadOnlyList<ExternalToolInfo> externalTools = _externalToolDetector.Detect(env, installedApps);
+        invSw.Stop();
+        stageStatuses.Add(new StageStatusInfo(
+            "Inventory",
+            "软件与保护目录加载",
+            ScanStageState.Completed,
+            $"已加载 {installedApps.Count} 项软件信息与保护规则。",
+            ProcessedCount: installedApps.Count,
+            DurationMs: invSw.ElapsedMilliseconds));
+
+        int lastFiles = 0;
+        int lastDirs = 0;
+        int lastSkipped = 0;
+        long lastBytes = 0L;
 
         // Built-in single-pass volume inventory (independent of SpaceSniffer!)
         VolumeInventoryResult? inventoryResult = null;
         if (profile.TraverseEntireDrive)
         {
             progress?.Report(new ScanProgressUpdate("VolumeIndex", 25, "正在执行内置磁盘索引与小文件聚簇分析..."));
+            IProgress<VolumeInventoryProgress>? volProgress = progress == null
+                ? null
+                : new InlineProgress<VolumeInventoryProgress>(u =>
+                {
+                    lastFiles = u.FilesEnumerated;
+                    lastDirs = u.DirectoriesEnumerated;
+                    lastBytes = u.LogicalBytes;
+                    lastSkipped = u.SkippedCount;
+                    progress.Report(new ScanProgressUpdate("VolumeIndex", 25, $"正在扫描目录索引：{u.FilesEnumerated:N0} 文件...")
+                    {
+                        CurrentPath = u.CurrentPath,
+                        FilesEnumerated = u.FilesEnumerated,
+                        DirectoriesEnumerated = u.DirectoriesEnumerated,
+                        ScannedLogicalBytes = u.LogicalBytes,
+                        SkippedCount = u.SkippedCount
+                    });
+                });
+
             inventoryResult = await Task.Run(() =>
                 _inventoryEngine.BuildInventory(
-                    env, installedApps, driveTotalBytes, driveFreeBytes, profile, null, cancellationToken),
+                    env, installedApps, driveTotalBytes, driveFreeBytes, profile, null, volProgress, cancellationToken),
                 cancellationToken).ConfigureAwait(false);
+
+            lastFiles = inventoryResult.Summary.TotalFilesEnumerated;
+            lastDirs = inventoryResult.Summary.TotalDirectoriesEnumerated;
+            lastBytes = inventoryResult.Summary.TotalLogicalBytes;
+            lastSkipped = inventoryResult.Summary.SkippedRegionsCount;
 
             stageStatuses.Add(new StageStatusInfo(
                 "VolumeInventory",
@@ -208,11 +256,19 @@ public sealed class LocalScanCoordinator
         }
 
         // DISM Component Store analysis (strictly gated on SystemDriveRoot)
-        progress?.Report(new ScanProgressUpdate("DISM", 55, "正在检查 Windows 组件存储 (WinSxS) 状态..."));
+        progress?.Report(new ScanProgressUpdate("DISM", 55, "正在检查 Windows 组件存储 (WinSxS) 状态...")
+        {
+            FilesEnumerated = lastFiles,
+            DirectoriesEnumerated = lastDirs,
+            ScannedLogicalBytes = lastBytes,
+            SkippedCount = lastSkipped
+        });
         DismComponentStoreStatus? dismStatus = null;
         if (env.IncludeDism)
         {
+            var dismSw = Stopwatch.StartNew();
             dismStatus = await _dismAnalyzer.AnalyzeAsync(env, cancellationToken).ConfigureAwait(false);
+            dismSw.Stop();
             stageStatuses.Add(new StageStatusInfo(
                 "DISM", "系统组件存储 (DISM)",
                 !dismStatus.SupportedOnTargetDrive ? ScanStageState.NotEnabled
@@ -221,7 +277,8 @@ public sealed class LocalScanCoordinator
                 !dismStatus.SupportedOnTargetDrive ? "非系统盘，跳过 DISM 分析。"
                     : dismStatus.ElevationRequired ? "需要管理员权限执行组件分析。"
                     : dismStatus.Succeeded ? "组件分析已完成（只读）。" : "DISM 未返回有效结果。",
-                CanRetry: dismStatus.SupportedOnTargetDrive && !dismStatus.Succeeded && !dismStatus.ElevationRequired));
+                CanRetry: dismStatus.SupportedOnTargetDrive && !dismStatus.Succeeded && !dismStatus.ElevationRequired,
+                DurationMs: dismSw.ElapsedMilliseconds));
         }
         else
         {
@@ -229,7 +286,15 @@ public sealed class LocalScanCoordinator
         }
 
         // Rule catalog sizing & PathGuard verification
-        progress?.Report(new ScanProgressUpdate("Rules", 60, "正在评估多层缓存、更新残留与版本规则..."));
+        var rulesSw = Stopwatch.StartNew();
+        long lastRuleReportMs = -250;
+        progress?.Report(new ScanProgressUpdate("Rules", 60, "正在评估多层缓存、更新残留与版本规则...")
+        {
+            FilesEnumerated = lastFiles,
+            DirectoriesEnumerated = lastDirs,
+            ScannedLogicalBytes = lastBytes,
+            SkippedCount = lastSkipped
+        });
         var cleanupCandidates = new List<ScanCandidateItem>();
         IReadOnlyList<ResolvedCleanupTarget> resolvedTargets = CleanupRuleCatalog.ResolveApplicableTargets(
             env,
@@ -237,9 +302,35 @@ public sealed class LocalScanCoordinator
             _softwareInventory.RegistryReader);
 
         int inaccessibleProfileDirs = 0;
-        foreach (ResolvedCleanupTarget target in resolvedTargets)
+        int ruleTotal = resolvedTargets.Count;
+        for (int i = 0; i < ruleTotal; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
+            ResolvedCleanupTarget target = resolvedTargets[i];
+            int ruleIdx = i + 1;
+            string ruleName = target.Rule.DisplayName;
+            int pct = 60 + (ruleTotal > 0 ? (int)(ruleIdx * 16.0 / ruleTotal) : 0);
+
+            void ReportRuleHeartbeat(string activePath, bool force = false)
+            {
+                if (progress == null) return;
+                long nowMs = rulesSw.ElapsedMilliseconds;
+                if (!force && nowMs - lastRuleReportMs < 200) return;
+                lastRuleReportMs = nowMs;
+                progress.Report(new ScanProgressUpdate("Rules", pct, $"正在核对应用缓存规则：{ruleName} ({ruleIdx}/{ruleTotal})")
+                {
+                    CurrentPath = activePath,
+                    FilesEnumerated = lastFiles,
+                    DirectoriesEnumerated = lastDirs,
+                    ScannedLogicalBytes = lastBytes,
+                    SkippedCount = lastSkipped,
+                    RuleIndex = ruleIdx,
+                    RuleTotal = ruleTotal,
+                    CurrentRuleName = ruleName
+                });
+            }
+
+            ReportRuleHeartbeat(target.TargetPath, force: i == 0 || i == ruleTotal - 1);
 
             PathGuardResult guardResult = _pathGuard.EvaluateTarget(
                 new PathGuardRequest(target.TargetPath, TargetOrigin.CatalogRule, target.Rule, ExplicitUserConfirmed: false),
@@ -257,21 +348,39 @@ public sealed class LocalScanCoordinator
                 env,
                 dismStatus,
                 cancellationToken,
-                () => inaccessibleProfileDirs++).ConfigureAwait(false);
+                () => inaccessibleProfileDirs++,
+                p => ReportRuleHeartbeat(p)).ConfigureAwait(false);
 
             if (candidate != null)
             {
                 cleanupCandidates.Add(candidate);
             }
         }
+        rulesSw.Stop();
+
+        stageStatuses.Add(new StageStatusInfo(
+            "Rules",
+            "应用缓存与维护规则核对",
+            ScanStageState.Completed,
+            $"已核对 {resolvedTargets.Count} 项缓存与维护规则，命中 {cleanupCandidates.Count} 项。",
+            ProcessedCount: resolvedTargets.Count,
+            SkippedCount: inaccessibleProfileDirs,
+            DurationMs: rulesSw.ElapsedMilliseconds));
 
         if (inaccessibleProfileDirs > 0)
         {
-            warnings.Add($"Skipped {inaccessibleProfileDirs} restricted directories (likely other user profiles requiring Administrator privileges).");
+            warnings.Add($"已跳过 {inaccessibleProfileDirs} 处受限目录（通常为其他用户配置文件，需管理员权限读取）。");
         }
 
         // Duplicate large files, dead files & unknown plugins (reuse single-pass inventory when available!)
-        progress?.Report(new ScanProgressUpdate("Heuristics", 78, "正在分析重复内容、长期未修改文件与未知插件..."));
+        var heurSw = Stopwatch.StartNew();
+        progress?.Report(new ScanProgressUpdate("Heuristics", 78, "正在分析重复内容、长期未修改文件与未知插件...")
+        {
+            FilesEnumerated = lastFiles,
+            DirectoriesEnumerated = lastDirs,
+            ScannedLogicalBytes = lastBytes,
+            SkippedCount = lastSkipped
+        });
         DuplicateAndDeadAnalysisResult dupAndDead = inventoryResult != null
             ? await _duplicateAnalyzer.AnalyzeFromSnapshotsAsync(
                 inventoryResult.EligibleFilesForHeuristics,
@@ -284,6 +393,7 @@ public sealed class LocalScanCoordinator
                 installedApps,
                 utcNowOverride: null,
                 cancellationToken).ConfigureAwait(false);
+        heurSw.Stop();
         warnings.AddRange(dupAndDead.Warnings);
 
         stageStatuses.Add(new StageStatusInfo(
@@ -292,7 +402,8 @@ public sealed class LocalScanCoordinator
                 : dupAndDead.DuplicateGroups.Count == 0 ? ScanStageState.EmptyResult : ScanStageState.Completed,
             !env.IncludeDuplicates ? "当前档位未启用重复检测。"
                 : $"发现 {dupAndDead.DuplicateGroups.Count} 组内容相同的重复文件。",
-            ProcessedCount: dupAndDead.DuplicateGroups.Count));
+            ProcessedCount: dupAndDead.DuplicateGroups.Count,
+            DurationMs: heurSw.ElapsedMilliseconds));
 
         // Surface non-personal duplicate copies (skip first copy per group so user retains at least one copy)
         foreach (DuplicateGroup group in dupAndDead.DuplicateGroups)
@@ -386,7 +497,14 @@ public sealed class LocalScanCoordinator
 
         // Large unrecognized items: merge SpaceSniffer + Built-in inventory WITHOUT 50/300 truncation
         // P0-02: Unclassified large DIRECTORIES are strictly L0_ReadOnly (locate/drill-down only, never direct delete!)
-        progress?.Report(new ScanProgressUpdate("LargeItems", 92, "正在汇总未归类大文件/大目录..."));
+        var summarySw = Stopwatch.StartNew();
+        progress?.Report(new ScanProgressUpdate("LargeItems", 92, "正在整理扫描结果...")
+        {
+            FilesEnumerated = lastFiles,
+            DirectoriesEnumerated = lastDirs,
+            ScannedLogicalBytes = lastBytes,
+            SkippedCount = lastSkipped
+        });
         IReadOnlyList<ScanCandidateItem> largeSuspiciousItems = BuildLargeSuspiciousItems(
             spaceSnifferEntries,
             inventoryResult?.IndexedEntries ?? [],
@@ -460,8 +578,22 @@ public sealed class LocalScanCoordinator
         }
 
         IReadOnlyList<string> protectedSummary = BuildProtectedPathsSummary(env, installedApps);
+        summarySw.Stop();
+        stageStatuses.Add(new StageStatusInfo(
+            "ResultSummary",
+            "结果整理与汇总",
+            ScanStageState.Completed,
+            $"已整理 {explainedCandidates.Length} 项候选与 {mergedLarge.Count} 项大体积条目。",
+            ProcessedCount: explainedCandidates.Length,
+            DurationMs: summarySw.ElapsedMilliseconds));
 
-        progress?.Report(new ScanProgressUpdate("Complete", 100, "扫描完成。"));
+        progress?.Report(new ScanProgressUpdate("Complete", 100, "扫描完成。")
+        {
+            FilesEnumerated = lastFiles,
+            DirectoriesEnumerated = lastDirs,
+            ScannedLogicalBytes = lastBytes,
+            SkippedCount = lastSkipped
+        });
 
         return new ScanReport(
             TimestampUtc: DateTime.UtcNow,
@@ -573,7 +705,8 @@ public sealed class LocalScanCoordinator
         ScanEnvironmentContext env,
         DismComponentStoreStatus? dismStatus,
         CancellationToken cancellationToken,
-        Action onAccessDenied)
+        Action onAccessDenied,
+        Action<string>? onHeartbeat = null)
     {
         CleanupRule rule = target.Rule;
         string normPath = guardResult.NormalizedPath;
@@ -640,7 +773,7 @@ public sealed class LocalScanCoordinator
                 return null;
             }
 
-            (long bytes, bool denied) = ComputeDirectorySizeWithAccessCheck(normPath, null, cancellationToken);
+            (long bytes, bool denied) = ComputeDirectorySizeWithAccessCheck(normPath, null, cancellationToken, onHeartbeat);
             if (denied) onAccessDenied();
 
             return new ScanCandidateItem(
@@ -672,7 +805,7 @@ public sealed class LocalScanCoordinator
                 return null;
             }
 
-            (long bytes, bool denied) = ComputeDirectorySizeWithAccessCheck(normPath, null, cancellationToken);
+            (long bytes, bool denied) = ComputeDirectorySizeWithAccessCheck(normPath, null, cancellationToken, onHeartbeat);
             if (denied) onAccessDenied();
             if (bytes <= 0 && !denied)
             {
@@ -790,7 +923,7 @@ public sealed class LocalScanCoordinator
             return null;
         }
 
-        (long dirBytes, bool accessDenied) = ComputeDirectorySizeWithAccessCheck(normPath, rule.FilePattern, cancellationToken);
+        (long dirBytes, bool accessDenied) = ComputeDirectorySizeWithAccessCheck(normPath, rule.FilePattern, cancellationToken, onHeartbeat);
         if (accessDenied)
         {
             onAccessDenied();
@@ -1063,10 +1196,12 @@ public sealed class LocalScanCoordinator
     private static (long Bytes, bool AccessDenied) ComputeDirectorySizeWithAccessCheck(
         string directoryPath,
         string? filePattern,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Action<string>? onHeartbeat = null)
     {
         long total = 0L;
         bool denied = false;
+        int fileCounter = 0;
         var stack = new Stack<string>();
         stack.Push(ProtectedPathCatalog.CanonicalizePath(directoryPath));
 
@@ -1078,6 +1213,8 @@ public sealed class LocalScanCoordinator
             {
                 continue;
             }
+
+            onHeartbeat?.Invoke(current);
 
             string longDir = ProtectedPathCatalog.ToLongIoPath(current);
             if (DuplicateAndDeadFileAnalyzer.IsReparsePointSafe(longDir))
@@ -1093,6 +1230,11 @@ public sealed class LocalScanCoordinator
 
                 foreach (string file in files)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if ((++fileCounter & 63) == 0)
+                    {
+                        onHeartbeat?.Invoke(current);
+                    }
                     if (DuplicateAndDeadFileAnalyzer.IsReparsePointSafe(file))
                     {
                         continue;
@@ -1114,11 +1256,16 @@ public sealed class LocalScanCoordinator
 
                 foreach (string sub in Directory.EnumerateDirectories(longDir))
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
                     if (!DuplicateAndDeadFileAnalyzer.IsReparsePointSafe(sub))
                     {
                         stack.Push(ProtectedPathCatalog.CanonicalizePath(sub));
                     }
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch (UnauthorizedAccessException)
             {
@@ -1131,6 +1278,11 @@ public sealed class LocalScanCoordinator
         }
 
         return (total, denied);
+    }
+
+    private sealed class InlineProgress<T>(Action<T> onReport) : IProgress<T>
+    {
+        public void Report(T value) => onReport(value);
     }
 
     private static long ComputeBoostInterprocessStaleBytes(string boostDir, DateTime lastBootUtc)

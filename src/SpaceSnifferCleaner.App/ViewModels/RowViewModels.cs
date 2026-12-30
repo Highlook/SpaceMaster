@@ -54,6 +54,35 @@ public sealed class RelayCommand : ICommand
     public void RaiseCanExecuteChanged() => CanExecuteChanged?.Invoke(this, EventArgs.Empty);
 }
 
+public sealed record RecentScannedDirItem(string DisplayPath, string FullPath, bool IsLatest = false);
+
+public sealed class ScanStageProgressItem : ObservableObject
+{
+    private string _visualState = "Wait";
+    private string _durationDisplay = "—";
+
+    public ScanStageProgressItem(string stageTitle, string initialState = "Wait", string initialDuration = "—")
+    {
+        StageTitle = stageTitle;
+        _visualState = initialState;
+        _durationDisplay = initialDuration;
+    }
+
+    public string StageTitle { get; }
+
+    public string VisualState
+    {
+        get => _visualState;
+        set => SetProperty(ref _visualState, value);
+    }
+
+    public string DurationDisplay
+    {
+        get => _durationDisplay;
+        set => SetProperty(ref _durationDisplay, value);
+    }
+}
+
 public sealed class DriveOption : ObservableObject
 {
     private bool _isSelected;

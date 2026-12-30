@@ -4,6 +4,7 @@ using System.IO;
 using System.Reflection;
 using System.Text;
 using System.Windows;
+using System.Windows.Threading;
 using SpaceSnifferCleaner.App.Themes;
 using SpaceSnifferCleaner.Core.Analyzers;
 using SpaceSnifferCleaner.Core.Execution;
@@ -138,6 +139,33 @@ public sealed class MainViewModel : ObservableObject
     private HomeScanTier _selectedHomeScanTier = HomeScanTier.Quick;
     private bool _syncingNavigation;
     private bool _themeSubscribed;
+
+    // Live in-memory scan telemetry (NEVER persisted to ScanReport or exported logs)
+    private const int TelemetryWindowSize = 20;
+    private readonly double[] _throughputRates = new double[TelemetryWindowSize];
+    private DispatcherTimer? _telemetryTimer;
+    private Stopwatch? _scanElapsedSw;
+    private Stopwatch? _lastHeartbeatSw;
+    private Stopwatch? _stageElapsedSw;
+    private Stopwatch? _cancelLatencySw;
+    private int _lastTelemetryFiles;
+    private int _lastSampleFiles;
+    private double _lastSampleElapsedSec;
+    private int _activeScanStageIdx;
+    private ScanProfileKind _activeScanProfileKind = ScanProfileKind.Quick;
+    private string _activeScanDriveLetter = string.Empty;
+    private string _scanStageLabel = "准备中…";
+    private string _scanFilesText = "0";
+    private string _scanDirsText = "0";
+    private string _scanBytesText = "0 B";
+    private string _scanSkippedText = "0";
+    private string _scanElapsedText = "00:00";
+    private string _scanCurrentPathDisplay = string.Empty;
+    private string _scanCurrentPathFull = string.Empty;
+    private string _scanThroughputRateText = "0 文件/秒";
+    private bool _isScanStalled;
+    private string _scanStallText = string.Empty;
+    private string _backgroundScanStripText = "正在扫描…";
     private readonly ReadOnlySelfCheckService _selfCheckService = new();
     private CancellationTokenSource? _selfCheckCts;
     private SelfCheckProfile _selectedSelfCheckProfile = SelfCheckProfile.Basic;
@@ -418,6 +446,83 @@ public sealed class MainViewModel : ObservableObject
     public ObservableCollection<string> SelfCheckSessionHistory { get; } = [];
     public ObservableCollection<SelfCheckTestResult> SelfCheckResults { get; } = [];
     public ObservableCollection<ManualCheckItemViewModel> ManualChecklist { get; } = [];
+    public ObservableCollection<RecentScannedDirItem> RecentScannedDirs { get; } = [];
+    public ObservableCollection<ScanStageProgressItem> LiveScanStages { get; } = [];
+    public IReadOnlyList<double> ThroughputRates => _throughputRates;
+    public event EventHandler? TelemetryChartUpdated;
+    public double? LastCancelDurationMs { get; private set; }
+
+    public string ScanStageLabel
+    {
+        get => _scanStageLabel;
+        private set => SetProperty(ref _scanStageLabel, value);
+    }
+
+    public string ScanFilesText
+    {
+        get => _scanFilesText;
+        private set => SetProperty(ref _scanFilesText, value);
+    }
+
+    public string ScanDirsText
+    {
+        get => _scanDirsText;
+        private set => SetProperty(ref _scanDirsText, value);
+    }
+
+    public string ScanBytesText
+    {
+        get => _scanBytesText;
+        private set => SetProperty(ref _scanBytesText, value);
+    }
+
+    public string ScanSkippedText
+    {
+        get => _scanSkippedText;
+        private set => SetProperty(ref _scanSkippedText, value);
+    }
+
+    public string ScanElapsedText
+    {
+        get => _scanElapsedText;
+        private set => SetProperty(ref _scanElapsedText, value);
+    }
+
+    public string ScanCurrentPathDisplay
+    {
+        get => _scanCurrentPathDisplay;
+        private set => SetProperty(ref _scanCurrentPathDisplay, value);
+    }
+
+    public string ScanCurrentPathFull
+    {
+        get => _scanCurrentPathFull;
+        private set => SetProperty(ref _scanCurrentPathFull, value);
+    }
+
+    public string ScanThroughputRateText
+    {
+        get => _scanThroughputRateText;
+        private set => SetProperty(ref _scanThroughputRateText, value);
+    }
+
+    public bool IsScanStalled
+    {
+        get => _isScanStalled;
+        private set => SetProperty(ref _isScanStalled, value);
+    }
+
+    public string ScanStallText
+    {
+        get => _scanStallText;
+        private set => SetProperty(ref _scanStallText, value);
+    }
+
+    public string BackgroundScanStripText
+    {
+        get => _backgroundScanStripText;
+        private set => SetProperty(ref _backgroundScanStripText, value);
+    }
     public IReadOnlyList<SelfCheckProfile> SelfCheckProfileOptions { get; } = [SelfCheckProfile.Basic, SelfCheckProfile.StandardReadOnly, SelfCheckProfile.DeepPerformance];
     public SelfCheckRunReport? LastSelfCheckReport => _lastSelfCheckReport;
     public string? LastAcceptanceZipPath => _lastAcceptanceZipPath;
@@ -1466,6 +1571,10 @@ public sealed class MainViewModel : ObservableObject
         string targetDriveRoot = SelectedDrive.DriveRoot;
         string? filter = string.IsNullOrWhiteSpace(SpaceSnifferFilter) ? null : SpaceSnifferFilter.Trim();
         StatusMessage = $"正在准备 {targetDriveRoot} ({profile.DisplayName})...";
+        _cancelLatencySw = null;
+        LastCancelDurationMs = null;
+        ResetLiveScanTelemetry(profileKind, targetDriveRoot);
+        StartTelemetryTimerIfDispatcherAvailable();
 
         try
         {
@@ -1493,6 +1602,7 @@ public sealed class MainViewModel : ObservableObject
                 IsProgressIndeterminate = false;
                 ProgressPercent = u.Percent;
                 StatusMessage = MapFriendlyStageStatus(u.Stage, u.Message);
+                ApplyScanTelemetryUpdate(u);
             });
 
             ScanReport report = await Task.Run(() => _scanCoordinator.ScanAsync(env, progress, ct), ct);
@@ -1534,12 +1644,14 @@ public sealed class MainViewModel : ObservableObject
         }
         catch (OperationCanceledException)
         {
+            ClearLiveScanPathsInMemory();
             InvalidateCurrentReportAndSelection("扫描已取消，目标盘已解锁，可重新选择盘符。");
             IsProgressIndeterminate = false;
             ProgressPercent = 0;
         }
         catch (Exception ex)
         {
+            ClearLiveScanPathsInMemory();
             InvalidateCurrentReportAndSelection($"扫描失败，旧结果已清除：{ex.Message}");
             IsProgressIndeterminate = false;
             ProgressPercent = 0;
@@ -1547,6 +1659,14 @@ public sealed class MainViewModel : ObservableObject
         }
         finally
         {
+            StopTelemetryTimer();
+            ClearLiveScanPathsInMemory();
+            if (_cancelLatencySw != null)
+            {
+                _cancelLatencySw.Stop();
+                LastCancelDurationMs = _cancelLatencySw.Elapsed.TotalMilliseconds;
+                _cancelLatencySw = null;
+            }
             IsBusy = false;
             IsProgressIndeterminate = false;
             RaiseCommandStates();
@@ -2802,6 +2922,8 @@ public sealed class MainViewModel : ObservableObject
     public void CancelCurrentOperation()
     {
         if (!IsBusy) return;
+        _cancelLatencySw = Stopwatch.StartNew();
+        StopTelemetryTimer();
         Interlocked.Increment(ref _activeScanRequestSeq);
         Interlocked.Increment(ref _activePlanRequestSeq);
         StatusMessage = "正在取消当前操作...";
@@ -3370,8 +3492,277 @@ public sealed class MainViewModel : ObservableObject
 
     public void CancelActiveOperationsForClose()
     {
+        StopTelemetryTimer();
+        ClearLiveScanPathsInMemory();
         RequestCancelSelfCheck();
         try { _operationCts?.Cancel(); } catch (ObjectDisposedException) { }
+    }
+
+    private void ResetLiveScanTelemetry(ScanProfileKind profileKind, string targetDriveRoot)
+    {
+        StopTelemetryTimer();
+        _activeScanProfileKind = profileKind;
+        _activeScanDriveLetter = string.IsNullOrWhiteSpace(targetDriveRoot) ? "-" : targetDriveRoot[..1].ToUpperInvariant();
+        Array.Clear(_throughputRates, 0, _throughputRates.Length);
+        _lastTelemetryFiles = 0;
+        _lastSampleFiles = 0;
+        _lastSampleElapsedSec = 0;
+        _activeScanStageIdx = 0;
+        _scanElapsedSw = Stopwatch.StartNew();
+        _lastHeartbeatSw = Stopwatch.StartNew();
+        _stageElapsedSw = Stopwatch.StartNew();
+
+        ScanStageLabel = "读取软件与保护目录";
+        ScanFilesText = "0";
+        ScanDirsText = "0";
+        ScanBytesText = "0 B";
+        ScanSkippedText = "0";
+        ScanElapsedText = "00:00";
+        ScanCurrentPathFull = targetDriveRoot;
+        ScanCurrentPathDisplay = MiddleEllipsis(targetDriveRoot, 68);
+        ScanThroughputRateText = "0 文件/秒";
+        IsScanStalled = false;
+        ScanStallText = string.Empty;
+
+        RecentScannedDirs.Clear();
+        if (!string.IsNullOrWhiteSpace(targetDriveRoot))
+        {
+            RecentScannedDirs.Add(new RecentScannedDirItem(MiddleEllipsis(targetDriveRoot, 72), targetDriveRoot, IsLatest: true));
+        }
+
+        LiveScanStages.Clear();
+        LiveScanStages.Add(new ScanStageProgressItem("1. 软件与保护目录", "Active", "进行中"));
+        LiveScanStages.Add(new ScanStageProgressItem(
+            "2. 全盘目录索引",
+            profileKind == ScanProfileKind.Quick ? "Done" : "Wait",
+            profileKind == ScanProfileKind.Quick ? "已跳过(快扫)" : "—"));
+        LiveScanStages.Add(new ScanStageProgressItem("3. 应用缓存规则", "Wait", "—"));
+        LiveScanStages.Add(new ScanStageProgressItem("4. 整理结果", "Wait", "—"));
+
+        UpdateBackgroundScanStripText();
+        TelemetryChartUpdated?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void ClearLiveScanPathsInMemory()
+    {
+        ScanCurrentPathFull = string.Empty;
+        ScanCurrentPathDisplay = string.Empty;
+        RecentScannedDirs.Clear();
+        IsScanStalled = false;
+        ScanStallText = string.Empty;
+    }
+
+    private void StartTelemetryTimerIfDispatcherAvailable()
+    {
+        if (SynchronizationContext.Current is not DispatcherSynchronizationContext)
+        {
+            return;
+        }
+
+        _telemetryTimer = new DispatcherTimer(DispatcherPriority.Background)
+        {
+            Interval = TimeSpan.FromMilliseconds(500)
+        };
+        _telemetryTimer.Tick += (_, _) => OnTelemetryTick();
+        _telemetryTimer.Start();
+    }
+
+    private void StopTelemetryTimer()
+    {
+        if (_telemetryTimer != null)
+        {
+            _telemetryTimer.Stop();
+            _telemetryTimer = null;
+        }
+    }
+
+    private void OnTelemetryTick()
+    {
+        if (!IsBusy || _scanElapsedSw == null || _lastHeartbeatSw == null)
+        {
+            return;
+        }
+
+        double elapsedSec = _scanElapsedSw.Elapsed.TotalSeconds;
+        ScanElapsedText = FormatMmSs(_scanElapsedSw.Elapsed);
+
+        if (_stageElapsedSw != null && _activeScanStageIdx >= 0 && _activeScanStageIdx < LiveScanStages.Count)
+        {
+            if (_activeScanStageIdx != 1 || _activeScanProfileKind != ScanProfileKind.Quick)
+            {
+                LiveScanStages[_activeScanStageIdx].DurationDisplay = FormatMmSs(_stageElapsedSw.Elapsed);
+            }
+        }
+
+        double dt = elapsedSec - _lastSampleElapsedSec;
+        if (dt >= 0.4)
+        {
+            double rate = Math.Max(0, (_lastTelemetryFiles - _lastSampleFiles) / dt);
+            _lastSampleFiles = _lastTelemetryFiles;
+            _lastSampleElapsedSec = elapsedSec;
+            ShiftThroughputSample(rate);
+            if (!IsScanStalled)
+            {
+                ScanThroughputRateText = $"{rate:N0} 文件/秒";
+            }
+        }
+
+        double sinceHeartbeat = _lastHeartbeatSw.Elapsed.TotalSeconds;
+        if (sinceHeartbeat >= 5.0)
+        {
+            IsScanStalled = true;
+            ScanStallText = $"等待磁盘响应（已停留 {(int)sinceHeartbeat} 秒）";
+            ScanThroughputRateText = "等待磁盘响应";
+        }
+        else if (IsScanStalled)
+        {
+            IsScanStalled = false;
+        }
+
+        UpdateBackgroundScanStripText();
+        TelemetryChartUpdated?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void ApplyScanTelemetryUpdate(ScanProgressUpdate u)
+    {
+        _lastHeartbeatSw?.Restart();
+        IsScanStalled = false;
+        ScanStallText = string.Empty;
+
+        if (_scanElapsedSw != null)
+        {
+            ScanElapsedText = FormatMmSs(_scanElapsedSw.Elapsed);
+        }
+
+        if (u.FilesEnumerated > 0 || u.FilesEnumerated > _lastTelemetryFiles)
+        {
+            _lastTelemetryFiles = u.FilesEnumerated;
+            ScanFilesText = u.FilesEnumerated.ToString("N0");
+        }
+        if (u.DirectoriesEnumerated > 0)
+        {
+            ScanDirsText = u.DirectoriesEnumerated.ToString("N0");
+        }
+        if (u.ScannedLogicalBytes > 0)
+        {
+            ScanBytesText = AuditReportWriter.FormatBytes(u.ScannedLogicalBytes);
+        }
+        if (u.SkippedCount > 0)
+        {
+            ScanSkippedText = u.SkippedCount.ToString("N0");
+        }
+
+        if (!string.IsNullOrWhiteSpace(u.CurrentPath))
+        {
+            ScanCurrentPathFull = u.CurrentPath;
+            ScanCurrentPathDisplay = MiddleEllipsis(u.CurrentPath, 68);
+            if (RecentScannedDirs.Count == 0 ||
+                !string.Equals(RecentScannedDirs[0].FullPath, u.CurrentPath, StringComparison.OrdinalIgnoreCase))
+            {
+                if (RecentScannedDirs.Count > 0)
+                {
+                    RecentScannedDirs[0] = RecentScannedDirs[0] with { IsLatest = false };
+                }
+                RecentScannedDirs.Insert(0, new RecentScannedDirItem(MiddleEllipsis(u.CurrentPath, 72), u.CurrentPath, IsLatest: true));
+                while (RecentScannedDirs.Count > 4)
+                {
+                    RecentScannedDirs.RemoveAt(RecentScannedDirs.Count - 1);
+                }
+            }
+        }
+
+        ScanStageLabel = u.Stage switch
+        {
+            "Inventory" or "ExternalTools" => "读取软件与保护目录",
+            "VolumeIndex" => "扫描目录索引",
+            "SpaceSniffer" => "运行外部空间导出",
+            "DISM" => "检查系统组件存储",
+            "Rules" when u.RuleTotal > 0 && !string.IsNullOrWhiteSpace(u.CurrentRuleName)
+                => $"核对应用缓存 · {u.CurrentRuleName} ({u.RuleIndex}/{u.RuleTotal})",
+            "Rules" => "核对应用缓存规则",
+            "Heuristics" => "分析重复与旧文件",
+            "LargeItems" or "Complete" => "整理结果",
+            _ => u.Message
+        };
+
+        int nextStageIdx = u.Stage switch
+        {
+            "Inventory" or "ExternalTools" => 0,
+            "VolumeIndex" or "SpaceSniffer" or "DISM" => 1,
+            "Rules" => 2,
+            "Heuristics" or "LargeItems" or "Complete" => 3,
+            _ => _activeScanStageIdx
+        };
+
+        if (nextStageIdx > _activeScanStageIdx && LiveScanStages.Count == 4)
+        {
+            if (_stageElapsedSw != null && _activeScanStageIdx >= 0 && _activeScanStageIdx < 4)
+            {
+                if (_activeScanStageIdx != 1 || _activeScanProfileKind != ScanProfileKind.Quick)
+                {
+                    LiveScanStages[_activeScanStageIdx].DurationDisplay = FormatMmSs(_stageElapsedSw.Elapsed);
+                }
+            }
+            for (int i = _activeScanStageIdx; i < nextStageIdx && i < 4; i++)
+            {
+                LiveScanStages[i].VisualState = "Done";
+                if (i == 1 && _activeScanProfileKind == ScanProfileKind.Quick)
+                {
+                    LiveScanStages[i].DurationDisplay = "已跳过(快扫)";
+                }
+                else if (LiveScanStages[i].DurationDisplay is "—" or "进行中")
+                {
+                    LiveScanStages[i].DurationDisplay = "00:00";
+                }
+            }
+            _activeScanStageIdx = nextStageIdx;
+            if (nextStageIdx < 4)
+            {
+                LiveScanStages[nextStageIdx].VisualState = "Active";
+                LiveScanStages[nextStageIdx].DurationDisplay = "进行中";
+            }
+            _stageElapsedSw?.Restart();
+        }
+
+        UpdateBackgroundScanStripText();
+        TelemetryChartUpdated?.Invoke(this, EventArgs.Empty);
+    }
+
+    private void ShiftThroughputSample(double rate)
+    {
+        for (int i = 0; i < _throughputRates.Length - 1; i++)
+        {
+            _throughputRates[i] = _throughputRates[i + 1];
+        }
+        _throughputRates[^1] = rate;
+    }
+
+    private void UpdateBackgroundScanStripText()
+    {
+        string modeLabel = _activeScanProfileKind switch
+        {
+            ScanProfileKind.Deep => "深度",
+            ScanProfileKind.Exhaustive => "穷举",
+            _ => "快速"
+        };
+        string stallSuffix = IsScanStalled && _lastHeartbeatSw != null
+            ? $" · 等待磁盘响应 ({(int)_lastHeartbeatSw.Elapsed.TotalSeconds}s)"
+            : string.Empty;
+        BackgroundScanStripText = $"正在{modeLabel}扫描 {_activeScanDriveLetter}: · {ScanFilesText} 文件 · {ScanElapsedText}{stallSuffix}";
+    }
+
+    public static string MiddleEllipsis(string? path, int maxLen = 68)
+    {
+        if (string.IsNullOrEmpty(path) || path.Length <= maxLen) return path ?? string.Empty;
+        int keep = Math.Max(8, (maxLen - 1) / 2);
+        int tail = Math.Max(8, maxLen - 1 - keep);
+        return string.Concat(path.AsSpan(0, keep), "…", path.AsSpan(path.Length - tail));
+    }
+
+    private static string FormatMmSs(TimeSpan ts)
+    {
+        int totalSec = Math.Max(0, (int)ts.TotalSeconds);
+        return $"{totalSec / 60:00}:{totalSec % 60:00}";
     }
 
     private void RequestCancelSelfCheck()
