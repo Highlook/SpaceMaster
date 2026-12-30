@@ -62,7 +62,11 @@ public partial class BatchSplitDialog : Window
         BatchSplitIrrevLabel.Text = $"确认执行 {_maintenanceNames}（{AuditReportWriter.FormatBytes(_maintenanceEstimate)}，不可恢复）";
         BatchSplitIrrevCheck.IsChecked = preAckIrreversible;
 
-        Loaded += (_, _) => SplitCancelButton.Focus();
+        Loaded += (_, _) =>
+        {
+            MaxHeight = Math.Max(380, SystemParameters.WorkArea.Height - 48);
+            SplitCancelButton.Focus();
+        };
         _isInitializing = false;
         UpdateVisualState();
     }

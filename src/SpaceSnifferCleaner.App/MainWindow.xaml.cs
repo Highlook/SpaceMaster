@@ -18,10 +18,36 @@ public partial class MainWindow : Window
             typeof(MainWindow),
             new PropertyMetadata(false));
 
+    public static readonly DependencyProperty IsNarrowLayoutProperty =
+        DependencyProperty.Register(
+            nameof(IsNarrowLayout),
+            typeof(bool),
+            typeof(MainWindow),
+            new PropertyMetadata(false));
+
+    public static readonly DependencyProperty IsWideLayoutProperty =
+        DependencyProperty.Register(
+            nameof(IsWideLayout),
+            typeof(bool),
+            typeof(MainWindow),
+            new PropertyMetadata(false));
+
     public bool IsCompactRail
     {
         get => (bool)GetValue(IsCompactRailProperty);
         set => SetValue(IsCompactRailProperty, value);
+    }
+
+    public bool IsNarrowLayout
+    {
+        get => (bool)GetValue(IsNarrowLayoutProperty);
+        set => SetValue(IsNarrowLayoutProperty, value);
+    }
+
+    public bool IsWideLayout
+    {
+        get => (bool)GetValue(IsWideLayoutProperty);
+        set => SetValue(IsWideLayoutProperty, value);
     }
 
     public MainWindow()
@@ -65,7 +91,8 @@ public partial class MainWindow : Window
         viewModel.TelemetryChartUpdated += OnTelemetryUpdated;
         ThemeManager.ThemeChanged += OnTelemetryUpdated;
 
-        SizeChanged += (_, e) => IsCompactRail = e.NewSize.Width < 1120;
+        SizeChanged += (_, e) => UpdateResponsiveLayout(e.NewSize.Width);
+        Loaded += (_, _) => UpdateResponsiveLayout(ActualWidth > 0 ? ActualWidth : Width);
         PreviewKeyDown += (_, e) =>
         {
             if (e.Key == Key.Escape && viewModel.IsBusy && viewModel.CancelAndUnlockDriveCommand.CanExecute(null))
@@ -94,6 +121,93 @@ public partial class MainWindow : Window
                     }
                 }));
         };
+    }
+
+    private void UpdateResponsiveLayout(double width)
+    {
+        if (double.IsNaN(width) || width <= 0)
+        {
+            return;
+        }
+
+        bool compact = width < 1120;
+        bool narrow = width < 1000;
+        bool wide = width >= 1600;
+
+        IsCompactRail = compact;
+        IsNarrowLayout = narrow;
+        IsWideLayout = wide;
+
+        if (CleanupInspectorColumn != null && CleanupInspectorRow != null && CleanupInspectorBorder != null)
+        {
+            if (compact)
+            {
+                CleanupInspectorColumn.Width = new GridLength(0);
+                CleanupInspectorRow.Height = GridLength.Auto;
+                Grid.SetColumn(CleanupInspectorBorder, 0);
+                Grid.SetRow(CleanupInspectorBorder, 1);
+                CleanupInspectorBorder.MaxHeight = 168;
+                CleanupInspectorBorder.BorderThickness = new Thickness(0, 1, 0, 0);
+            }
+            else
+            {
+                CleanupInspectorColumn.Width = new GridLength(wide ? 360 : 304);
+                CleanupInspectorRow.Height = new GridLength(0);
+                Grid.SetColumn(CleanupInspectorBorder, 1);
+                Grid.SetRow(CleanupInspectorBorder, 0);
+                CleanupInspectorBorder.MaxHeight = double.PositiveInfinity;
+                CleanupInspectorBorder.BorderThickness = new Thickness(1, 0, 0, 0);
+            }
+        }
+
+        if (ScanKpiGrid != null && ScanRightGapColumn != null && ScanRightStageColumn != null &&
+            ScanStackedStageRow != null && ScanStagesCard != null && SparklineBorder != null)
+        {
+            if (narrow)
+            {
+                ScanKpiGrid.Columns = 3;
+                ScanRightGapColumn.Width = new GridLength(0);
+                ScanRightStageColumn.Width = new GridLength(0);
+                ScanStackedStageRow.Height = GridLength.Auto;
+                Grid.SetColumn(ScanStagesCard, 0);
+                Grid.SetRow(ScanStagesCard, 1);
+                ScanStagesCard.Margin = new Thickness(0, 12, 0, 0);
+                SparklineBorder.Height = 90;
+            }
+            else
+            {
+                ScanKpiGrid.Columns = 5;
+                ScanRightGapColumn.Width = new GridLength(12);
+                ScanRightStageColumn.Width = new GridLength(1, GridUnitType.Star);
+                ScanStackedStageRow.Height = new GridLength(0);
+                Grid.SetColumn(ScanStagesCard, 2);
+                Grid.SetRow(ScanStagesCard, 0);
+                ScanStagesCard.Margin = new Thickness(0);
+                SparklineBorder.Height = 116;
+            }
+        }
+
+        if (SettingsCardsGrid != null && SettingsSwitchesCard != null && SettingsThresholdsCard != null)
+        {
+            if (narrow)
+            {
+                SettingsCardsGrid.Columns = 1;
+                SettingsSwitchesCard.Margin = new Thickness(0, 0, 0, 12);
+                SettingsThresholdsCard.Margin = new Thickness(0);
+            }
+            else
+            {
+                SettingsCardsGrid.Columns = 2;
+                SettingsSwitchesCard.Margin = new Thickness(0, 0, 6, 0);
+                SettingsThresholdsCard.Margin = new Thickness(6, 0, 0, 0);
+            }
+        }
+
+        if (HomeContentStack != null) HomeContentStack.MaxWidth = wide ? 1240 : 960;
+        if (ScanContentStack != null) ScanContentStack.MaxWidth = wide ? 1240 : 960;
+        if (SettingsContentStack != null) SettingsContentStack.MaxWidth = wide ? 1160 : 920;
+        if (DiagnosticsContentStack != null) DiagnosticsContentStack.MaxWidth = wide ? 1160 : 920;
+        if (ProtectedPathsCard != null) ProtectedPathsCard.MaxWidth = wide ? 1160 : 920;
     }
 
     private void ThroughputSparklineCanvas_SizeChanged(object sender, SizeChangedEventArgs e)

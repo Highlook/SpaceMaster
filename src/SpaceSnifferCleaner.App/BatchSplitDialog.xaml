@@ -11,11 +11,13 @@
         FontFamily="Microsoft YaHei UI, Segoe UI"
         Background="{DynamicResource Brush.CardBg}"
         Foreground="{DynamicResource Brush.TextPrimary}"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True"
         Typography.NumeralAlignment="Tabular">
     <Grid>
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
-            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
@@ -38,7 +40,8 @@
         </Border>
 
         <!-- Body: Two Radio Option Cards + Box-Only Irreversible Acknowledgement -->
-        <StackPanel Grid.Row="1" Margin="18,16">
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto">
+        <StackPanel Margin="18,16">
             <Border x:Name="OrdinaryCardBorder"
                     CornerRadius="6"
                     BorderThickness="1"
@@ -157,6 +160,7 @@
                 </DockPanel>
             </Border>
         </StackPanel>
+        </ScrollViewer>
 
         <!-- Footer -->
         <Border Grid.Row="2"

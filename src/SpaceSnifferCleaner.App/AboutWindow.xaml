@@ -9,7 +9,9 @@
         ShowInTaskbar="False"
         FontFamily="Microsoft YaHei UI, Segoe UI"
         Background="{DynamicResource Brush.CardBg}"
-        Foreground="{DynamicResource Brush.TextPrimary}">
+        Foreground="{DynamicResource Brush.TextPrimary}"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True">
     <Grid Margin="22">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />

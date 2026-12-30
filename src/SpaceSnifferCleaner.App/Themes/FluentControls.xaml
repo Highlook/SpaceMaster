@@ -455,6 +455,23 @@
         <Setter Property="Foreground" Value="{DynamicResource Brush.TextPrimary}" />
         <Setter Property="VerticalContentAlignment" Value="Center" />
         <Setter Property="FocusVisualStyle" Value="{StaticResource FluentFocusVisual}" />
+        <Style.Triggers>
+            <Trigger Property="IsEnabled" Value="False">
+                <Setter Property="Foreground" Value="{DynamicResource Brush.DisabledText}" />
+            </Trigger>
+        </Style.Triggers>
+    </Style>
+
+    <!-- Fluent RadioButton -->
+    <Style TargetType="RadioButton">
+        <Setter Property="Foreground" Value="{DynamicResource Brush.TextPrimary}" />
+        <Setter Property="VerticalContentAlignment" Value="Center" />
+        <Setter Property="FocusVisualStyle" Value="{StaticResource FluentFocusVisual}" />
+        <Style.Triggers>
+            <Trigger Property="IsEnabled" Value="False">
+                <Setter Property="Foreground" Value="{DynamicResource Brush.DisabledText}" />
+            </Trigger>
+        </Style.Triggers>
     </Style>
 
     <!-- Fluent ComboBoxItem & ComboBox (properly themed in Dark mode) -->

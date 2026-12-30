@@ -77,7 +77,12 @@ public partial class ConfirmationDialog : Window
             : $"{_model.TargetDriveRoot} ({_model.VolumeLabel})";
         TargetDriveText.ToolTip = TargetDriveText.Text;
         System.Windows.Automation.AutomationProperties.SetName(TargetDriveText, $"目标盘符 {TargetDriveText.Text}");
-        Loaded += (_, _) => CancelButton.Focus();
+        Loaded += (_, _) =>
+        {
+            MaxHeight = Math.Max(420, SystemParameters.WorkArea.Height - 40);
+            MaxWidth = Math.Max(540, SystemParameters.WorkArea.Width - 40);
+            CancelButton.Focus();
+        };
 
         ScanMetaText.Text = _model.ScanTimestampUtc.HasValue
             ? $"扫描时间：{_model.ScanTimestampUtc.Value.ToLocalTime():yyyy-MM-dd HH:mm:ss} · 已选 {_model.SelectedCount} 项"

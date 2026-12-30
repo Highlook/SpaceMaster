@@ -11,6 +11,8 @@
         FontFamily="Microsoft YaHei UI, Segoe UI"
         Background="{DynamicResource Brush.MicaBg}"
         Foreground="{DynamicResource Brush.TextPrimary}"
+        UseLayoutRounding="True"
+        SnapsToDevicePixels="True"
         Typography.NumeralAlignment="Tabular">
 
     <Border BorderThickness="0">
@@ -109,7 +111,18 @@
                            VerticalAlignment="Center"
                            HorizontalAlignment="Right"
                            Margin="0,0,16,0"
-                           TextTrimming="CharacterEllipsis" />
+                           TextTrimming="CharacterEllipsis">
+                    <TextBlock.Style>
+                        <Style TargetType="TextBlock">
+                            <Setter Property="Visibility" Value="Visible" />
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding IsNarrowLayout, ElementName=RootWindow}" Value="True">
+                                    <Setter Property="Visibility" Value="Collapsed" />
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </TextBlock.Style>
+                </TextBlock>
             </Grid>
 
             <!-- Band 2: Single-Axis Shell (Left NavigationView Rail + Right Inset Content Layer) -->
@@ -119,7 +132,7 @@
                     <ColumnDefinition Width="*" />
                 </Grid.ColumnDefinitions>
 
-                <!-- Left NavigationView Rail (196px; auto-compacts to 54px below 1120px) -->
+                <!-- Left NavigationView Rail (196px; auto-compacts to 54px below 1120px; expands to 224px at >=1600px) -->
                 <Border Grid.Column="0" Background="{DynamicResource Brush.MicaBg}" Padding="8,6,8,10">
                     <Border.Style>
                         <Style TargetType="Border">
@@ -127,6 +140,9 @@
                             <Style.Triggers>
                                 <DataTrigger Binding="{Binding IsCompactRail, ElementName=RootWindow}" Value="True">
                                     <Setter Property="Width" Value="54" />
+                                </DataTrigger>
+                                <DataTrigger Binding="{Binding IsWideLayout, ElementName=RootWindow}" Value="True">
+                                    <Setter Property="Width" Value="224" />
                                 </DataTrigger>
                             </Style.Triggers>
                         </Style>
@@ -524,8 +540,10 @@
                                 Padding="18,6">
                             <DockPanel>
                                 <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                                    <Button Content="导出报告" Command="{Binding ExportClientReportCommand}" Padding="10,2" MinHeight="26" FontSize="12" Margin="0,0,6,0" />
-                                    <Button Content="只读自检" Command="{Binding OpenSelfCheckTabCommand}" Padding="10,2" MinHeight="26" FontSize="12" />
+                                    <Button Content="导出报告" Command="{Binding ExportClientReportCommand}" Padding="10,2" MinHeight="26" FontSize="12" Margin="0,0,6,0"
+                                            AutomationProperties.AutomationId="ReadOnlyStripExportButton" AutomationProperties.Name="导出只读诊断报告" />
+                                    <Button Content="只读自检" Command="{Binding OpenSelfCheckTabCommand}" Padding="10,2" MinHeight="26" FontSize="12"
+                                            AutomationProperties.AutomationId="ReadOnlyStripSelfCheckButton" AutomationProperties.Name="打开只读自检" />
                                 </StackPanel>
                                 <TextBlock VerticalAlignment="Center" FontSize="12.5" Foreground="{DynamicResource Brush.WarnText}" TextTrimming="CharacterEllipsis">
                                     <Run FontWeight="SemiBold" Text="只读诊断版" /><Run Text=" · 仅诊断与导出（已禁用所有删除与系统维护）" />
@@ -570,7 +588,7 @@
                                 <!-- 1A: Unified Single Drive Picker Home -->
                                 <ScrollViewer Visibility="{Binding ShowHomeViewOnScanTab, Converter={StaticResource BoolToVis}}"
                                               VerticalScrollBarVisibility="Auto">
-                                    <StackPanel MaxWidth="960" Margin="22,18,22,22" HorizontalAlignment="Stretch">
+                                    <StackPanel x:Name="HomeContentStack" MaxWidth="960" Margin="22,18,22,22" HorizontalAlignment="Stretch">
                                         <DockPanel Margin="0,0,0,16">
                                             <Button DockPanel.Dock="Right"
                                                     Content="刷新磁盘"
@@ -803,7 +821,7 @@
                                         Visibility="{Binding ShowScanningTelemetryView, Converter={StaticResource BoolToVis}}"
                                         Background="{DynamicResource Brush.LayerBg}">
                                     <ScrollViewer VerticalScrollBarVisibility="Auto">
-                                        <StackPanel MaxWidth="960" Margin="22,18,22,22" HorizontalAlignment="Stretch">
+                                        <StackPanel x:Name="ScanContentStack" MaxWidth="960" Margin="22,18,22,22" HorizontalAlignment="Stretch">
                                             <!-- Telemetry Header Card -->
                                             <Border Background="{DynamicResource Brush.CardBg}"
                                                     BorderBrush="{DynamicResource Brush.StrokeCard}"
@@ -903,32 +921,32 @@
                                                     </Border>
 
                                                     <!-- 5 KPI Grid -->
-                                                    <UniformGrid Columns="5">
-                                                        <Border Background="{DynamicResource Brush.ElevatedBg}" BorderBrush="{DynamicResource Brush.StrokeDivider}" BorderThickness="1" CornerRadius="4" Padding="10,8" Margin="0,0,6,0">
+                                                    <UniformGrid x:Name="ScanKpiGrid" Columns="5">
+                                                        <Border Background="{DynamicResource Brush.ElevatedBg}" BorderBrush="{DynamicResource Brush.StrokeDivider}" BorderThickness="1" CornerRadius="4" Padding="10,8" Margin="0,0,6,6">
                                                             <StackPanel>
                                                                 <TextBlock Text="已扫文件" FontSize="11.5" Foreground="{DynamicResource Brush.TextSecondary}" />
                                                                 <TextBlock Text="{Binding ScanFilesText}" FontSize="16" FontWeight="SemiBold" Foreground="{DynamicResource Brush.TextPrimary}" Margin="0,2,0,0" />
                                                             </StackPanel>
                                                         </Border>
-                                                        <Border Background="{DynamicResource Brush.ElevatedBg}" BorderBrush="{DynamicResource Brush.StrokeDivider}" BorderThickness="1" CornerRadius="4" Padding="10,8" Margin="0,0,6,0">
+                                                        <Border Background="{DynamicResource Brush.ElevatedBg}" BorderBrush="{DynamicResource Brush.StrokeDivider}" BorderThickness="1" CornerRadius="4" Padding="10,8" Margin="0,0,6,6">
                                                             <StackPanel>
                                                                 <TextBlock Text="已扫目录" FontSize="11.5" Foreground="{DynamicResource Brush.TextSecondary}" />
                                                                 <TextBlock Text="{Binding ScanDirsText}" FontSize="16" FontWeight="SemiBold" Foreground="{DynamicResource Brush.TextPrimary}" Margin="0,2,0,0" />
                                                             </StackPanel>
                                                         </Border>
-                                                        <Border Background="{DynamicResource Brush.ElevatedBg}" BorderBrush="{DynamicResource Brush.StrokeDivider}" BorderThickness="1" CornerRadius="4" Padding="10,8" Margin="0,0,6,0">
+                                                        <Border Background="{DynamicResource Brush.ElevatedBg}" BorderBrush="{DynamicResource Brush.StrokeDivider}" BorderThickness="1" CornerRadius="4" Padding="10,8" Margin="0,0,6,6">
                                                             <StackPanel>
                                                                 <TextBlock Text="已扫大小" FontSize="11.5" Foreground="{DynamicResource Brush.TextSecondary}" />
                                                                 <TextBlock Text="{Binding ScanBytesText}" FontSize="16" FontWeight="SemiBold" Foreground="{DynamicResource Brush.TextPrimary}" Margin="0,2,0,0" />
                                                             </StackPanel>
                                                         </Border>
-                                                        <Border Background="{DynamicResource Brush.ElevatedBg}" BorderBrush="{DynamicResource Brush.StrokeDivider}" BorderThickness="1" CornerRadius="4" Padding="10,8" Margin="0,0,6,0">
+                                                        <Border Background="{DynamicResource Brush.ElevatedBg}" BorderBrush="{DynamicResource Brush.StrokeDivider}" BorderThickness="1" CornerRadius="4" Padding="10,8" Margin="0,0,6,6">
                                                             <StackPanel>
                                                                 <TextBlock Text="已跳过" FontSize="11.5" Foreground="{DynamicResource Brush.TextSecondary}" />
                                                                 <TextBlock Text="{Binding ScanSkippedText}" FontSize="16" FontWeight="SemiBold" Foreground="{DynamicResource Brush.TextPrimary}" Margin="0,2,0,0" />
                                                             </StackPanel>
                                                         </Border>
-                                                        <Border Background="{DynamicResource Brush.ElevatedBg}" BorderBrush="{DynamicResource Brush.StrokeDivider}" BorderThickness="1" CornerRadius="4" Padding="10,8">
+                                                        <Border Background="{DynamicResource Brush.ElevatedBg}" BorderBrush="{DynamicResource Brush.StrokeDivider}" BorderThickness="1" CornerRadius="4" Padding="10,8" Margin="0,0,0,6">
                                                             <StackPanel>
                                                                 <TextBlock Text="已用时间" FontSize="11.5" Foreground="{DynamicResource Brush.TextSecondary}" />
                                                                 <TextBlock Text="{Binding ScanElapsedText}" FontSize="16" FontWeight="SemiBold" Foreground="{DynamicResource Brush.TextPrimary}" Margin="0,2,0,0" />
@@ -940,14 +958,18 @@
 
                                             <!-- 2-Column Telemetry Grid: Sparkline + Recent Dirs | Stage Progress -->
                                             <Grid>
+                                                <Grid.RowDefinitions>
+                                                    <RowDefinition Height="Auto" />
+                                                    <RowDefinition x:Name="ScanStackedStageRow" Height="0" />
+                                                </Grid.RowDefinitions>
                                                 <Grid.ColumnDefinitions>
                                                     <ColumnDefinition Width="1.35*" />
-                                                    <ColumnDefinition Width="12" />
-                                                    <ColumnDefinition Width="1*" />
+                                                    <ColumnDefinition x:Name="ScanRightGapColumn" Width="12" />
+                                                    <ColumnDefinition x:Name="ScanRightStageColumn" Width="1*" />
                                                 </Grid.ColumnDefinitions>
 
                                                 <!-- Left Card: Throughput Sparkline + Recent Directory Feed -->
-                                                <Border Grid.Column="0"
+                                                <Border Grid.Row="0" Grid.Column="0"
                                                         Background="{DynamicResource Brush.CardBg}"
                                                         BorderBrush="{DynamicResource Brush.StrokeCard}"
                                                         BorderThickness="1"
@@ -958,7 +980,8 @@
                                                             <TextBlock DockPanel.Dock="Right" Text="{Binding ScanThroughputRateText}" FontSize="12" Foreground="{DynamicResource Brush.TextSecondary}" />
                                                             <TextBlock Text="实时扫描吞吐" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource Brush.TextPrimary}" />
                                                         </DockPanel>
-                                                        <Border Height="116"
+                                                        <Border x:Name="SparklineBorder"
+                                                                Height="116"
                                                                 Background="{DynamicResource Brush.SparkBg}"
                                                                 BorderBrush="{DynamicResource Brush.SparkBorder}"
                                                                 BorderThickness="1"
@@ -1007,7 +1030,8 @@
                                                 </Border>
 
                                                 <!-- Right Card: Stage Timing Checklist -->
-                                                <Border Grid.Column="2"
+                                                <Border x:Name="ScanStagesCard"
+                                                        Grid.Row="0" Grid.Column="2"
                                                         Background="{DynamicResource Brush.CardBg}"
                                                         BorderBrush="{DynamicResource Brush.StrokeCard}"
                                                         BorderThickness="1"
@@ -1129,7 +1153,8 @@
                                             </StackPanel>
                                         </DockPanel>
                                         <StackPanel Orientation="Horizontal">
-                                            <Button Content="{Binding RecommendedCount, StringFormat=推荐清理 ({0})}" Command="{Binding SelectCleanupTabCommand}" CommandParameter="Recommended">
+                                            <Button Content="{Binding RecommendedCount, StringFormat=推荐清理 ({0})}" Command="{Binding SelectCleanupTabCommand}" CommandParameter="Recommended"
+                                                    AutomationProperties.AutomationId="PivotCleanupRecommended" AutomationProperties.Name="推荐清理">
                                                 <Button.Style>
                                                     <Style TargetType="Button" BasedOn="{StaticResource PivotTabButtonStyle}">
                                                         <Style.Triggers>
@@ -1140,7 +1165,8 @@
                                                     </Style>
                                                 </Button.Style>
                                             </Button>
-                                            <Button Content="{Binding ReviewCount, StringFormat=需核实与维护 ({0})}" Command="{Binding SelectCleanupTabCommand}" CommandParameter="Review">
+                                            <Button Content="{Binding ReviewCount, StringFormat=需核实与维护 ({0})}" Command="{Binding SelectCleanupTabCommand}" CommandParameter="Review"
+                                                    AutomationProperties.AutomationId="PivotCleanupReview" AutomationProperties.Name="需核实与维护">
                                                 <Button.Style>
                                                     <Style TargetType="Button" BasedOn="{StaticResource PivotTabButtonStyle}">
                                                         <Style.Triggers>
@@ -1151,7 +1177,8 @@
                                                     </Style>
                                                 </Button.Style>
                                             </Button>
-                                            <Button Content="{Binding SelectedCount, StringFormat=已选清单 ({0})}" Command="{Binding SelectCleanupTabCommand}" CommandParameter="Selected">
+                                            <Button Content="{Binding SelectedCount, StringFormat=已选清单 ({0})}" Command="{Binding SelectCleanupTabCommand}" CommandParameter="Selected"
+                                                    AutomationProperties.AutomationId="PivotCleanupSelected" AutomationProperties.Name="已选清单">
                                                 <Button.Style>
                                                     <Style TargetType="Button" BasedOn="{StaticResource PivotTabButtonStyle}">
                                                         <Style.Triggers>
@@ -1183,14 +1210,18 @@
                                     </DockPanel>
                                 </Border>
 
-                                <!-- Cleanup Tables + Detail Inspector -->
+                                <!-- Cleanup Tables + Detail Inspector (docks bottom below 1120px) -->
                                 <Grid Grid.Row="2" Background="{DynamicResource Brush.CardBg}">
+                                    <Grid.RowDefinitions>
+                                        <RowDefinition Height="*" />
+                                        <RowDefinition x:Name="CleanupInspectorRow" Height="0" />
+                                    </Grid.RowDefinitions>
                                     <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="304" />
+                                        <ColumnDefinition x:Name="CleanupTableColumn" Width="*" />
+                                        <ColumnDefinition x:Name="CleanupInspectorColumn" Width="304" />
                                     </Grid.ColumnDefinitions>
 
-                                    <Grid Grid.Column="0">
+                                    <Grid Grid.Row="0" Grid.Column="0">
                                         <!-- Recommended -->
                                         <Grid Visibility="{Binding IsCleanupRecommendedActive, Converter={StaticResource BoolToVis}}">
                                             <DataGrid ItemsSource="{Binding RecommendedRows}"
@@ -1198,7 +1229,7 @@
                                                       AutoGenerateColumns="False"
                                                       CanUserAddRows="False"
                                                       BorderThickness="0"
-                                                      RowHeight="34">
+                                                      RowHeight="42">
                                                 <DataGrid.Columns>
                                                     <DataGridTemplateColumn Header="选择" Width="52">
                                                         <DataGridTemplateColumn.CellTemplate>
@@ -1465,15 +1496,45 @@
                                         </DataGrid>
                                     </Grid>
 
-                                    <!-- Right Inspector Pane -->
-                                    <Border Grid.Column="1"
+                                    <!-- Right / Bottom-Docked Inspector Pane -->
+                                    <Border x:Name="CleanupInspectorBorder"
+                                            Grid.Row="0"
+                                            Grid.Column="1"
                                             Background="{DynamicResource Brush.LayerBg}"
                                             BorderBrush="{DynamicResource Brush.StrokeDivider}"
                                             BorderThickness="1,0,0,0"
                                             Padding="14">
                                         <ScrollViewer VerticalScrollBarVisibility="Auto">
-                                            <StackPanel>
-                                                <TextBlock Text="项目详情" FontSize="11.5" Foreground="{DynamicResource Brush.TextSecondary}" Margin="0,0,0,4" />
+                                            <Grid>
+                                                <TextBlock Text="选择左侧任一项目查看详情"
+                                                           FontSize="12.5"
+                                                           Foreground="{DynamicResource Brush.TextSecondary}"
+                                                           HorizontalAlignment="Center"
+                                                           VerticalAlignment="Center"
+                                                           Margin="0,12">
+                                                    <TextBlock.Style>
+                                                        <Style TargetType="TextBlock">
+                                                            <Setter Property="Visibility" Value="Collapsed" />
+                                                            <Style.Triggers>
+                                                                <DataTrigger Binding="{Binding SelectedDetailCandidate}" Value="{x:Null}">
+                                                                    <Setter Property="Visibility" Value="Visible" />
+                                                                </DataTrigger>
+                                                            </Style.Triggers>
+                                                        </Style>
+                                                    </TextBlock.Style>
+                                                </TextBlock>
+                                                <StackPanel>
+                                                    <StackPanel.Style>
+                                                        <Style TargetType="StackPanel">
+                                                            <Setter Property="Visibility" Value="Visible" />
+                                                            <Style.Triggers>
+                                                                <DataTrigger Binding="{Binding SelectedDetailCandidate}" Value="{x:Null}">
+                                                                    <Setter Property="Visibility" Value="Collapsed" />
+                                                                </DataTrigger>
+                                                            </Style.Triggers>
+                                                        </Style>
+                                                    </StackPanel.Style>
+                                                    <TextBlock Text="项目详情" FontSize="11.5" Foreground="{DynamicResource Brush.TextSecondary}" Margin="0,0,0,4" />
                                                 <TextBlock Text="{Binding SelectedDetailCandidate.Item.DisplayName}" FontSize="14.5" FontWeight="SemiBold" Foreground="{DynamicResource Brush.TextPrimary}" TextWrapping="Wrap" Margin="0,0,0,6" />
                                                 <WrapPanel Margin="0,0,0,10">
                                                     <Border CornerRadius="4" BorderThickness="1" Padding="7,1" Margin="0,0,6,4">
@@ -1543,7 +1604,8 @@
                                                     <Button Content="排除此项" Command="{Binding ExcludeItemCommand}" CommandParameter="{Binding SelectedDetailCandidate}" Visibility="{Binding SelectedDetailCandidate.CanExcludeThisItem, Converter={StaticResource BoolToVis}}" Margin="0,0,4,0" MinHeight="28" FontSize="12" />
                                                     <Button Content="排除目录" Command="{Binding ExcludeParentDirCommand}" CommandParameter="{Binding SelectedDetailCandidate}" Visibility="{Binding SelectedDetailCandidate.CanExcludeParentFolder, Converter={StaticResource BoolToVis}}" Margin="4,0,0,0" MinHeight="28" FontSize="12" />
                                                 </UniformGrid>
-                                            </StackPanel>
+                                                </StackPanel>
+                                            </Grid>
                                         </ScrollViewer>
                                     </Border>
                                 </Grid>
@@ -1630,25 +1692,32 @@
                                         </DockPanel>
                                         <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
                                             <StackPanel Orientation="Horizontal">
-                                                <Button Content="按应用汇总" Command="{Binding SelectAnalysisTabCommand}" CommandParameter="Apps">
+                                                <Button Content="按应用汇总" Command="{Binding SelectAnalysisTabCommand}" CommandParameter="Apps"
+                                                        AutomationProperties.AutomationId="PivotAnalysisApps" AutomationProperties.Name="按应用汇总">
                                                     <Button.Style><Style TargetType="Button" BasedOn="{StaticResource PivotTabButtonStyle}"><Style.Triggers><DataTrigger Binding="{Binding IsAnalysisAppsActive}" Value="True"><Setter Property="Tag" Value="Active" /></DataTrigger></Style.Triggers></Style></Button.Style>
                                                 </Button>
-                                                <Button Content="内置全量索引" Command="{Binding SelectAnalysisTabCommand}" CommandParameter="Index">
+                                                <Button Content="内置全量索引" Command="{Binding SelectAnalysisTabCommand}" CommandParameter="Index"
+                                                        AutomationProperties.AutomationId="PivotAnalysisIndex" AutomationProperties.Name="内置全量索引">
                                                     <Button.Style><Style TargetType="Button" BasedOn="{StaticResource PivotTabButtonStyle}"><Style.Triggers><DataTrigger Binding="{Binding IsAnalysisIndexActive}" Value="True"><Setter Property="Tag" Value="Active" /></DataTrigger></Style.Triggers></Style></Button.Style>
                                                 </Button>
-                                                <Button Content="SpaceSniffer 导出" Command="{Binding SelectAnalysisTabCommand}" CommandParameter="SpaceSniffer">
+                                                <Button Content="SpaceSniffer 导出" Command="{Binding SelectAnalysisTabCommand}" CommandParameter="SpaceSniffer"
+                                                        AutomationProperties.AutomationId="PivotAnalysisSpaceSniffer" AutomationProperties.Name="SpaceSniffer 导出">
                                                     <Button.Style><Style TargetType="Button" BasedOn="{StaticResource PivotTabButtonStyle}"><Style.Triggers><DataTrigger Binding="{Binding IsAnalysisSpaceSnifferActive}" Value="True"><Setter Property="Tag" Value="Active" /></DataTrigger></Style.Triggers></Style></Button.Style>
                                                 </Button>
-                                                <Button Content="小文件堆积" Command="{Binding SelectAnalysisTabCommand}" CommandParameter="SmallClusters">
+                                                <Button Content="小文件堆积" Command="{Binding SelectAnalysisTabCommand}" CommandParameter="SmallClusters"
+                                                        AutomationProperties.AutomationId="PivotAnalysisSmallClusters" AutomationProperties.Name="小文件堆积">
                                                     <Button.Style><Style TargetType="Button" BasedOn="{StaticResource PivotTabButtonStyle}"><Style.Triggers><DataTrigger Binding="{Binding IsAnalysisSmallClustersActive}" Value="True"><Setter Property="Tag" Value="Active" /></DataTrigger></Style.Triggers></Style></Button.Style>
                                                 </Button>
-                                                <Button Content="疑似重复目录" Command="{Binding SelectAnalysisTabCommand}" CommandParameter="DuplicateDirs">
+                                                <Button Content="疑似重复目录" Command="{Binding SelectAnalysisTabCommand}" CommandParameter="DuplicateDirs"
+                                                        AutomationProperties.AutomationId="PivotAnalysisDuplicateDirs" AutomationProperties.Name="疑似重复目录">
                                                     <Button.Style><Style TargetType="Button" BasedOn="{StaticResource PivotTabButtonStyle}"><Style.Triggers><DataTrigger Binding="{Binding IsAnalysisDuplicateDirsActive}" Value="True"><Setter Property="Tag" Value="Active" /></DataTrigger></Style.Triggers></Style></Button.Style>
                                                 </Button>
-                                                <Button Content="{Binding DuplicatesCount, StringFormat=重复组 ({0})}" Command="{Binding SelectAnalysisTabCommand}" CommandParameter="Duplicates">
+                                                <Button Content="{Binding DuplicatesCount, StringFormat=重复组 ({0})}" Command="{Binding SelectAnalysisTabCommand}" CommandParameter="Duplicates"
+                                                        AutomationProperties.AutomationId="PivotAnalysisDuplicates" AutomationProperties.Name="重复组">
                                                     <Button.Style><Style TargetType="Button" BasedOn="{StaticResource PivotTabButtonStyle}"><Style.Triggers><DataTrigger Binding="{Binding IsAnalysisDuplicatesActive}" Value="True"><Setter Property="Tag" Value="Active" /></DataTrigger></Style.Triggers></Style></Button.Style>
                                                 </Button>
-                                                <Button Content="{Binding OldFilesCount, StringFormat=旧文件 ({0})}" Command="{Binding SelectAnalysisTabCommand}" CommandParameter="OldFiles">
+                                                <Button Content="{Binding OldFilesCount, StringFormat=旧文件 ({0})}" Command="{Binding SelectAnalysisTabCommand}" CommandParameter="OldFiles"
+                                                        AutomationProperties.AutomationId="PivotAnalysisOldFiles" AutomationProperties.Name="旧文件">
                                                     <Button.Style><Style TargetType="Button" BasedOn="{StaticResource PivotTabButtonStyle}"><Style.Triggers><DataTrigger Binding="{Binding IsAnalysisOldFilesActive}" Value="True"><Setter Property="Tag" Value="Active" /></DataTrigger></Style.Triggers></Style></Button.Style>
                                                 </Button>
                                             </StackPanel>
@@ -2210,6 +2279,15 @@
                                         Padding="18,9">
                                     <DockPanel>
                                         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                            <Button Content="导出诊断报告"
+                                                    Command="{Binding ExportClientReportCommand}"
+                                                    Visibility="{Binding IsReadOnlyDiagnosticBuild, Converter={StaticResource BoolToVis}}"
+                                                    MinHeight="28"
+                                                    Padding="12,2"
+                                                    FontSize="12"
+                                                    Margin="0,0,8,0"
+                                                    AutomationProperties.AutomationId="AnalysisExportReadOnlyButton"
+                                                    AutomationProperties.Name="导出诊断报告" />
                                             <Button Content="清空勾选"
                                                     Command="{Binding DeselectAllCommand}"
                                                     MinHeight="28"
@@ -2248,25 +2326,32 @@
                                         <TextBlock Text="报告与工具" FontSize="18" FontWeight="SemiBold" Foreground="{DynamicResource Brush.TextPrimary}" Margin="0,0,0,8" />
                                         <ScrollViewer HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled">
                                             <StackPanel Orientation="Horizontal">
-                                                <Button Content="执行报告" Command="{Binding SelectToolsTabCommand}" CommandParameter="Report">
+                                                <Button Content="执行报告" Command="{Binding SelectToolsTabCommand}" CommandParameter="Report"
+                                                        AutomationProperties.AutomationId="PivotToolsReport" AutomationProperties.Name="执行报告">
                                                     <Button.Style><Style TargetType="Button" BasedOn="{StaticResource PivotTabButtonStyle}"><Style.Triggers><DataTrigger Binding="{Binding IsToolsReportActive}" Value="True"><Setter Property="Tag" Value="Active" /></DataTrigger></Style.Triggers></Style></Button.Style>
                                                 </Button>
-                                                <Button Content="只读自检与 AI 验收" Command="{Binding SelectToolsTabCommand}" CommandParameter="SelfCheck">
+                                                <Button Content="只读自检与 AI 验收" Command="{Binding SelectToolsTabCommand}" CommandParameter="SelfCheck"
+                                                        AutomationProperties.AutomationId="PivotToolsSelfCheck" AutomationProperties.Name="只读自检与 AI 验收">
                                                     <Button.Style><Style TargetType="Button" BasedOn="{StaticResource PivotTabButtonStyle}"><Style.Triggers><DataTrigger Binding="{Binding IsToolsSelfCheckActive}" Value="True"><Setter Property="Tag" Value="Active" /></DataTrigger></Style.Triggers></Style></Button.Style>
                                                 </Button>
-                                                <Button Content="高级设置" Command="{Binding SelectToolsTabCommand}" CommandParameter="Settings">
+                                                <Button Content="高级设置" Command="{Binding SelectToolsTabCommand}" CommandParameter="Settings"
+                                                        AutomationProperties.AutomationId="PivotToolsSettings" AutomationProperties.Name="高级设置">
                                                     <Button.Style><Style TargetType="Button" BasedOn="{StaticResource PivotTabButtonStyle}"><Style.Triggers><DataTrigger Binding="{Binding IsToolsSettingsActive}" Value="True"><Setter Property="Tag" Value="Active" /></DataTrigger></Style.Triggers></Style></Button.Style>
                                                 </Button>
-                                                <Button Content="诊断信息" Command="{Binding SelectToolsTabCommand}" CommandParameter="Diagnostics">
+                                                <Button Content="诊断信息" Command="{Binding SelectToolsTabCommand}" CommandParameter="Diagnostics"
+                                                        AutomationProperties.AutomationId="PivotToolsDiagnostics" AutomationProperties.Name="诊断信息">
                                                     <Button.Style><Style TargetType="Button" BasedOn="{StaticResource PivotTabButtonStyle}"><Style.Triggers><DataTrigger Binding="{Binding IsToolsDiagnosticsActive}" Value="True"><Setter Property="Tag" Value="Active" /></DataTrigger></Style.Triggers></Style></Button.Style>
                                                 </Button>
-                                                <Button Content="受保护路径" Command="{Binding SelectToolsTabCommand}" CommandParameter="ProtectedPaths">
+                                                <Button Content="受保护路径" Command="{Binding SelectToolsTabCommand}" CommandParameter="ProtectedPaths"
+                                                        AutomationProperties.AutomationId="PivotToolsProtectedPaths" AutomationProperties.Name="受保护路径">
                                                     <Button.Style><Style TargetType="Button" BasedOn="{StaticResource PivotTabButtonStyle}"><Style.Triggers><DataTrigger Binding="{Binding IsToolsProtectedPathsActive}" Value="True"><Setter Property="Tag" Value="Active" /></DataTrigger></Style.Triggers></Style></Button.Style>
                                                 </Button>
-                                                <Button Content="已安装软件" Command="{Binding SelectToolsTabCommand}" CommandParameter="InstalledSoftware">
+                                                <Button Content="已安装软件" Command="{Binding SelectToolsTabCommand}" CommandParameter="InstalledSoftware"
+                                                        AutomationProperties.AutomationId="PivotToolsInstalledSoftware" AutomationProperties.Name="已安装软件">
                                                     <Button.Style><Style TargetType="Button" BasedOn="{StaticResource PivotTabButtonStyle}"><Style.Triggers><DataTrigger Binding="{Binding IsToolsInstalledSoftwareActive}" Value="True"><Setter Property="Tag" Value="Active" /></DataTrigger></Style.Triggers></Style></Button.Style>
                                                 </Button>
-                                                <Button Content="外部工具" Command="{Binding SelectToolsTabCommand}" CommandParameter="ExternalTools">
+                                                <Button Content="外部工具" Command="{Binding SelectToolsTabCommand}" CommandParameter="ExternalTools"
+                                                        AutomationProperties.AutomationId="PivotToolsExternalTools" AutomationProperties.Name="外部工具">
                                                     <Button.Style><Style TargetType="Button" BasedOn="{StaticResource PivotTabButtonStyle}"><Style.Triggers><DataTrigger Binding="{Binding IsToolsExternalToolsActive}" Value="True"><Setter Property="Tag" Value="Active" /></DataTrigger></Style.Triggers></Style></Button.Style>
                                                 </Button>
                                             </StackPanel>
@@ -2284,20 +2369,20 @@
                                             <RowDefinition Height="Auto" />
                                         </Grid.RowDefinitions>
                                         <Border Grid.Row="0" Background="{DynamicResource Brush.CardBg}" BorderBrush="{DynamicResource Brush.StrokeDivider}" BorderThickness="0,0,0,1" Padding="18,8">
-                                            <DockPanel>
-                                                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                                                    <Button Content="导出客户版报告" Command="{Binding ExportClientReportCommand}" MinHeight="28" Padding="10,2" FontSize="12" Margin="0,0,6,0" />
-                                                    <Button Content="补存审计报告" Command="{Binding SaveAuditReportAsCommand}" MinHeight="28" Padding="10,2" FontSize="12" Margin="0,0,6,0" />
-                                                    <Button Content="打开回收站" Command="{Binding OpenRecycleBinCommand}" MinHeight="28" Padding="10,2" FontSize="12" Margin="0,0,6,0" />
-                                                    <Button Content="打开审计日志" Command="{Binding OpenAuditLogCommand}" MinHeight="28" Padding="10,2" FontSize="12" Margin="0,0,6,0" />
-                                                    <Button Content="日志目录" Command="{Binding OpenLogFolderCommand}" MinHeight="28" Padding="10,2" FontSize="12" />
-                                                </StackPanel>
-                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <WrapPanel VerticalAlignment="Center">
+                                                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,2,12,2">
                                                     <TextBlock Text="状态筛选" FontSize="12.5" Foreground="{DynamicResource Brush.TextSecondary}" VerticalAlignment="Center" Margin="0,0,8,0" />
                                                     <ComboBox x:Name="AuditFilterComboBox" Width="120" ItemsSource="{Binding AuditFilterOptions}" SelectedItem="{Binding AuditFilterStatus, Mode=TwoWay}" />
-                                                    <TextBlock Text="{Binding AuditSummaryText}" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource Brush.TextPrimary}" VerticalAlignment="Center" Margin="12,0,0,0" TextTrimming="CharacterEllipsis" />
+                                                    <TextBlock Text="{Binding AuditSummaryText}" FontSize="12" FontWeight="SemiBold" Foreground="{DynamicResource Brush.TextPrimary}" VerticalAlignment="Center" Margin="10,0,0,0" TextTrimming="CharacterEllipsis" />
                                                 </StackPanel>
-                                            </DockPanel>
+                                                <WrapPanel VerticalAlignment="Center">
+                                                    <Button Content="导出客户版报告" Command="{Binding ExportClientReportCommand}" MinHeight="28" Padding="8,2" FontSize="12" Margin="0,2,6,2" />
+                                                    <Button Content="补存审计报告" Command="{Binding SaveAuditReportAsCommand}" MinHeight="28" Padding="8,2" FontSize="12" Margin="0,2,6,2" />
+                                                    <Button Content="打开回收站" Command="{Binding OpenRecycleBinCommand}" MinHeight="28" Padding="8,2" FontSize="12" Margin="0,2,6,2" />
+                                                    <Button Content="打开审计日志" Command="{Binding OpenAuditLogCommand}" MinHeight="28" Padding="8,2" FontSize="12" Margin="0,2,6,2" />
+                                                    <Button Content="日志目录" Command="{Binding OpenLogFolderCommand}" MinHeight="28" Padding="8,2" FontSize="12" Margin="0,2,0,2" />
+                                                </WrapPanel>
+                                            </WrapPanel>
                                         </Border>
                                         <StackPanel Grid.Row="1">
                                             <Border x:Name="AuditRecoveryBanner"
@@ -2614,7 +2699,7 @@
                                     <!-- 4.3 Advanced Settings (including 3-state Appearance & Theme!) -->
                                     <ScrollViewer Visibility="{Binding IsToolsSettingsActive, Converter={StaticResource BoolToVis}}"
                                                   VerticalScrollBarVisibility="Auto">
-                                        <StackPanel Margin="22,18,22,22" MaxWidth="920">
+                                        <StackPanel x:Name="SettingsContentStack" Margin="22,18,22,22" MaxWidth="920">
                                             <!-- Appearance & Theme Card -->
                                             <Border Background="{DynamicResource Brush.CardBg}"
                                                     BorderBrush="{DynamicResource Brush.StrokeCard}"
@@ -2672,8 +2757,8 @@
                                                 </StackPanel>
                                             </Border>
 
-                                            <UniformGrid Columns="2">
-                                                <Border Background="{DynamicResource Brush.CardBg}" BorderBrush="{DynamicResource Brush.StrokeCard}" BorderThickness="1" CornerRadius="6" Padding="16" Margin="0,0,6,0">
+                                            <UniformGrid x:Name="SettingsCardsGrid" Columns="2">
+                                                <Border x:Name="SettingsSwitchesCard" Background="{DynamicResource Brush.CardBg}" BorderBrush="{DynamicResource Brush.StrokeCard}" BorderThickness="1" CornerRadius="6" Padding="16" Margin="0,0,6,0">
                                                     <StackPanel>
                                                         <TextBlock Text="扫描分析开关" FontSize="13.5" FontWeight="SemiBold" Foreground="{DynamicResource Brush.TextPrimary}" Margin="0,0,0,12" />
                                                         <CheckBox Content="SpaceSniffer 空间导出" IsChecked="{Binding IncludeSpaceSniffer}" Margin="0,0,0,10" />
@@ -2683,7 +2768,7 @@
                                                         <CheckBox Content="授权个人目录只读哈希比对" IsChecked="{Binding AllowPersonalContentHashing}" />
                                                     </StackPanel>
                                                 </Border>
-                                                <Border Background="{DynamicResource Brush.CardBg}" BorderBrush="{DynamicResource Brush.StrokeCard}" BorderThickness="1" CornerRadius="6" Padding="16" Margin="6,0,0,0">
+                                                <Border x:Name="SettingsThresholdsCard" Background="{DynamicResource Brush.CardBg}" BorderBrush="{DynamicResource Brush.StrokeCard}" BorderThickness="1" CornerRadius="6" Padding="16" Margin="6,0,0,0">
                                                     <StackPanel>
                                                         <TextBlock Text="阈值与过滤参数" FontSize="13.5" FontWeight="SemiBold" Foreground="{DynamicResource Brush.TextPrimary}" Margin="0,0,0,12" />
                                                         <DockPanel Margin="0,0,0,10">
@@ -2718,7 +2803,7 @@
                                     <!-- 4.4 Diagnostics -->
                                     <ScrollViewer Visibility="{Binding IsToolsDiagnosticsActive, Converter={StaticResource BoolToVis}}"
                                                   VerticalScrollBarVisibility="Auto">
-                                        <StackPanel Margin="22,18,22,22" MaxWidth="920">
+                                        <StackPanel x:Name="DiagnosticsContentStack" Margin="22,18,22,22" MaxWidth="920">
                                             <Border Background="{DynamicResource Brush.CardBg}" BorderBrush="{DynamicResource Brush.StrokeCard}" BorderThickness="1" CornerRadius="6" Padding="16" Margin="0,0,0,12">
                                                 <DockPanel>
                                                     <Button DockPanel.Dock="Right" Content="以管理员身份重启" Command="{Binding RelaunchAsAdminCommand}" VerticalAlignment="Center"
@@ -2888,7 +2973,7 @@
                                     <!-- 4.5 Protected Paths -->
                                     <ScrollViewer Visibility="{Binding IsToolsProtectedPathsActive, Converter={StaticResource BoolToVis}}"
                                                   VerticalScrollBarVisibility="Auto">
-                                        <Border Background="{DynamicResource Brush.CardBg}" BorderBrush="{DynamicResource Brush.StrokeCard}" BorderThickness="1" CornerRadius="6" Padding="16" Margin="22,18,22,22" MaxWidth="920">
+                                        <Border x:Name="ProtectedPathsCard" Background="{DynamicResource Brush.CardBg}" BorderBrush="{DynamicResource Brush.StrokeCard}" BorderThickness="1" CornerRadius="6" Padding="16" Margin="22,18,22,22" MaxWidth="920">
                                             <StackPanel>
                                                 <DockPanel Margin="0,0,0,10">
                                                     <TextBlock DockPanel.Dock="Right" Text="永不进入清理队列" FontSize="11.5" Foreground="{DynamicResource Brush.TextSecondary}" VerticalAlignment="Center" />
