@@ -7,7 +7,7 @@
 ![version](https://img.shields.io/badge/version-2.6.0-2563eb)
 ![platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0ea5e9)
 ![dotnet](https://img.shields.io/badge/.NET-8%20WPF-512bd4)
-![tests](https://img.shields.io/badge/tests-681%20passing-16a34a)
+![tests](https://img.shields.io/badge/tests-690%20passing-16a34a)
 ![portable](https://img.shields.io/badge/portable-no%20install-64748b)
 
 解压即用，目标机无需安装 .NET 运行时。内置扫描引擎可独立完成诊断，也可调用 SpaceSniffer 生成矩形树图做交叉验证。
@@ -38,6 +38,16 @@
 ---
 
 ## 更新日志
+
+### v2.6.0
+
+本版完成原生 Windows 11 Fluent 桌面界面重塑、`SpaceMaster.exe` 品牌升版、实时扫描遥测与阶段耗时留底，保持核心清理算法与三段安全模型零改动。
+
+- **品牌与原生 Fluent 外壳**：主程序升版 `2.6.0` 并改名为 `SpaceMaster.exe`（保留 `SpaceSnifferCleaner.Core.dll`、`SpaceSnifferCleaner.Cli.exe` 及外部工具 `SpaceSniffer` 原名不变）；集成 Logo 方案 A（矢量标题栏 + 16/24/32/48/64/256 多尺寸 `.ico`）；采用一体化 Mica 壳层、单轴 `NavigationView` 导航（收纳全部 15 个二级页面并兼容旧索引）、轻量 `AboutWindow` 及 **跟随系统 / 浅色 / 深色** 三态主题引擎（Win11 深色标题栏同步，只读版零配置落盘）。
+- **首页与实时扫描遥测**：单套磁盘卡片 + `快速 / 深度 / 穷举` 三档一跳分段控件；Core 接入 `VolumeInventoryEngine.BuildInventory` 节流（`≤5 次/秒`）只读进度回调与 Rules 60%–76% 规则名/序号心跳，并将各阶段真实 `Stopwatch` 耗时记入既有 `StageStatusInfo.DurationMs`（零持久化 Schema 变更）；前端展示吞吐折线、当前读取路径、最近目录流、5 项 KPI、`>5s` 停滞告警与 `≤1s` 取消响应。
+- **清理核对、防误触与分批护栏**：清理项精简为 4 列语义徽标表 + 右侧详情 Inspector（禁止排除维护项与盘符根目录）+ 快扫 0 推荐空态；重做 `ConfirmationDialog`（两步指示、消除单选回收站 `0 B` 矛盾、隐藏全 0 卡片、永久删除可重建缓存就地零跳变高亮并实时切换红标、高危/永久复选框 `DockPanel` 拆分仅点方框生效、`Enter` 永不触发执行）；新增居中 `BatchSplitDialog` 分批选择弹窗与执行报告「继续处理下一批」。
+- **空间分析、诊断脱敏与响应式**：空间分析增加 5 色空间分布条卡与全视图空态/上下文底栏；诊断页默认隐藏完整本地 `SpaceSniffer.exe` 路径（收进可展开详情），并在展示层本地化跳过/DISM 英文警告；全部窗口启用 `UseLayoutRounding`/`SnapsToDevicePixels`，完整适配 `960×620`、`1024×720`、`1280×800`、`1366×768`、`1920×1080` 及 `100%/150%` DPI，只读版保持全同构与高对比度禁用态。
+- **测试**：新增独立测试 `V260UiAndTelemetryTests`（9 项，覆盖品牌/ICO/锁定控件、进度单调与快取消、Rules 心跳与零路径泄露、三态主题切换、931 MB 回收站零矛盾、仅点方框热区、零跳变、排除护栏、诊断脱敏本地化与响应式断点），源码标准回归 **690/690**、只读专项 **181/181**（原 172 + 新 9）。
 
 ### v2.5.4
 
@@ -111,9 +121,9 @@
 | 验证项 | 结果 |
 | --- | --- |
 | 源码构建（Release 全量非增量） | 0 错误 / 1 警告（冻结原件 `WorkflowAcceptance.cs` 的既有 `xUnit2031`） |
-| 源码测试 | 681 / 681 通过（0 失败 0 跳过） |
-| 内部发布包 DLL 复验 | 681 / 681 通过 |
-| 只读候选包 DLL 复验 | 172 / 172 通过（`SSC_EXPECT_READONLY_BUILD=1`，只读标志为真） |
+| 源码测试 | 690 / 690 通过（0 失败 0 跳过，含 v2.6.0 新增 9 项独立测试） |
+| 内部发布包 DLL 复验 | 见本次 M6 发布验收记录（`manifest.json` 校验通过） |
+| 只读候选包 DLL 复验 | 181 / 181 通过（`SSC_EXPECT_READONLY_BUILD=1`，含原 172 + 新 9，只读标志为真） |
 | 双包重发布一致性 | Core / App / Cli 的 DLL 与 EXE 独立重建结果与发布件逐项一致 |
 | 真实 Windows 主机与桌面交互 | 未验证：`wuauserv` SCM 启停边界、回收站还原、`vssadmin` / DISM / 传递优化的实际效果、WPF 渲染与 DPI、大规模真实磁盘性能 |
 
