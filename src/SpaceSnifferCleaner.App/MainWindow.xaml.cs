@@ -89,7 +89,18 @@ public partial class MainWindow : Window
         };
 
         DataContext = viewModel;
-        void OnTelemetryUpdated(object? _, EventArgs __) => RenderThroughputSparkline();
+        void OnTelemetryUpdated(object? _, EventArgs __)
+        {
+            if (Dispatcher.HasShutdownStarted || Dispatcher.HasShutdownFinished) return;
+            if (Dispatcher.CheckAccess())
+            {
+                RenderThroughputSparkline();
+            }
+            else
+            {
+                _ = Dispatcher.BeginInvoke(RenderThroughputSparkline);
+            }
+        }
         viewModel.TelemetryChartUpdated += OnTelemetryUpdated;
         ThemeManager.ThemeChanged += OnTelemetryUpdated;
 
