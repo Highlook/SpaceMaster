@@ -11,14 +11,27 @@ param(
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
+$buildPropsPath = Join-Path $repoRoot "Directory.Build.props"
+$pkgVersion = "2.6.0"
+if (Test-Path $buildPropsPath) {
+    [xml]$propsXml = Get-Content -Path $buildPropsPath -Raw
+    $verNode = @($propsXml.Project.PropertyGroup) | ForEach-Object { $_.Version } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1
+    if (-not [string]::IsNullOrWhiteSpace($verNode)) {
+        $pkgVersion = ([string]$verNode).Trim()
+    }
+}
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {
-    $OutputDir = Join-Path $repoRoot "dist\SpaceSnifferCleaner-$Runtime"
+    $OutputDir = if ($ReadOnlyCandidate.IsPresent) {
+        Join-Path $repoRoot "dist\SpaceMaster-v$pkgVersion-readonly-$Runtime"
+    } else {
+        Join-Path $repoRoot "dist\SpaceMaster-v$pkgVersion-$Runtime"
+    }
 }
 
 $appProj = Join-Path $repoRoot "src\SpaceSnifferCleaner.App\SpaceSnifferCleaner.App.csproj"
 $cliProj = Join-Path $repoRoot "src\SpaceSnifferCleaner.Cli\SpaceSnifferCleaner.Cli.csproj"
 
-Write-Host "=== SpaceSniffer Cleaner Portable Publisher ===" -ForegroundColor Cyan
+Write-Host "=== SpaceMaster Portable Publisher ===" -ForegroundColor Cyan
 Write-Host "Repository Root : $repoRoot"
 Write-Host "Output Directory: $OutputDir"
 Write-Host "Configuration   : $Configuration | Runtime: $Runtime | ReadOnlyCandidate: $($ReadOnlyCandidate.IsPresent)"
@@ -101,18 +114,9 @@ Write-Host "Copied SpaceSniffer.exe from: $resolvedSpaceSniffer"
 Get-ChildItem -Path $OutputDir -Filter "*.pdb" -Recurse -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 
 Write-Host "`n[4/4] Writing PORTABLE_README.txt and verifying outputs..." -ForegroundColor Yellow
-$buildPropsPath = Join-Path $repoRoot "Directory.Build.props"
-$pkgVersion = "2.5.4"
-if (Test-Path $buildPropsPath) {
-    [xml]$propsXml = Get-Content -Path $buildPropsPath -Raw
-    $verNode = @($propsXml.Project.PropertyGroup) | ForEach-Object { $_.Version } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -First 1
-    if (-not [string]::IsNullOrWhiteSpace($verNode)) {
-        $pkgVersion = ([string]$verNode).Trim()
-    }
-}
 if ($ReadOnlyCandidate.IsPresent) {
 $portableReadme = @"
-SpaceMaster (SpaceSniffer Cleaner) v$pkgVersion（只读诊断候选版 / Read-Only Diagnostic Candidate） — 便携式诊断包 (win-x64)
+SpaceMaster v$pkgVersion（只读诊断候选版 / Read-Only Diagnostic Candidate） — 便携式诊断包 (win-x64)
 ====================================================================================================
 
 [只读构建声明]
@@ -123,16 +127,16 @@ SpaceMaster (SpaceSniffer Cleaner) v$pkgVersion（只读诊断候选版 / Read-O
 
 [中文使用步骤]
 目录内容：
-- SpaceSnifferCleaner.exe      : 便携式 WPF 桌面端（自包含 .NET 8 WindowsDesktop，只读诊断模式）
+- SpaceMaster.exe              : 便携式 WPF 桌面端（自包含 .NET 8 WindowsDesktop，只读诊断模式）
 - SpaceSnifferCleaner.Cli.exe  : 只读命令行诊断与模拟审计工具
 - tools\SpaceSniffer.exe       : 可选集成的 SpaceSniffer 矩形树图与导出引擎
 
 操作步骤：
 1. 将本文件夹拷贝至 U 盘或目标 Windows 10/11 (x64) 电脑。
-2. 双击 SpaceSnifferCleaner.exe 启动（无需提前安装 .NET 运行库；窗口标题标注「只读诊断版」）。
-3. 选择目标磁盘卡片，点击「快速扫描」或「深度分析」（可按需开启「技师穷举模式」）。
-4. 完成后查看占用明细、或点击「核对计划」进行只读评估（执行按钮在只读版中已禁用）。
-5. 点击顶部「只读自检」可运行 A01–A23 非破坏性自检并点击「导出 AI 验收包」生成脱敏 ZIP。
+2. 双击 SpaceMaster.exe 启动（无需提前安装 .NET 运行库；窗口标题标注「只读诊断版」）。
+3. 选择目标磁盘卡片，点击「开始扫描」（可选快速 / 深度 / 穷举）。
+4. 完成后查看占用明细、或点击「只读核对计划」进行只读评估（执行按钮在只读版中已禁用）。
+5. 点击左侧栏「只读自检」可运行 A01–A23 非破坏性自检并点击「导出 AI 验收包」生成脱敏 ZIP。
 6. 点击「导出客户版报告」保存脱敏摘要报告，分享前请人工复核路径与文件名。
 
 允许的本地写入位置（完整披露）：
@@ -158,16 +162,16 @@ underlying components (SpecialCleanupHandlers, HandleBoundFileDeleter, RecycleBi
 DismComponentStoreAnalyzer), UI, confirmation dialog, and CLI.
 
 Contents:
-- SpaceSnifferCleaner.exe      : Portable WPF Desktop GUI (self-contained .NET 8 WindowsDesktop, read-only)
+- SpaceMaster.exe              : Portable WPF Desktop GUI (self-contained .NET 8 WindowsDesktop, read-only)
 - SpaceSnifferCleaner.Cli.exe  : Read-only diagnostic & dry-run audit CLI
 - tools\SpaceSniffer.exe       : Optional SpaceSniffer treemap & export engine
 
 Steps:
 1. Copy this folder to a USB drive or target Windows 10/11 (x64) PC.
-2. Double-click SpaceSnifferCleaner.exe (no .NET runtime pre-installation required; title shows Read-Only).
-3. Select a drive card and run Quick Scan or Deep Analysis (optionally enabling Exhaustive Mode).
+2. Double-click SpaceMaster.exe (no .NET runtime pre-installation required; title shows Read-Only).
+3. Select a drive card and start a Quick, Deep, or Exhaustive scan.
 4. Inspect disk usage or open Review Plan for a read-only summary (execution button is disabled).
-5. Click Read-Only Self-Check in the header to run A01-A23 checks and export a redacted AI acceptance ZIP.
+5. Click Read-Only Self-Check in the navigation rail to run A01-A23 checks and export a redacted AI acceptance ZIP.
 6. Export the redacted client report and review it before sharing externally.
 
 Allowed Local Writes (Full Disclosure):
@@ -185,25 +189,25 @@ and must not be shared externally without review.
 "@
 } else {
 $portableReadme = @"
-SpaceMaster (SpaceSniffer Cleaner) v$pkgVersion — 内部校验与受控技师包 / Internal Validation Toolkit (win-x64)
+SpaceMaster v$pkgVersion — 内部校验与受控技师包 / Internal Validation Toolkit (win-x64)
 ====================================================================================================
 
 [受控使用声明]
 本包为内部校验与受控技师测试包，**未放行用于客户机无监督自动清理**。
-向客户交付只读排查工具时，请使用独立构建的 SpaceSnifferCleaner-v$pkgVersion-readonly-win-x64。
+向客户交付只读排查工具时，请使用独立构建的 SpaceMaster-v$pkgVersion-readonly-win-x64。
 
 [中文]
 目录内容：
-- SpaceSnifferCleaner.exe      : 便携式 WPF 桌面端（自包含 .NET 8 WindowsDesktop，免安装运行环境）
+- SpaceMaster.exe              : 便携式 WPF 桌面端（自包含 .NET 8 WindowsDesktop，免安装运行环境）
 - SpaceSnifferCleaner.Cli.exe  : 只读命令行诊断与模拟审计工具
 - tools\SpaceSniffer.exe       : 可选集成的 SpaceSniffer 矩形树图与导出引擎
 
 操作步骤（仅限受控测试环境）：
 1. 将本文件夹拷贝至测试 Windows 10/11 (x64) 环境或 U 盘。
-2. 双击 SpaceSnifferCleaner.exe 启动（无需提前安装 .NET 运行库）。
-3. 选择目标磁盘卡片，点击「快速扫描」或「深度分析」（可开启「技师穷举模式」）。
+2. 双击 SpaceMaster.exe 启动（无需提前安装 .NET 运行库）。
+3. 选择目标磁盘卡片，选择扫描档位（快速 / 深度 / 穷举）并点击开始扫描。
 4. 完成后点击「核对计划」查看只读统计；如确需测试执行，须进入独立执行确认（默认移至回收站）。
-5. 执行结束后可在「执行报告」页筛选结果，如遇日志目录不可写可点击「补存审计报告」（切勿重复清理）。
+5. 执行结束后可在「报告与工具 → 执行报告」页筛选结果，如遇日志目录不可写可点击「补存审计报告」（切勿重复清理）。
 
 命令行只读示例（默认启用脱敏；--include-full-paths 为显式本地完整路径选项）：
   SpaceSnifferCleaner.Cli.exe --scan --drive C --profile deep --dry-run --report C:\Users\Public\ss_dryrun.json --client-report C:\Users\Public\client.md
@@ -219,19 +223,19 @@ SpaceMaster (SpaceSniffer Cleaner) v$pkgVersion — 内部校验与受控技师�
 [English]
 [Controlled Use Notice]
 This is an internal validation & controlled technician package. **Unattended cleanup on customer PCs
-is NOT authorized.** Use SpaceSnifferCleaner-v$pkgVersion-readonly-win-x64 for customer read-only diagnostics.
+is NOT authorized.** Use SpaceMaster-v$pkgVersion-readonly-win-x64 for customer read-only diagnostics.
 
 Contents:
-- SpaceSnifferCleaner.exe      : Portable WPF Desktop GUI (self-contained .NET 8 WindowsDesktop)
+- SpaceMaster.exe              : Portable WPF Desktop GUI (self-contained .NET 8 WindowsDesktop)
 - SpaceSnifferCleaner.Cli.exe  : Read-only diagnostic & dry-run audit CLI
 - tools\SpaceSniffer.exe       : Optional SpaceSniffer treemap & export engine
 
 Steps (Controlled Environments Only):
 1. Copy this folder to a Windows 10/11 (x64) test PC or USB drive.
-2. Double-click SpaceSnifferCleaner.exe (no .NET runtime pre-installation required).
-3. Select a drive card and run Quick Scan or Deep Analysis (optionally enabling Exhaustive Mode).
+2. Double-click SpaceMaster.exe (no .NET runtime pre-installation required).
+3. Select a drive card, choose Quick / Deep / Exhaustive, and start scanning.
 4. Click Review Plan for the read-only summary; if executing in a controlled test, confirm separately (defaults to Recycle Bin).
-5. Review results on the Report tab; if disk logging fails, use Save Report As instead of re-running cleanup.
+5. Review results under Reports & Tools -> Execution Report; if disk logging fails, use Save Report As instead of re-running cleanup.
 
 CLI Read-Only Example (redacts by default; --include-full-paths is opt-in for local full paths):
   SpaceSnifferCleaner.Cli.exe --scan --drive C --profile deep --dry-run --report C:\Users\Public\ss_dryrun.json --client-report C:\Users\Public\client.md
@@ -249,7 +253,7 @@ $readmePath = Join-Path $OutputDir "PORTABLE_README.txt"
 [System.IO.File]::WriteAllText($readmePath, $portableReadme, [System.Text.UTF8Encoding]::new($false))
 
 $requiredFiles = @(
-    (Join-Path $OutputDir "SpaceSnifferCleaner.exe"),
+    (Join-Path $OutputDir "SpaceMaster.exe"),
     (Join-Path $OutputDir "SpaceSnifferCleaner.Cli.exe"),
     (Join-Path $OutputDir "tools\SpaceSniffer.exe"),
     $readmePath
@@ -292,7 +296,7 @@ $srcManifestHash = [BitConverter]::ToString($sha256Obj.ComputeHash([System.Text.
 $sha256Obj.Dispose()
 
 $keyAssemblies = @()
-foreach ($bin in @("SpaceSnifferCleaner.exe","SpaceSnifferCleaner.dll","SpaceSnifferCleaner.Core.dll","SpaceSnifferCleaner.Cli.exe","SpaceSnifferCleaner.Cli.dll","tools\SpaceSniffer.exe")) {
+foreach ($bin in @("SpaceMaster.exe","SpaceMaster.dll","SpaceSnifferCleaner.Core.dll","SpaceSnifferCleaner.Cli.exe","SpaceSnifferCleaner.Cli.dll","tools\SpaceSniffer.exe")) {
     $binPath = Join-Path $OutputDir $bin
     if (Test-Path $binPath) {
         $keyAssemblies += [ordered]@{
@@ -316,7 +320,7 @@ foreach ($f in $allFiles) {
 }
 
 $manifestObj = [ordered]@{
-    ProductName = "SpaceMaster (SpaceSniffer Cleaner)"
+    ProductName = "SpaceMaster"
     ProductVersion = $pkgVersion
     BuildId = $resolvedBuildId
     BuildTimeUtc = (Get-Date).ToUniversalTime().ToString("o")

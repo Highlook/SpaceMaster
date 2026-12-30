@@ -7,13 +7,18 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <LangVersion>latest</LangVersion>
-    <AssemblyName>SpaceSnifferCleaner</AssemblyName>
+    <AssemblyName>SpaceMaster</AssemblyName>
     <RootNamespace>SpaceSnifferCleaner.App</RootNamespace>
     <ApplicationManifest>app.manifest</ApplicationManifest>
+    <ApplicationIcon>Assets\SpaceMaster.ico</ApplicationIcon>
   </PropertyGroup>
 
   <ItemGroup>
     <ProjectReference Include="..\SpaceSnifferCleaner.Core\SpaceSnifferCleaner.Core.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Resource Include="Assets\SpaceMaster.ico" />
   </ItemGroup>
 
   <ItemGroup Condition="'$(EmbedSpaceSniffer)' == 'true' and '$(SpaceSnifferSourcePath)' != '' and Exists('$(SpaceSnifferSourcePath)')">

@@ -62,6 +62,7 @@ public sealed class DriveOption : ObservableObject
     public required string DriveLetter { get; init; }
     public required string VolumeLabel { get; init; }
     public required string DriveTypeName { get; init; }
+    public string FileSystemFormat { get; init; } = string.Empty;
     public required long TotalBytes { get; init; }
     public required long FreeBytes { get; init; }
     public string VolumeId { get; init; } = string.Empty;
@@ -81,13 +82,24 @@ public sealed class DriveOption : ObservableObject
         }
     }
 
-    public string CardBorderBrush => IsSelected ? "#0284C7" : "#CBD5E1";
-    public string CardBackground => IsSelected ? "#E0F2FE" : "#F8FAFC";
+    public string CardBorderBrush => IsSelected ? "#0067C0" : "#E5E5E5";
+    public string CardBackground => IsSelected ? "#FAFDFE" : "#FFFFFF";
     public string SelectionBadgeText => IsSelected ? "当前目标" : RoleBadge;
 
     public long UsedBytes => Math.Max(0L, TotalBytes - FreeBytes);
     public double UsedPercent => TotalBytes > 0 ? Math.Clamp(UsedBytes * 100.0 / TotalBytes, 0, 100) : 0;
-    public string RoleBadge => IsSystemDrive ? "系统盘" : "数据盘";
+    public string UsedPercentText => $"已用 {Math.Round(UsedPercent)}%";
+    public string UsedBarLevel => UsedPercent >= 85 ? "High" : UsedPercent >= 65 ? "Mid" : "Normal";
+    public string DriveMetaLine => string.IsNullOrWhiteSpace(FileSystemFormat)
+        ? UsedPercentText
+        : $"{FileSystemFormat} · {UsedPercentText}";
+    public string FreeBytesText => AuditReportWriter.FormatBytes(FreeBytes);
+    public string TotalBytesText => AuditReportWriter.FormatBytes(TotalBytes);
+    public string RoleBadge => IsSystemDrive
+        ? "系统盘"
+        : (DriveTypeName.Contains("移动", StringComparison.OrdinalIgnoreCase) || DriveTypeName.Contains("Removable", StringComparison.OrdinalIgnoreCase)
+            ? "移动盘"
+            : "数据盘");
     public string TitleText => string.IsNullOrWhiteSpace(VolumeLabel)
         ? $"{DriveLetter}: {DriveTypeName}"
         : $"{DriveLetter}: {VolumeLabel}";

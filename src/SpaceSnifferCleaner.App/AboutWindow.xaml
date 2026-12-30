@@ -1,0 +1,105 @@
+<Window x:Class="SpaceSnifferCleaner.App.AboutWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="关于 SpaceMaster"
+        Width="460"
+        SizeToContent="Height"
+        ResizeMode="NoResize"
+        WindowStartupLocation="CenterOwner"
+        ShowInTaskbar="False"
+        FontFamily="Microsoft YaHei UI, Segoe UI"
+        Background="{DynamicResource Brush.CardBg}"
+        Foreground="{DynamicResource Brush.TextPrimary}">
+    <Grid Margin="22">
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <StackPanel Grid.Row="0" Orientation="Horizontal" VerticalAlignment="Center">
+            <Image Source="{DynamicResource SpaceMasterLogoImage}"
+                   Width="48"
+                   Height="48"
+                   RenderOptions.BitmapScalingMode="HighQuality"
+                   Margin="0,0,14,0" />
+            <StackPanel VerticalAlignment="Center">
+                <StackPanel Orientation="Horizontal">
+                    <TextBlock Text="SpaceMaster"
+                               FontSize="20"
+                               FontWeight="SemiBold"
+                               Foreground="{DynamicResource Brush.TextPrimary}" />
+                    <Border Background="{DynamicResource Brush.VerBg}"
+                            BorderBrush="{DynamicResource Brush.VerBorder}"
+                            BorderThickness="1"
+                            CornerRadius="4"
+                            Padding="6,1"
+                            Margin="8,0,0,0"
+                            VerticalAlignment="Center">
+                        <TextBlock x:Name="VersionText"
+                                   Text="v2.6.0"
+                                   FontSize="11.5"
+                                   Foreground="{DynamicResource Brush.TextSecondary}" />
+                    </Border>
+                    <Border x:Name="ReadOnlyBadge"
+                            Visibility="Collapsed"
+                            Background="{DynamicResource Brush.WarnBg}"
+                            BorderBrush="{DynamicResource Brush.WarnBorder}"
+                            BorderThickness="1"
+                            CornerRadius="4"
+                            Padding="6,1"
+                            Margin="6,0,0,0"
+                            VerticalAlignment="Center">
+                        <TextBlock Text="只读诊断版"
+                                   FontSize="11.5"
+                                   FontWeight="SemiBold"
+                                   Foreground="{DynamicResource Brush.WarnText}" />
+                    </Border>
+                </StackPanel>
+                <TextBlock Text="面向 Windows 技师的便携式磁盘诊断与安全清理工具"
+                           FontSize="12.5"
+                           Foreground="{DynamicResource Brush.TextSecondary}"
+                           Margin="0,3,0,0" />
+            </StackPanel>
+        </StackPanel>
+
+        <Border Grid.Row="1"
+                Background="{DynamicResource Brush.ElevatedBg}"
+                BorderBrush="{DynamicResource Brush.StrokeDivider}"
+                BorderThickness="1"
+                CornerRadius="6"
+                Padding="12"
+                Margin="0,16,0,12">
+            <StackPanel>
+                <TextBlock Text="安全边界与设计原则"
+                           FontSize="12.5"
+                           FontWeight="SemiBold"
+                           Foreground="{DynamicResource Brush.TextPrimary}"
+                           Margin="0,0,0,6" />
+                <TextBlock TextWrapping="Wrap"
+                           FontSize="12"
+                           LineHeight="19"
+                           Foreground="{DynamicResource Brush.TextSecondary}"
+                           Text="• 扫描过程严格只读，不删除任何文件、不改动注册表。&#x0a;• 普通文件默认移入回收站，独立系统维护项默认不勾选且须分批确认。&#x0a;• 系统关键目录、个人文档、聊天记录、已安装软件与符号链接均受硬保护剪枝。&#x0a;• 外部空间可视化工具 SpaceSniffer 作为独立便携组件集成（tools\SpaceSniffer.exe）。" />
+            </StackPanel>
+        </Border>
+
+        <TextBlock x:Name="NoticeText"
+                   Grid.Row="2"
+                   FontSize="11.5"
+                   Foreground="{DynamicResource Brush.TextSecondary}"
+                   TextWrapping="Wrap"
+                   Margin="0,0,0,14" />
+
+        <StackPanel Grid.Row="3" Orientation="Horizontal" HorizontalAlignment="Right">
+            <Button x:Name="CloseButton"
+                    Content="关闭"
+                    MinWidth="96"
+                    IsCancel="True"
+                    Click="CloseButton_Click"
+                    AutomationProperties.AutomationId="AboutCloseButton"
+                    AutomationProperties.Name="关闭关于窗口" />
+        </StackPanel>
+    </Grid>
+</Window>

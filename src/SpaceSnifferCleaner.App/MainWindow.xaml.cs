@@ -2,12 +2,26 @@ using System.Diagnostics;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media;
+using SpaceSnifferCleaner.App.Themes;
 using SpaceSnifferCleaner.App.ViewModels;
 
 namespace SpaceSnifferCleaner.App;
 
 public partial class MainWindow : Window
 {
+    public static readonly DependencyProperty IsCompactRailProperty =
+        DependencyProperty.Register(
+            nameof(IsCompactRail),
+            typeof(bool),
+            typeof(MainWindow),
+            new PropertyMetadata(false));
+
+    public bool IsCompactRail
+    {
+        get => (bool)GetValue(IsCompactRailProperty);
+        set => SetValue(IsCompactRailProperty, value);
+    }
+
     public MainWindow()
         : this(null)
     {
@@ -15,6 +29,7 @@ public partial class MainWindow : Window
 
     public MainWindow(string? initialDriveArg)
     {
+        ThemeManager.EnsureWindowThemed(this);
         InitializeComponent();
 
         var viewModel = new MainViewModel(initialDriveArg)
@@ -44,8 +59,13 @@ public partial class MainWindow : Window
         };
 
         DataContext = viewModel;
+        SizeChanged += (_, e) => IsCompactRail = e.NewSize.Width < 1120;
         Closing += (_, _) => viewModel.CancelActiveOperationsForClose();
-        Closed += (_, _) => viewModel.CancelActiveOperationsForClose();
+        Closed += (_, _) =>
+        {
+            viewModel.CancelActiveOperationsForClose();
+            viewModel.CleanupSubscriptions();
+        };
         HeaderSelfCheckButton.Click += (_, _) =>
         {
             Dispatcher.BeginInvoke(
@@ -58,6 +78,16 @@ public partial class MainWindow : Window
                     }
                 }));
         };
+    }
+
+    private void AboutButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (DataContext is not MainViewModel vm) return;
+        var about = new AboutWindow(vm.AppVersion, vm.IsReadOnlyDiagnosticBuild, vm.HomeSafetyNoticeText)
+        {
+            Owner = this
+        };
+        about.ShowDialog();
     }
 
     private bool ShowManualNotesSharePreviewDialog(string title, string message)
@@ -85,38 +115,44 @@ public partial class MainWindow : Window
             MaxHeight = 500,
             ResizeMode = ResizeMode.CanResizeWithGrip,
             ShowInTaskbar = false,
-            Background = new SolidColorBrush(Color.FromRgb(248, 250, 252)),
+            FontFamily = new FontFamily("Microsoft YaHei UI, Segoe UI"),
             WindowStartupLocation = owner is { IsLoaded: true }
                 ? WindowStartupLocation.CenterOwner
                 : WindowStartupLocation.CenterScreen
         };
+
+        ThemeManager.EnsureWindowThemed(dialog);
+        dialog.SetResourceReference(BackgroundProperty, "Brush.LayerBg");
+        dialog.SetResourceReference(ForegroundProperty, "Brush.TextPrimary");
 
         if (owner is { IsLoaded: true })
         {
             dialog.Owner = owner;
         }
 
-        var root = new Grid { Margin = new Thickness(14) };
+        var root = new Grid { Margin = new Thickness(16) };
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
+        var bannerText = new TextBlock
+        {
+            Text = "分享前隐私逐条核对：下方展示即将写入可分享验收包的人工备注脱敏预览。若存在不确定或未识别的私人信息，请取消导出（将保留当前自检结果与本地草稿）。",
+            TextWrapping = TextWrapping.Wrap,
+            FontSize = 12
+        };
+        bannerText.SetResourceReference(TextBlock.ForegroundProperty, "Brush.WarnText");
+
         var banner = new Border
         {
-            Background = new SolidColorBrush(Color.FromRgb(255, 251, 235)),
-            BorderBrush = new SolidColorBrush(Color.FromRgb(245, 158, 11)),
             BorderThickness = new Thickness(1),
             CornerRadius = new CornerRadius(6),
             Padding = new Thickness(10, 8, 10, 8),
             Margin = new Thickness(0, 0, 0, 10),
-            Child = new TextBlock
-            {
-                Text = "分享前隐私逐条核对：下方展示即将写入可分享验收包的人工备注脱敏预览。若存在不确定或未识别的私人信息，请取消导出（将保留当前自检结果与本地草稿）。",
-                TextWrapping = TextWrapping.Wrap,
-                FontSize = 12,
-                Foreground = new SolidColorBrush(Color.FromRgb(146, 64, 14))
-            }
+            Child = bannerText
         };
+        banner.SetResourceReference(Border.BackgroundProperty, "Brush.WarnBg");
+        banner.SetResourceReference(Border.BorderBrushProperty, "Brush.WarnBorder");
         Grid.SetRow(banner, 0);
         root.Children.Add(banner);
 
@@ -133,10 +169,11 @@ public partial class MainWindow : Window
             AcceptsReturn = true,
             FontSize = 12.5,
             Padding = new Thickness(8),
-            Background = Brushes.White,
-            BorderBrush = new SolidColorBrush(Color.FromRgb(203, 213, 225)),
             BorderThickness = new Thickness(1)
         };
+        previewBox.SetResourceReference(Control.BackgroundProperty, "Brush.InputBg");
+        previewBox.SetResourceReference(Control.ForegroundProperty, "Brush.TextPrimary");
+        previewBox.SetResourceReference(Control.BorderBrushProperty, "Brush.StrokeDivider");
         Grid.SetRow(previewBox, 1);
         root.Children.Add(previewBox);
 
@@ -171,11 +208,12 @@ public partial class MainWindow : Window
             IsCancel = false,
             IsDefault = false,
             Padding = new Thickness(14, 6, 14, 6),
-            MinWidth = 170,
-            Background = new SolidColorBrush(Color.FromRgb(2, 132, 199)),
-            Foreground = Brushes.White,
-            BorderBrush = new SolidColorBrush(Color.FromRgb(3, 105, 161))
+            MinWidth = 170
         };
+        if (dialog.TryFindResource("FluentPrimaryButton") is Style primaryStyle)
+        {
+            approveBtn.Style = primaryStyle;
+        }
         approveBtn.Click += (_, _) =>
         {
             onDecision?.Invoke(true);

@@ -1,5 +1,5 @@
 using System.Windows;
-using System.Windows.Media;
+using SpaceSnifferCleaner.App.Themes;
 using SpaceSnifferCleaner.App.ViewModels;
 using SpaceSnifferCleaner.Core.Execution;
 using SpaceSnifferCleaner.Core.Models;
@@ -20,6 +20,7 @@ public partial class ConfirmationDialog : Window
     public ConfirmationDialog(ConfirmationDialogModel model)
     {
         _isInitializing = true;
+        ThemeManager.EnsureWindowThemed(this);
         InitializeComponent();
         _model = model ?? throw new ArgumentNullException(nameof(model));
 
@@ -90,7 +91,7 @@ public partial class ConfirmationDialog : Window
         if (_model.IsReadOnlyReview)
         {
             // P1-05: Read-only review has NO toggle to switch into live execution!
-            Title = "只读核对计划 — SpaceSniffer Cleaner";
+            Title = "只读核对计划 — SpaceMaster";
             DialogHeadingText.Text = "只读核对计划（不会修改任何文件）";
             ExecutionOptionsPanel.Visibility = Visibility.Collapsed;
             HighRiskConfirmCheck.Visibility = Visibility.Collapsed;
@@ -98,12 +99,11 @@ public partial class ConfirmationDialog : Window
                 ? "只读诊断版（不可执行）"
                 : _hasActionableWork ? "进入独立执行确认..." : "无可处理文件";
             ConfirmButton.IsEnabled = !_model.IsReadOnlyDiagnosticBuild && _hasActionableWork;
-            ConfirmButton.Background = new SolidColorBrush(Color.FromRgb(2, 132, 199));
-            ConfirmButton.BorderBrush = new SolidColorBrush(Color.FromRgb(3, 105, 161));
+            ApplyButtonStyle("FluentPrimaryButton");
         }
         else
         {
-            Title = _isSpecialMaintenanceOnly ? "独立系统维护确认 — SpaceSniffer Cleaner" : "独立执行确认 — SpaceSniffer Cleaner";
+            Title = _isSpecialMaintenanceOnly ? "独立系统维护确认 — SpaceMaster" : "执行确认 — SpaceMaster";
             DialogHeadingText.Text = _isGuidedOnly
                 ? "引导系统工具确认（不会直接删除文件）"
                 : _isSpecialMaintenanceOnly
@@ -304,8 +304,7 @@ public partial class ConfirmationDialog : Window
         {
             ConfirmButton.IsEnabled = false;
             ConfirmButton.Content = "只读诊断版（不可执行）";
-            ConfirmButton.Background = new SolidColorBrush(Color.FromRgb(148, 163, 184));
-            ConfirmButton.BorderBrush = new SolidColorBrush(Color.FromRgb(100, 116, 139));
+            ApplyButtonStyle("FluentPrimaryButton");
             return;
         }
 
@@ -313,8 +312,7 @@ public partial class ConfirmationDialog : Window
         {
             ConfirmButton.IsEnabled = false;
             ConfirmButton.Content = "无可处理文件";
-            ConfirmButton.Background = new SolidColorBrush(Color.FromRgb(148, 163, 184));
-            ConfirmButton.BorderBrush = new SolidColorBrush(Color.FromRgb(100, 116, 139));
+            ApplyButtonStyle("FluentPrimaryButton");
             return;
         }
 
@@ -322,26 +320,30 @@ public partial class ConfirmationDialog : Window
         if (_isGuidedOnly)
         {
             ConfirmButton.Content = "启动系统磁盘清理（仅引导）";
-            ConfirmButton.Background = new SolidColorBrush(Color.FromRgb(2, 132, 199));
-            ConfirmButton.BorderBrush = new SolidColorBrush(Color.FromRgb(3, 105, 161));
+            ApplyButtonStyle("FluentPrimaryButton");
         }
         else if (_isSpecialMaintenanceOnly)
         {
             ConfirmButton.Content = "确认执行不可逆维护";
-            ConfirmButton.Background = new SolidColorBrush(Color.FromRgb(220, 38, 38));
-            ConfirmButton.BorderBrush = new SolidColorBrush(Color.FromRgb(185, 28, 28));
+            ApplyButtonStyle("FluentDangerButton");
         }
         else if (hasAnyPermanentAction || _hasSpecialMaintenance)
         {
             ConfirmButton.Content = "确认执行（含不可恢复项）";
-            ConfirmButton.Background = new SolidColorBrush(Color.FromRgb(220, 38, 38));
-            ConfirmButton.BorderBrush = new SolidColorBrush(Color.FromRgb(185, 28, 28));
+            ApplyButtonStyle("FluentDangerButton");
         }
         else
         {
             ConfirmButton.Content = "确认移入回收站";
-            ConfirmButton.Background = new SolidColorBrush(Color.FromRgb(15, 118, 110));
-            ConfirmButton.BorderBrush = new SolidColorBrush(Color.FromRgb(17, 94, 89));
+            ApplyButtonStyle("FluentPrimaryButton");
+        }
+    }
+
+    private void ApplyButtonStyle(string resourceKey)
+    {
+        if (TryFindResource(resourceKey) is Style style)
+        {
+            ConfirmButton.Style = style;
         }
     }
 

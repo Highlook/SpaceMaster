@@ -115,7 +115,7 @@ public sealed class ReadOnlySelfCheckService
         DateTime startedUtc = DateTime.UtcNow;
         var totalSw = Stopwatch.StartNew();
         string sessionId = $"sc-{DateTime.UtcNow:yyyyMMddHHmmss}-{Guid.NewGuid():N}"[..27];
-        string appVer = typeof(ReadOnlySelfCheckService).Assembly.GetName().Version?.ToString(3) ?? "2.5.4";
+        string appVer = typeof(ReadOnlySelfCheckService).Assembly.GetName().Version?.ToString(3) ?? "2.6.0";
         string baseDir = string.IsNullOrWhiteSpace(options.AppBaseDirectory) ? AppContext.BaseDirectory : options.AppBaseDirectory!;
         string driveRoot = string.IsNullOrWhiteSpace(options.TargetDriveRoot)
             ? Path.GetPathRoot(Environment.SystemDirectory) ?? @"C:\"

@@ -9,12 +9,12 @@ $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($OutputDir)) {
-    $OutputDir = Join-Path $repoRoot "dist\SpaceSnifferCleaner-SingleFile"
+    $OutputDir = Join-Path $repoRoot "dist\SpaceMaster-SingleFile"
 }
 
 $appProj = Join-Path $repoRoot "src\SpaceSnifferCleaner.App\SpaceSnifferCleaner.App.csproj"
 
-Write-Host "=== SpaceSniffer Cleaner Single-File Green Publisher ===" -ForegroundColor Cyan
+Write-Host "=== SpaceMaster Single-File Green Publisher ===" -ForegroundColor Cyan
 Write-Host "Repository Root : $repoRoot"
 Write-Host "Output Directory: $OutputDir"
 Write-Host "Configuration   : $Configuration | Runtime: $Runtime"
@@ -44,7 +44,7 @@ if (Test-Path -LiteralPath $OutputDir) {
 }
 New-Item -ItemType Directory -Path $OutputDir -Force | Out-Null
 
-Write-Host "`n[1/2] Publishing single-file self-contained SpaceSnifferCleaner.exe..." -ForegroundColor Yellow
+Write-Host "`n[1/2] Publishing single-file self-contained SpaceMaster.exe..." -ForegroundColor Yellow
 dotnet publish $appProj `
     -c $Configuration `
     -r $Runtime `
@@ -66,9 +66,9 @@ Get-ChildItem -LiteralPath $OutputDir -Filter "*.pdb" -Recurse -ErrorAction Sile
 
 Write-Host "`n[2/2] Verifying strict single-file output..." -ForegroundColor Yellow
 $outFiles = @(Get-ChildItem -LiteralPath $OutputDir -Recurse -File)
-if ($outFiles.Count -ne 1 -or $outFiles[0].Name -ne "SpaceSnifferCleaner.exe") {
+if ($outFiles.Count -ne 1 -or $outFiles[0].Name -ne "SpaceMaster.exe") {
     $names = ($outFiles | ForEach-Object { $_.FullName }) -join ", "
-    throw "Expected strictly 1 file (SpaceSnifferCleaner.exe), found $($outFiles.Count): $names"
+    throw "Expected strictly 1 file (SpaceMaster.exe), found $($outFiles.Count): $names"
 }
 
 $exe = $outFiles[0]

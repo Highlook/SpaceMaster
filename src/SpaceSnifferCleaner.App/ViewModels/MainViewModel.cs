@@ -4,6 +4,7 @@ using System.IO;
 using System.Reflection;
 using System.Text;
 using System.Windows;
+using SpaceSnifferCleaner.App.Themes;
 using SpaceSnifferCleaner.Core.Analyzers;
 using SpaceSnifferCleaner.Core.Execution;
 using SpaceSnifferCleaner.Core.Models;
@@ -12,6 +13,50 @@ using SpaceSnifferCleaner.Core.Safety;
 using SpaceSnifferCleaner.Core.SpaceSniffer;
 
 namespace SpaceSnifferCleaner.App.ViewModels;
+
+public enum NavSection
+{
+    Scan,
+    Cleanup,
+    Analysis,
+    Tools
+}
+
+public enum CleanupSubTab
+{
+    Recommended,
+    Review,
+    Selected
+}
+
+public enum AnalysisSubTab
+{
+    Apps,
+    Index,
+    SpaceSniffer,
+    SmallClusters,
+    DuplicateDirs,
+    Duplicates,
+    OldFiles
+}
+
+public enum ToolsSubTab
+{
+    Report,
+    SelfCheck,
+    Settings,
+    Diagnostics,
+    ProtectedPaths,
+    InstalledSoftware,
+    ExternalTools
+}
+
+public enum HomeScanTier
+{
+    Quick,
+    Deep,
+    Exhaustive
+}
 
 public sealed class MainViewModel : ObservableObject
 {
@@ -86,6 +131,13 @@ public sealed class MainViewModel : ObservableObject
     private bool _hasAuditRecoveryWarnings;
     private int _selectedTabIndex;
     private int _selectedDiagnosticsSubTabIndex;
+    private NavSection _activeNavSection = NavSection.Scan;
+    private CleanupSubTab _activeCleanupTab = CleanupSubTab.Recommended;
+    private AnalysisSubTab _activeAnalysisTab = AnalysisSubTab.Apps;
+    private ToolsSubTab _activeToolsTab = ToolsSubTab.Report;
+    private HomeScanTier _selectedHomeScanTier = HomeScanTier.Quick;
+    private bool _syncingNavigation;
+    private bool _themeSubscribed;
     private readonly ReadOnlySelfCheckService _selfCheckService = new();
     private CancellationTokenSource? _selfCheckCts;
     private SelfCheckProfile _selectedSelfCheckProfile = SelfCheckProfile.Basic;
@@ -136,16 +188,104 @@ public sealed class MainViewModel : ObservableObject
         _planBuilder = new CleanupPlanBuilder(_pathGuard);
 
         IsElevated = ElevationHelper.IsProcessElevated();
-        string rawVer = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.5.4";
+        string rawVer = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "2.6.0";
         AppVersion = $"v{rawVer}";
         WindowTitle = IsReadOnlyDiagnosticBuild
-            ? $"SpaceSniffer Cleaner {AppVersion}（只读诊断版） — 技师级磁盘深度诊断与报告"
-            : $"SpaceSniffer Cleaner {AppVersion} — 技师级磁盘深度诊断与安全清理";
+            ? $"SpaceMaster {AppVersion}（只读诊断版）"
+            : $"SpaceMaster {AppVersion}";
 
         RefreshDrivesCommand = new RelayCommand(RefreshDrives, () => !IsBusy);
         QuickScanCommand = new RelayCommand(() => _ = StartScanAsync(ScanProfileKind.Quick), () => !IsBusy && SelectedDrive != null);
         DeepScanCommand = new RelayCommand(() => _ = StartScanAsync(IsExhaustiveMode ? ScanProfileKind.Exhaustive : ScanProfileKind.Deep), () => !IsBusy && SelectedDrive != null);
         StartScanCommand = new RelayCommand(() => _ = StartScanAsync(IsExhaustiveMode ? ScanProfileKind.Exhaustive : ScanProfileKind.Deep), () => !IsBusy && SelectedDrive != null);
+        PrimaryScanCommand = new RelayCommand(() => _ = StartScanAsync(SelectedHomeScanTier switch
+        {
+            HomeScanTier.Quick => ScanProfileKind.Quick,
+            HomeScanTier.Exhaustive => ScanProfileKind.Exhaustive,
+            _ => ScanProfileKind.Deep
+        }), () => !IsBusy && SelectedDrive != null);
+        SelectHomeScanTierCommand = new RelayCommand(p =>
+        {
+            if (p is string s && Enum.TryParse<HomeScanTier>(s, ignoreCase: true, out HomeScanTier tier))
+            {
+                SelectedHomeScanTier = tier;
+            }
+            else if (p is HomeScanTier t)
+            {
+                SelectedHomeScanTier = t;
+            }
+        });
+        NavigateSectionCommand = new RelayCommand(p =>
+        {
+            if (p is string s && Enum.TryParse<NavSection>(s, ignoreCase: true, out NavSection sec))
+            {
+                ActiveNavSection = sec;
+            }
+            else if (p is NavSection section)
+            {
+                ActiveNavSection = section;
+            }
+        });
+        SelectCleanupTabCommand = new RelayCommand(p =>
+        {
+            if (p is string s && Enum.TryParse<CleanupSubTab>(s, ignoreCase: true, out CleanupSubTab tab))
+            {
+                ActiveNavSection = NavSection.Cleanup;
+                ActiveCleanupTab = tab;
+            }
+            else if (p is CleanupSubTab t)
+            {
+                ActiveNavSection = NavSection.Cleanup;
+                ActiveCleanupTab = t;
+            }
+        });
+        SelectAnalysisTabCommand = new RelayCommand(p =>
+        {
+            if (p is string s && Enum.TryParse<AnalysisSubTab>(s, ignoreCase: true, out AnalysisSubTab tab))
+            {
+                ActiveNavSection = NavSection.Analysis;
+                ActiveAnalysisTab = tab;
+            }
+            else if (p is AnalysisSubTab t)
+            {
+                ActiveNavSection = NavSection.Analysis;
+                ActiveAnalysisTab = t;
+            }
+        });
+        SelectToolsTabCommand = new RelayCommand(p =>
+        {
+            if (p is string s && Enum.TryParse<ToolsSubTab>(s, ignoreCase: true, out ToolsSubTab tab))
+            {
+                ActiveNavSection = NavSection.Tools;
+                ActiveToolsTab = tab;
+            }
+            else if (p is ToolsSubTab t)
+            {
+                ActiveNavSection = NavSection.Tools;
+                ActiveToolsTab = t;
+            }
+        });
+        OpenSettingsTabCommand = new RelayCommand(() =>
+        {
+            ActiveNavSection = NavSection.Tools;
+            ActiveToolsTab = ToolsSubTab.Settings;
+        });
+        OpenDiagnosticsTabCommand = new RelayCommand(() =>
+        {
+            ActiveNavSection = NavSection.Tools;
+            ActiveToolsTab = ToolsSubTab.Diagnostics;
+        });
+        SetThemeModeCommand = new RelayCommand(p =>
+        {
+            if (p is string s && Enum.TryParse<AppThemeMode>(s, ignoreCase: true, out AppThemeMode mode))
+            {
+                ThemeManager.SetThemeMode(mode);
+            }
+            else if (p is AppThemeMode m)
+            {
+                ThemeManager.SetThemeMode(m);
+            }
+        });
         RetrySpaceAnalysisCommand = new RelayCommand(() => _ = RetrySpaceAnalysisOnlyAsync(), () => !IsBusy && _lastScanReport != null && _lastScanEnvironment != null);
         CancelOperationCommand = new RelayCommand(CancelCurrentOperation, () => IsBusy);
         CancelAndUnlockDriveCommand = new RelayCommand(CancelCurrentOperation, () => IsBusy);
@@ -197,21 +337,29 @@ public sealed class MainViewModel : ObservableObject
                 OnPropertyChanged(nameof(ShowBusyScanningPlaceholder));
                 RaiseCommandStates();
             }
+            ActiveNavSection = NavSection.Tools;
+            ActiveToolsTab = ToolsSubTab.SelfCheck;
             SelectedTabIndex = 7;
             SelectedDiagnosticsSubTabIndex = 3;
+            NotifyNavigationStateChanged();
         });
         ReturnToHomeCommand = new RelayCommand(() =>
         {
             _showWorkspaceWithoutReport = false;
+            ActiveNavSection = NavSection.Scan;
             OnPropertyChanged(nameof(ShowWorkspaceTabs));
             OnPropertyChanged(nameof(ShowEmptyHome));
             OnPropertyChanged(nameof(ShowBusyScanningPlaceholder));
+            NotifyNavigationStateChanged();
             RaiseCommandStates();
         }, () => !IsBusy && !HasReport && _showWorkspaceWithoutReport);
         StartSelfCheckCommand = new RelayCommand(() => _ = RunSelfCheckAsync(), () => !IsSelfCheckRunning && !IsBusy && SelectedDrive != null);
         CancelSelfCheckCommand = new RelayCommand(RequestCancelSelfCheck, () => IsSelfCheckRunning && !_isSelfCheckCancelling);
         ExportAiAcceptanceBundleCommand = new RelayCommand(ExportAiAcceptanceBundleInteractive, () => _lastSelfCheckReport != null && !IsSelfCheckRunning);
         OpenAcceptanceBundleFolderCommand = new RelayCommand(OpenAcceptanceBundleFolder, () => !string.IsNullOrWhiteSpace(_lastAcceptanceZipPath));
+
+        ThemeManager.ThemeChanged += OnThemeManagerChanged;
+        _themeSubscribed = true;
 
         foreach (ManualCheckItem m in ReadOnlySelfCheckService.CreateDefaultManualChecklist())
         {
@@ -276,7 +424,31 @@ public sealed class MainViewModel : ObservableObject
     public int SelectedDiagnosticsSubTabIndex
     {
         get => _selectedDiagnosticsSubTabIndex;
-        set => SetProperty(ref _selectedDiagnosticsSubTabIndex, value);
+        set
+        {
+            if (SetProperty(ref _selectedDiagnosticsSubTabIndex, value) && !_syncingNavigation)
+            {
+                _syncingNavigation = true;
+                try
+                {
+                    if (_selectedTabIndex == 7)
+                    {
+                        ActiveToolsTab = value switch
+                        {
+                            0 => ToolsSubTab.ExternalTools,
+                            1 => ToolsSubTab.InstalledSoftware,
+                            2 => ToolsSubTab.ProtectedPaths,
+                            3 => ToolsSubTab.SelfCheck,
+                            _ => _activeToolsTab
+                        };
+                    }
+                }
+                finally
+                {
+                    _syncingNavigation = false;
+                }
+            }
+        }
     }
     public SelfCheckProfile SelectedSelfCheckProfile
     {
@@ -362,6 +534,8 @@ public sealed class MainViewModel : ObservableObject
                 }
                 OnPropertyChanged(nameof(IsSelectedDriveSystemDrive));
                 OnPropertyChanged(nameof(BusyScanningTitle));
+                OnPropertyChanged(nameof(PrimaryScanButtonText));
+                OnPropertyChanged(nameof(HeaderContextText));
                 bool hadPreviousTarget = !string.IsNullOrEmpty(prevRoot) || !string.IsNullOrEmpty(prevVol);
                 bool changedTarget = hadPreviousTarget &&
                                      (!string.Equals(prevRoot, value?.DriveRoot, StringComparison.OrdinalIgnoreCase) ||
@@ -412,13 +586,62 @@ public sealed class MainViewModel : ObservableObject
                 {
                     LargeFileThresholdMiB = 32;
                     DuplicateMinKiB = 256;
+                    if (_selectedHomeScanTier != HomeScanTier.Exhaustive)
+                    {
+                        _selectedHomeScanTier = HomeScanTier.Exhaustive;
+                        NotifyScanTierProperties();
+                    }
                 }
                 else
                 {
                     LargeFileThresholdMiB = 128;
                     DuplicateMinKiB = 2048;
+                    if (_selectedHomeScanTier == HomeScanTier.Exhaustive)
+                    {
+                        _selectedHomeScanTier = HomeScanTier.Quick;
+                        NotifyScanTierProperties();
+                    }
                 }
             }
+        }
+    }
+
+    public HomeScanTier SelectedHomeScanTier
+    {
+        get => _selectedHomeScanTier;
+        set
+        {
+            if (SetProperty(ref _selectedHomeScanTier, value))
+            {
+                if (value == HomeScanTier.Exhaustive && !_isExhaustiveMode)
+                {
+                    IsExhaustiveMode = true;
+                }
+                else if (value != HomeScanTier.Exhaustive && _isExhaustiveMode)
+                {
+                    IsExhaustiveMode = false;
+                }
+                NotifyScanTierProperties();
+            }
+        }
+    }
+
+    public bool IsQuickTierSelected => _selectedHomeScanTier == HomeScanTier.Quick;
+    public bool IsDeepTierSelected => _selectedHomeScanTier == HomeScanTier.Deep;
+    public bool IsExhaustiveTierSelected => _selectedHomeScanTier == HomeScanTier.Exhaustive;
+    public string PrimaryScanButtonText
+    {
+        get
+        {
+            string label = _selectedHomeScanTier switch
+            {
+                HomeScanTier.Deep => "深度",
+                HomeScanTier.Exhaustive => "穷举",
+                _ => "快速"
+            };
+            return SelectedDrive != null
+                ? $"开始{label}扫描 ({SelectedDrive.DriveLetter}:)"
+                : $"开始{label}扫描";
         }
     }
 
@@ -513,6 +736,10 @@ public sealed class MainViewModel : ObservableObject
                 OnPropertyChanged(nameof(ShowEmptyHome));
                 OnPropertyChanged(nameof(ShowWorkspaceTabs));
                 OnPropertyChanged(nameof(ShowBusyScanningPlaceholder));
+                OnPropertyChanged(nameof(ShowBackgroundScanStrip));
+                OnPropertyChanged(nameof(ShowScanningTelemetryView));
+                OnPropertyChanged(nameof(ShowHomeViewOnScanTab));
+                OnPropertyChanged(nameof(HeaderContextText));
                 OnPropertyChanged(nameof(BusyScanningTitle));
                 OnPropertyChanged(nameof(CanSubmitPlan));
                 RaiseCommandStates();
@@ -552,6 +779,169 @@ public sealed class MainViewModel : ObservableObject
     public bool ShowWorkspaceTabs => HasReport || _showWorkspaceWithoutReport;
     public bool ShowEmptyHome => !HasReport && !IsBusy && !_showWorkspaceWithoutReport;
     public bool ShowBusyScanningPlaceholder => IsBusy && !HasReport && !_showWorkspaceWithoutReport;
+    public bool ShowBackgroundScanStrip => IsBusy && _activeNavSection != NavSection.Scan;
+    public bool ShowScanningTelemetryView => IsBusy && _activeNavSection == NavSection.Scan;
+    public bool ShowHomeViewOnScanTab => _activeNavSection == NavSection.Scan && !IsBusy;
+
+    public NavSection ActiveNavSection
+    {
+        get => _activeNavSection;
+        set
+        {
+            if (SetProperty(ref _activeNavSection, value))
+            {
+                if (!_syncingNavigation)
+                {
+                    _syncingNavigation = true;
+                    try
+                    {
+                        SyncLegacyIndicesFromRoute();
+                    }
+                    finally
+                    {
+                        _syncingNavigation = false;
+                    }
+                }
+                NotifyNavigationStateChanged();
+            }
+        }
+    }
+
+    public bool IsScanSectionActive => _activeNavSection == NavSection.Scan;
+    public bool IsCleanupSectionActive => _activeNavSection == NavSection.Cleanup;
+    public bool IsAnalysisSectionActive => _activeNavSection == NavSection.Analysis;
+    public bool IsToolsSectionActive => _activeNavSection == NavSection.Tools;
+
+    public CleanupSubTab ActiveCleanupTab
+    {
+        get => _activeCleanupTab;
+        set
+        {
+            if (SetProperty(ref _activeCleanupTab, value))
+            {
+                if (!_syncingNavigation)
+                {
+                    _syncingNavigation = true;
+                    try
+                    {
+                        SyncLegacyIndicesFromRoute();
+                    }
+                    finally
+                    {
+                        _syncingNavigation = false;
+                    }
+                }
+                NotifyNavigationStateChanged();
+            }
+        }
+    }
+
+    public bool IsCleanupRecommendedActive => _activeCleanupTab == CleanupSubTab.Recommended;
+    public bool IsCleanupReviewActive => _activeCleanupTab == CleanupSubTab.Review;
+    public bool IsCleanupSelectedActive => _activeCleanupTab == CleanupSubTab.Selected;
+
+    public AnalysisSubTab ActiveAnalysisTab
+    {
+        get => _activeAnalysisTab;
+        set
+        {
+            if (SetProperty(ref _activeAnalysisTab, value))
+            {
+                if (!_syncingNavigation)
+                {
+                    _syncingNavigation = true;
+                    try
+                    {
+                        SyncLegacyIndicesFromRoute();
+                    }
+                    finally
+                    {
+                        _syncingNavigation = false;
+                    }
+                }
+                NotifyNavigationStateChanged();
+            }
+        }
+    }
+
+    public bool IsAnalysisAppsActive => _activeAnalysisTab == AnalysisSubTab.Apps;
+    public bool IsAnalysisIndexActive => _activeAnalysisTab == AnalysisSubTab.Index;
+    public bool IsAnalysisSpaceSnifferActive => _activeAnalysisTab == AnalysisSubTab.SpaceSniffer;
+    public bool IsAnalysisSmallClustersActive => _activeAnalysisTab == AnalysisSubTab.SmallClusters;
+    public bool IsAnalysisDuplicateDirsActive => _activeAnalysisTab == AnalysisSubTab.DuplicateDirs;
+    public bool IsAnalysisDuplicatesActive => _activeAnalysisTab == AnalysisSubTab.Duplicates;
+    public bool IsAnalysisOldFilesActive => _activeAnalysisTab == AnalysisSubTab.OldFiles;
+
+    public ToolsSubTab ActiveToolsTab
+    {
+        get => _activeToolsTab;
+        set
+        {
+            if (SetProperty(ref _activeToolsTab, value))
+            {
+                if (!_syncingNavigation)
+                {
+                    _syncingNavigation = true;
+                    try
+                    {
+                        SyncLegacyIndicesFromRoute();
+                    }
+                    finally
+                    {
+                        _syncingNavigation = false;
+                    }
+                }
+                NotifyNavigationStateChanged();
+            }
+        }
+    }
+
+    public bool IsToolsReportActive => _activeToolsTab == ToolsSubTab.Report;
+    public bool IsToolsSelfCheckActive => _activeToolsTab == ToolsSubTab.SelfCheck;
+    public bool IsToolsSettingsActive => _activeToolsTab == ToolsSubTab.Settings;
+    public bool IsToolsDiagnosticsActive => _activeToolsTab == ToolsSubTab.Diagnostics;
+    public bool IsToolsProtectedPathsActive => _activeToolsTab == ToolsSubTab.ProtectedPaths;
+    public bool IsToolsInstalledSoftwareActive => _activeToolsTab == ToolsSubTab.InstalledSoftware;
+    public bool IsToolsExternalToolsActive => _activeToolsTab == ToolsSubTab.ExternalTools;
+
+    public AppThemeMode CurrentThemeMode => ThemeManager.CurrentMode;
+    public bool IsThemeSystem => ThemeManager.CurrentMode == AppThemeMode.System;
+    public bool IsThemeLight => ThemeManager.CurrentMode == AppThemeMode.Light;
+    public bool IsThemeDark => ThemeManager.CurrentMode == AppThemeMode.Dark;
+    public string ThemeStatusText => ThemeManager.ThemeStatusText;
+
+    public string HeaderContextText
+    {
+        get
+        {
+            if (IsBusy && SelectedDrive != null)
+            {
+                return $"正在扫描 {SelectedDrive.DriveLetter}:";
+            }
+            if (HasReport && _lastScanReport != null)
+            {
+                string letter = string.IsNullOrWhiteSpace(_lastScanReport.TargetDriveRoot) ? "-" : _lastScanReport.TargetDriveRoot[..1];
+                string profileName = _lastScanEnvironment?.Profile?.DisplayName ?? "扫描";
+                return $"{letter}: · {profileName}";
+            }
+            if (SelectedDrive != null)
+            {
+                return string.IsNullOrWhiteSpace(SelectedDrive.VolumeLabel)
+                    ? $"当前目标 {SelectedDrive.DriveLetter}:"
+                    : $"当前目标 {SelectedDrive.DriveLetter}: ({SelectedDrive.VolumeLabel})";
+            }
+            return "未选择磁盘";
+        }
+    }
+
+    public int RecommendedCount => _allRecommendedRows.Count;
+    public int ReviewCount => _allReviewRows.Count;
+    public int SelectedCount => GetUniqueSelectedCandidates().Count;
+    public int DuplicatesCount => _allDuplicateRows.Count;
+    public int OldFilesCount => _allDeadFileRows.Count;
+    public bool HasCleanupNavBadge => HasReport && (SelectedCount > 0 || CleanupCandidates.Count > 0);
+    public bool CleanupNavBadgeIsAccent => SelectedCount > 0;
+    public string CleanupNavBadgeText => SelectedCount > 0 ? SelectedCount.ToString() : CleanupCandidates.Count.ToString();
     public string BusyScanningTitle => SelectedDrive != null
         ? $"正在只读扫描 {SelectedDrive.DriveRoot}（未修改任何文件）"
         : "正在执行只读磁盘分析（未修改任何文件）";
@@ -570,7 +960,61 @@ public sealed class MainViewModel : ObservableObject
     public int SelectedTabIndex
     {
         get => _selectedTabIndex;
-        set => SetProperty(ref _selectedTabIndex, value);
+        set
+        {
+            if (SetProperty(ref _selectedTabIndex, value) && !_syncingNavigation)
+            {
+                _syncingNavigation = true;
+                try
+                {
+                    switch (value)
+                    {
+                        case 0:
+                            ActiveNavSection = NavSection.Cleanup;
+                            ActiveCleanupTab = CleanupSubTab.Recommended;
+                            break;
+                        case 1:
+                            ActiveNavSection = NavSection.Cleanup;
+                            ActiveCleanupTab = CleanupSubTab.Review;
+                            break;
+                        case 2:
+                            ActiveNavSection = NavSection.Analysis;
+                            break;
+                        case 3:
+                            ActiveNavSection = NavSection.Analysis;
+                            ActiveAnalysisTab = AnalysisSubTab.Duplicates;
+                            break;
+                        case 4:
+                            ActiveNavSection = NavSection.Analysis;
+                            ActiveAnalysisTab = AnalysisSubTab.OldFiles;
+                            break;
+                        case 5:
+                            ActiveNavSection = NavSection.Cleanup;
+                            ActiveCleanupTab = CleanupSubTab.Selected;
+                            break;
+                        case 6:
+                            ActiveNavSection = NavSection.Tools;
+                            ActiveToolsTab = ToolsSubTab.Report;
+                            break;
+                        case 7:
+                            ActiveNavSection = NavSection.Tools;
+                            ActiveToolsTab = _selectedDiagnosticsSubTabIndex switch
+                            {
+                                0 => ToolsSubTab.ExternalTools,
+                                1 => ToolsSubTab.InstalledSoftware,
+                                2 => ToolsSubTab.ProtectedPaths,
+                                3 => ToolsSubTab.SelfCheck,
+                                _ => ToolsSubTab.SelfCheck
+                            };
+                            break;
+                    }
+                }
+                finally
+                {
+                    _syncingNavigation = false;
+                }
+            }
+        }
     }
 
     public CandidateRowViewModel? SelectedDetailCandidate
@@ -685,6 +1129,15 @@ public sealed class MainViewModel : ObservableObject
     public RelayCommand QuickScanCommand { get; }
     public RelayCommand DeepScanCommand { get; }
     public RelayCommand StartScanCommand { get; }
+    public RelayCommand PrimaryScanCommand { get; }
+    public RelayCommand SelectHomeScanTierCommand { get; }
+    public RelayCommand NavigateSectionCommand { get; }
+    public RelayCommand SelectCleanupTabCommand { get; }
+    public RelayCommand SelectAnalysisTabCommand { get; }
+    public RelayCommand SelectToolsTabCommand { get; }
+    public RelayCommand OpenSettingsTabCommand { get; }
+    public RelayCommand OpenDiagnosticsTabCommand { get; }
+    public RelayCommand SetThemeModeCommand { get; }
     public RelayCommand RetrySpaceAnalysisCommand { get; }
     public RelayCommand CancelOperationCommand { get; }
     public RelayCommand CancelAndUnlockDriveCommand { get; }
@@ -763,6 +1216,7 @@ public sealed class MainViewModel : ObservableObject
                     DriveLetter = letter,
                     VolumeLabel = di.VolumeLabel,
                     DriveTypeName = di.DriveType == DriveType.Removable ? "可移动磁盘" : "本地磁盘",
+                    FileSystemFormat = SafeGetDriveFormat(di),
                     TotalBytes = di.TotalSize,
                     FreeBytes = di.AvailableFreeSpace,
                     VolumeId = vol.CompositeId,
@@ -916,6 +1370,7 @@ public sealed class MainViewModel : ObservableObject
         BumpSelectionRevision(invalidatePlan: true);
         _hasActiveScanMismatch = true;
         _showWorkspaceWithoutReport = false;
+        ActiveNavSection = NavSection.Scan;
         ClearAllResultCollections();
         IsProgressIndeterminate = false;
         ProgressPercent = 0;
@@ -1005,6 +1460,7 @@ public sealed class MainViewModel : ObservableObject
         ProgressPercent = 0;
         HasUnfinishedSpaceAnalysis = false;
         _hasActiveScanMismatch = false;
+        ActiveNavSection = NavSection.Scan;
 
         ScanProfile profile = BuildEffectiveProfile(profileKind);
         string targetDriveRoot = SelectedDrive.DriveRoot;
@@ -1069,6 +1525,11 @@ public sealed class MainViewModel : ObservableObject
                     : "未发现可自动推荐清理的已知缓存项。")
                 : string.Empty;
             OnPropertyChanged(nameof(HasNoRecommendedRows));
+            if (ActiveNavSection == NavSection.Scan)
+            {
+                ActiveNavSection = NavSection.Cleanup;
+                ActiveCleanupTab = CleanupSubTab.Recommended;
+            }
             NotifyReportStateChanged();
         }
         catch (OperationCanceledException)
@@ -1578,6 +2039,10 @@ public sealed class MainViewModel : ObservableObject
         OnPropertyChanged(nameof(HasAnySelected));
         OnPropertyChanged(nameof(CanSubmitPlan));
         OnPropertyChanged(nameof(SelectedTabHeader));
+        OnPropertyChanged(nameof(SelectedCount));
+        OnPropertyChanged(nameof(HasCleanupNavBadge));
+        OnPropertyChanged(nameof(CleanupNavBadgeIsAccent));
+        OnPropertyChanged(nameof(CleanupNavBadgeText));
     }
 
     public void SelectRecommendedOnly()
@@ -2395,10 +2860,144 @@ public sealed class MainViewModel : ObservableObject
         OnPropertyChanged(nameof(ShowWorkspaceTabs));
         OnPropertyChanged(nameof(ShowEmptyHome));
         OnPropertyChanged(nameof(ShowBusyScanningPlaceholder));
+        OnPropertyChanged(nameof(ShowBackgroundScanStrip));
+        OnPropertyChanged(nameof(ShowScanningTelemetryView));
+        OnPropertyChanged(nameof(ShowHomeViewOnScanTab));
+        OnPropertyChanged(nameof(HeaderContextText));
+        OnPropertyChanged(nameof(ShowBackgroundScanStrip));
+        OnPropertyChanged(nameof(ShowScanningTelemetryView));
+        OnPropertyChanged(nameof(ShowHomeViewOnScanTab));
+        OnPropertyChanged(nameof(HeaderContextText));
+        OnPropertyChanged(nameof(RecommendedCount));
+        OnPropertyChanged(nameof(ReviewCount));
+        OnPropertyChanged(nameof(SelectedCount));
+        OnPropertyChanged(nameof(DuplicatesCount));
+        OnPropertyChanged(nameof(OldFilesCount));
+        OnPropertyChanged(nameof(HasCleanupNavBadge));
+        OnPropertyChanged(nameof(CleanupNavBadgeIsAccent));
+        OnPropertyChanged(nameof(CleanupNavBadgeText));
         OnPropertyChanged(nameof(HasAnySelected));
         OnPropertyChanged(nameof(CanSubmitPlan));
         OnPropertyChanged(nameof(SelectedTabHeader));
         RaiseCommandStates();
+    }
+
+    private void SyncLegacyIndicesFromRoute()
+    {
+        switch (_activeNavSection)
+        {
+            case NavSection.Cleanup:
+                SelectedTabIndex = _activeCleanupTab switch
+                {
+                    CleanupSubTab.Review => 1,
+                    CleanupSubTab.Selected => 5,
+                    _ => 0
+                };
+                break;
+            case NavSection.Analysis:
+                SelectedTabIndex = _activeAnalysisTab switch
+                {
+                    AnalysisSubTab.Duplicates => 3,
+                    AnalysisSubTab.OldFiles => 4,
+                    _ => 2
+                };
+                break;
+            case NavSection.Tools:
+                switch (_activeToolsTab)
+                {
+                    case ToolsSubTab.Report:
+                        SelectedTabIndex = 6;
+                        break;
+                    case ToolsSubTab.SelfCheck:
+                        SelectedTabIndex = 7;
+                        SelectedDiagnosticsSubTabIndex = 3;
+                        break;
+                    case ToolsSubTab.ProtectedPaths:
+                        SelectedTabIndex = 7;
+                        SelectedDiagnosticsSubTabIndex = 2;
+                        break;
+                    case ToolsSubTab.InstalledSoftware:
+                        SelectedTabIndex = 7;
+                        SelectedDiagnosticsSubTabIndex = 1;
+                        break;
+                    case ToolsSubTab.ExternalTools:
+                        SelectedTabIndex = 7;
+                        SelectedDiagnosticsSubTabIndex = 0;
+                        break;
+                    default:
+                        SelectedTabIndex = 7;
+                        break;
+                }
+                break;
+        }
+    }
+
+    private void NotifyNavigationStateChanged()
+    {
+        OnPropertyChanged(nameof(IsScanSectionActive));
+        OnPropertyChanged(nameof(IsCleanupSectionActive));
+        OnPropertyChanged(nameof(IsAnalysisSectionActive));
+        OnPropertyChanged(nameof(IsToolsSectionActive));
+        OnPropertyChanged(nameof(IsCleanupRecommendedActive));
+        OnPropertyChanged(nameof(IsCleanupReviewActive));
+        OnPropertyChanged(nameof(IsCleanupSelectedActive));
+        OnPropertyChanged(nameof(IsAnalysisAppsActive));
+        OnPropertyChanged(nameof(IsAnalysisIndexActive));
+        OnPropertyChanged(nameof(IsAnalysisSpaceSnifferActive));
+        OnPropertyChanged(nameof(IsAnalysisSmallClustersActive));
+        OnPropertyChanged(nameof(IsAnalysisDuplicateDirsActive));
+        OnPropertyChanged(nameof(IsAnalysisDuplicatesActive));
+        OnPropertyChanged(nameof(IsAnalysisOldFilesActive));
+        OnPropertyChanged(nameof(IsToolsReportActive));
+        OnPropertyChanged(nameof(IsToolsSelfCheckActive));
+        OnPropertyChanged(nameof(IsToolsSettingsActive));
+        OnPropertyChanged(nameof(IsToolsDiagnosticsActive));
+        OnPropertyChanged(nameof(IsToolsProtectedPathsActive));
+        OnPropertyChanged(nameof(IsToolsInstalledSoftwareActive));
+        OnPropertyChanged(nameof(IsToolsExternalToolsActive));
+        OnPropertyChanged(nameof(ShowBackgroundScanStrip));
+        OnPropertyChanged(nameof(ShowScanningTelemetryView));
+        OnPropertyChanged(nameof(ShowHomeViewOnScanTab));
+        OnPropertyChanged(nameof(HeaderContextText));
+    }
+
+    private void NotifyScanTierProperties()
+    {
+        OnPropertyChanged(nameof(SelectedHomeScanTier));
+        OnPropertyChanged(nameof(IsQuickTierSelected));
+        OnPropertyChanged(nameof(IsDeepTierSelected));
+        OnPropertyChanged(nameof(IsExhaustiveTierSelected));
+        OnPropertyChanged(nameof(PrimaryScanButtonText));
+    }
+
+    private void OnThemeManagerChanged(object? sender, EventArgs e)
+    {
+        OnPropertyChanged(nameof(CurrentThemeMode));
+        OnPropertyChanged(nameof(IsThemeSystem));
+        OnPropertyChanged(nameof(IsThemeLight));
+        OnPropertyChanged(nameof(IsThemeDark));
+        OnPropertyChanged(nameof(ThemeStatusText));
+    }
+
+    public void CleanupSubscriptions()
+    {
+        if (_themeSubscribed)
+        {
+            ThemeManager.ThemeChanged -= OnThemeManagerChanged;
+            _themeSubscribed = false;
+        }
+    }
+
+    private static string SafeGetDriveFormat(DriveInfo di)
+    {
+        try
+        {
+            return di.DriveFormat ?? string.Empty;
+        }
+        catch
+        {
+            return string.Empty;
+        }
     }
 
     private void RaiseCommandStates()
@@ -2407,6 +3006,7 @@ public sealed class MainViewModel : ObservableObject
         QuickScanCommand.RaiseCanExecuteChanged();
         DeepScanCommand.RaiseCanExecuteChanged();
         StartScanCommand.RaiseCanExecuteChanged();
+        PrimaryScanCommand.RaiseCanExecuteChanged();
         RetrySpaceAnalysisCommand.RaiseCanExecuteChanged();
         CancelOperationCommand.RaiseCanExecuteChanged();
         CancelAndUnlockDriveCommand.RaiseCanExecuteChanged();

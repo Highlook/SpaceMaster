@@ -2,6 +2,7 @@ using System.IO;
 using System.Text;
 using System.Windows;
 using System.Windows.Threading;
+using SpaceSnifferCleaner.App.Themes;
 using SpaceSnifferCleaner.Core.Execution;
 
 namespace SpaceSnifferCleaner.App;
@@ -14,6 +15,8 @@ public partial class App : Application
     {
         base.OnStartup(e);
 
+        ThemeManager.Initialize();
+
         DispatcherUnhandledException += OnDispatcherUnhandledException;
         AppDomain.CurrentDomain.UnhandledException += OnDomainUnhandledException;
         TaskScheduler.UnobservedTaskException += OnUnobservedTaskException;
@@ -23,6 +26,12 @@ public partial class App : Application
         var mainWindow = new MainWindow(InitialDriveArgument);
         MainWindow = mainWindow;
         mainWindow.Show();
+    }
+
+    protected override void OnExit(ExitEventArgs e)
+    {
+        ThemeManager.Shutdown();
+        base.OnExit(e);
     }
 
     public static string? ParseDriveArgument(string[] args)
@@ -54,7 +63,7 @@ public partial class App : Application
         string logPath = LogUnhandledException("DispatcherUnhandledException", e.Exception);
         MessageBox.Show(
             $"发生未处理界面异常：{e.Exception.Message}\n\n错误日志已保存至：\n{logPath}",
-            "SpaceSniffer Cleaner 错误",
+            "SpaceMaster 错误",
             MessageBoxButton.OK,
             MessageBoxImage.Error);
         e.Handled = true;

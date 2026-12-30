@@ -4,7 +4,7 @@
 
 [English](#english) ｜ [概览](#概览) ｜ [快速开始](#快速开始) ｜ [更新日志](#更新日志) ｜ [安全模型](#安全模型) ｜ [版本历史](#版本历史)
 
-![version](https://img.shields.io/badge/version-2.5.4-2563eb)
+![version](https://img.shields.io/badge/version-2.6.0-2563eb)
 ![platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0ea5e9)
 ![dotnet](https://img.shields.io/badge/.NET-8%20WPF-512bd4)
 ![tests](https://img.shields.io/badge/tests-681%20passing-16a34a)
@@ -29,8 +29,8 @@
 
 ## 快速开始
 
-1. 在 [Releases](https://github.com/Highlook/SpaceMaster/releases/latest) 下载 `SpaceMaster-v2.5.4-win-x64.zip`（约 70 MB）。
-2. 解压到 U 盘或本地任意目录，运行 `SpaceSnifferCleaner.exe`，普通用户权限即可启动。
+1. 在 [Releases](https://github.com/Highlook/SpaceMaster/releases/latest) 下载 `SpaceMaster-v2.6.0-win-x64.zip`（约 70 MB）。
+2. 解压到 U 盘或本地任意目录，运行 `SpaceMaster.exe`，普通用户权限即可启动。
 3. 选择磁盘 → 快速扫描或深度分析 → 核对计划（只读）→ 执行确认 → 查看执行报告。
 
 涉及管理员权限的系统维护项（Windows 更新缓存、传递优化、还原点、DISM 组件清理）在界面中单独分组，默认不勾选，且须与普通文件回收分批执行。
@@ -125,7 +125,7 @@
 
 ```text
 SpaceMaster/
-├── Directory.Build.props                 # 统一版本号（2.5.4）与只读构建开关
+├── Directory.Build.props                 # 统一版本号（2.6.0）与只读构建开关
 ├── SpaceSnifferCleaner.sln
 ├── build/publish-portable.ps1            # 便携版发布脚本（支持 -ReadOnlyCandidate）
 ├── src/
@@ -136,7 +136,7 @@ SpaceMaster/
 │   │   ├── SpaceSniffer/                 # 定位、导出解析与进程调用
 │   │   ├── Analyzers/                    # 内置索引、应用归属、DISM、重复/旧文件、AI/虚拟盘、快照差分
 │   │   └── Execution/                    # 选择与计划引擎、回收站、执行器、审计与脱敏报告
-│   ├── SpaceSnifferCleaner.App/          # WPF 桌面端（SpaceSnifferCleaner.exe）
+│   ├── SpaceSnifferCleaner.App/          # WPF 桌面端（SpaceMaster.exe）
 │   └── SpaceSnifferCleaner.Cli/          # 只读命令行诊断（SpaceSnifferCleaner.Cli.exe）
 └── tests/
     ├── SpaceSnifferCleaner.Tests/        # Core 与 CLI（非集成用例）
@@ -155,10 +155,10 @@ dotnet build .\SpaceSnifferCleaner.sln -c Release
 dotnet test .\SpaceSnifferCleaner.sln -c Release --no-build --filter "FullyQualifiedName!~RealDriveDryRunTests&FullyQualifiedName!~SpaceSnifferRunner_KillsProcessTreeOnTimeout_WhenExecutableAvailable"
 
 # 打包标准便携版
-powershell -ExecutionPolicy Bypass -File .\build\publish-portable.ps1 -Configuration Release -Runtime win-x64 -OutputDir ".\dist\SpaceSnifferCleaner-v2.5.4-win-x64"
+powershell -ExecutionPolicy Bypass -File .\build\publish-portable.ps1 -Configuration Release -Runtime win-x64 -OutputDir ".\dist\SpaceMaster-v2.6.0-win-x64"
 
 # 打包只读诊断候选版（零写入能力，本地自用）
-powershell -ExecutionPolicy Bypass -File .\build\publish-portable.ps1 -Configuration Release -Runtime win-x64 -OutputDir ".\dist\SpaceSnifferCleaner-v2.5.4-readonly-win-x64" -ReadOnlyCandidate
+powershell -ExecutionPolicy Bypass -File .\build\publish-portable.ps1 -Configuration Release -Runtime win-x64 -OutputDir ".\dist\SpaceMaster-v2.6.0-readonly-win-x64" -ReadOnlyCandidate
 ```
 
 环境要求：.NET 8 SDK、Windows 10/11 x64。发布包自带运行时，目标机无需安装 .NET。
@@ -195,7 +195,7 @@ SpaceSnifferCleaner.Cli.exe --scan --drive C --profile deep --dry-run --report C
 
 ## 使用流程
 
-1. 解压后运行 `SpaceSnifferCleaner.exe`；需要系统维护时，在「诊断与保护」页点击“以管理员身份重启”。
+1. 解压后运行 `SpaceMaster.exe`；需要系统维护时，在「报告与工具 → 诊断信息」页点击“以管理员身份重启”。
 2. 选择磁盘，执行快速扫描或深度分析（可勾选“技师穷举模式”）。
 3. 在 7 个工作流页（推荐清理 / 需核实 / 占用分析 / 重复组 / 旧文件 / 已选 / 诊断与保护）逐项核对，可排除目录或指定保留副本。
 4. 核对计划：查看只读分桶统计（可执行量、待确认、需权限、安全拦截、剪枝与跳过计数），确认后进入独立的执行确认。
@@ -264,7 +264,7 @@ Passing automated tests only shows that the isolated fixtures and simulated inte
 ### Quick start
 
 1. Download `SpaceMaster-v2.5.1-win-x64.zip` from [Releases](https://github.com/Highlook/SpaceMaster/releases/latest).
-2. Extract anywhere (a USB drive works) and run `SpaceSnifferCleaner.exe`.
+2. Extract anywhere (a USB drive works) and run `SpaceMaster.exe`.
 3. Select a drive → Quick Scan or Deep Analysis → Review Plan (read-only) → separate execution confirmation → Execution Report.
 
 ### CLI (strictly read-only)
