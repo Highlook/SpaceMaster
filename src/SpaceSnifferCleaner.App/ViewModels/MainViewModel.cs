@@ -166,6 +166,10 @@ public sealed class MainViewModel : ObservableObject
     private bool _isScanStalled;
     private string _scanStallText = string.Empty;
     private string _backgroundScanStripText = "正在扫描…";
+    private bool _hasMixConflictInSelection;
+    private bool _hasRemainingDeferredBatch;
+    private int _remainingDeferredBatchCount;
+    private string _remainingDeferredBatchSummary = string.Empty;
     private readonly ReadOnlySelfCheckService _selfCheckService = new();
     private CancellationTokenSource? _selfCheckCts;
     private SelfCheckProfile _selectedSelfCheckProfile = SelfCheckProfile.Basic;
@@ -327,8 +331,19 @@ public sealed class MainViewModel : ObservableObject
         DryRunPreviewCommand = new RelayCommand(() => _ = OpenReadOnlyPlanReviewAsync(), () => CanSubmitPlan);
         ExecuteCleanupCommand = new RelayCommand(() => _ = ExecuteAfterConfirmationAsync(), () => !IsReadOnlyDiagnosticBuild && CanSubmitPlan);
 
-        ExcludeItemCommand = new RelayCommand(p => ExcludePath((p as CandidateRowViewModel)?.Item.TargetPath ?? (p as string)), p => !string.IsNullOrWhiteSpace((p as CandidateRowViewModel)?.Item.TargetPath ?? (p as string)));
-        ExcludeParentDirCommand = new RelayCommand(p => ExcludeParentDirectory((p as CandidateRowViewModel)?.Item.TargetPath ?? (p as string)), p => !string.IsNullOrWhiteSpace((p as CandidateRowViewModel)?.Item.TargetPath ?? (p as string)));
+        ExcludeItemCommand = new RelayCommand(
+            p => ExcludePath((p as CandidateRowViewModel)?.Item.TargetPath ?? (p as string)),
+            p => p is CandidateRowViewModel row
+                ? row.CanExcludeThisItem
+                : !string.IsNullOrWhiteSpace(p as string));
+        ExcludeParentDirCommand = new RelayCommand(
+            p => ExcludeParentDirectory((p as CandidateRowViewModel)?.Item.TargetPath ?? (p as string)),
+            p => p is CandidateRowViewModel row
+                ? row.CanExcludeParentFolder
+                : !string.IsNullOrWhiteSpace(p as string) && CandidateRowViewModel.GetSafeParentDirectory(p as string) != null);
+        ContinueNextBatchCommand = new RelayCommand(
+            () => _ = OpenReadOnlyPlanReviewAsync(),
+            () => HasRemainingDeferredBatch && CanSubmitPlan && !IsReadOnlyDiagnosticBuild);
         RemoveExclusionCommand = new RelayCommand(p => RemoveExclusion(p as string));
         CopyPathCommand = new RelayCommand(p => CopyPathToClipboard(p as string), p => !string.IsNullOrWhiteSpace(p as string));
 
@@ -1255,6 +1270,49 @@ public sealed class MainViewModel : ObservableObject
     public RelayCommand ExecuteCleanupCommand { get; }
     public RelayCommand ExcludeItemCommand { get; }
     public RelayCommand ExcludeParentDirCommand { get; }
+    public RelayCommand ContinueNextBatchCommand { get; }
+
+    public bool HasMixConflictInSelection
+    {
+        get => _hasMixConflictInSelection;
+        private set => SetProperty(ref _hasMixConflictInSelection, value);
+    }
+
+    public bool HasRemainingDeferredBatch
+    {
+        get => _hasRemainingDeferredBatch;
+        private set
+        {
+            if (SetProperty(ref _hasRemainingDeferredBatch, value))
+            {
+                ContinueNextBatchCommand?.RaiseCanExecuteChanged();
+            }
+        }
+    }
+
+    public int RemainingDeferredBatchCount
+    {
+        get => _remainingDeferredBatchCount;
+        private set
+        {
+            if (SetProperty(ref _remainingDeferredBatchCount, value))
+            {
+                OnPropertyChanged(nameof(ContinueNextBatchButtonText));
+            }
+        }
+    }
+
+    public string RemainingDeferredBatchSummary
+    {
+        get => _remainingDeferredBatchSummary;
+        private set => SetProperty(ref _remainingDeferredBatchSummary, value);
+    }
+
+    public string ContinueNextBatchButtonText => $"继续处理下一批 ({RemainingDeferredBatchCount})";
+
+    public string ReviewPlanButtonText => IsReadOnlyDiagnosticBuild
+        ? (SelectedCount > 0 ? $"只读核对计划 ({SelectedCount})" : "只读核对计划")
+        : (SelectedCount > 0 ? $"核对计划 ({SelectedCount})" : "核对计划");
     public RelayCommand RemoveExclusionCommand { get; }
     public RelayCommand CopyPathCommand { get; }
     public RelayCommand PrevPageCommand { get; }
@@ -1475,6 +1533,9 @@ public sealed class MainViewModel : ObservableObject
         BumpSelectionRevision(invalidatePlan: true);
         _hasActiveScanMismatch = true;
         _showWorkspaceWithoutReport = false;
+        HasRemainingDeferredBatch = false;
+        RemainingDeferredBatchCount = 0;
+        RemainingDeferredBatchSummary = string.Empty;
         ActiveNavSection = NavSection.Scan;
         ClearAllResultCollections();
         IsProgressIndeterminate = false;
@@ -2134,20 +2195,40 @@ public sealed class MainViewModel : ObservableObject
     private void RecalculateSelectedSummary()
     {
         IReadOnlyList<ScanCandidateItem> uniqueSelected = GetUniqueSelectedCandidates();
-        long uniqueBytes = _selectionStore.ComputeSummary(GetAllKnownCandidateItems()).UniqueLogicalBytes;
-        int confirmCount = uniqueSelected.Count(c => c.RequiresExplicitSelection || c.SpecialHandler != SpecialHandlerKind.None);
+        var ordinaryItems = uniqueSelected.Where(c => c.SpecialHandler == SpecialHandlerKind.None).ToArray();
+        var maintItems = uniqueSelected.Where(c => c.SpecialHandler != SpecialHandlerKind.None).ToArray();
+        long ordinaryLogical = ordinaryItems.Sum(c => Math.Max(0L, c.EstimatedBytes));
+        long maintLogical = maintItems.Sum(c => Math.Max(0L, c.EstimatedBytes));
+        bool hasMixConflict = ordinaryItems.Length > 0 && maintItems.Any(m => m.SpecialHandler != SpecialHandlerKind.WindowsOld);
+        HasMixConflictInSelection = hasMixConflict;
 
-        if (_lastReadOnlyPlan != null &&
-            _lastReadOnlyPlan.IsValid &&
-            _lastReadOnlyPlan.SelectionRevision == Volatile.Read(ref _selectionRevision))
+        if (uniqueSelected.Count == 0)
         {
-            SelectedSummaryText =
-                $"{SelectedDrive?.DriveLetter ?? "-"}: 已选 {uniqueSelected.Count} 项（已核对唯一量 {AuditReportWriter.FormatBytes(_lastReadOnlyPlan.RawSelectedUniqueBytes)}）· 待确认 {_lastReadOnlyPlan.PendingConfirmationCount} · 拟移入回收站 {AuditReportWriter.FormatBytes(_lastReadOnlyPlan.PlannedRecycleBytes)} · 预计立即释放 {AuditReportWriter.FormatBytes(_lastReadOnlyPlan.PlannedImmediateReleaseBytes)}";
+            SelectedSummaryText = "已选 0 项";
+            HasRemainingDeferredBatch = false;
+            RemainingDeferredBatchCount = 0;
+            RemainingDeferredBatchSummary = string.Empty;
         }
         else
         {
-            SelectedSummaryText =
-                $"{SelectedDrive?.DriveLetter ?? "-"}: 已选 {uniqueSelected.Count} 项（待去重估算 {AuditReportWriter.FormatBytes(uniqueBytes)}）· 待确认 {confirmCount} · 核对后确定拟回收与立即释放量";
+            var parts = new List<string>(2);
+            if (ordinaryLogical > 0)
+            {
+                parts.Add($"拟移入回收站 {AuditReportWriter.FormatBytes(ordinaryLogical)}");
+            }
+            if (maintLogical > 0)
+            {
+                parts.Add($"独立维护估算 {AuditReportWriter.FormatBytes(maintLogical)}");
+            }
+            if (parts.Count == 0)
+            {
+                parts.Add("待核对");
+            }
+            bool hasCurrentPlan = _lastReadOnlyPlan != null &&
+                                  _lastReadOnlyPlan.IsValid &&
+                                  _lastReadOnlyPlan.SelectionRevision == Volatile.Read(ref _selectionRevision);
+            string suffix = hasCurrentPlan ? string.Empty : "（待去重估算）";
+            SelectedSummaryText = $"已选 {uniqueSelected.Count} 项 · {string.Join(" · ", parts)}{suffix}";
         }
 
         int visibleSelected = RecommendedRows.Concat(ReviewRows).Count(r => r.IsSelected);
@@ -2160,9 +2241,11 @@ public sealed class MainViewModel : ObservableObject
         OnPropertyChanged(nameof(CanSubmitPlan));
         OnPropertyChanged(nameof(SelectedTabHeader));
         OnPropertyChanged(nameof(SelectedCount));
+        OnPropertyChanged(nameof(ReviewPlanButtonText));
         OnPropertyChanged(nameof(HasCleanupNavBadge));
         OnPropertyChanged(nameof(CleanupNavBadgeIsAccent));
         OnPropertyChanged(nameof(CleanupNavBadgeText));
+        ContinueNextBatchCommand?.RaiseCanExecuteChanged();
     }
 
     public void SelectRecommendedOnly()
@@ -2224,11 +2307,13 @@ public sealed class MainViewModel : ObservableObject
     public void ExcludeParentDirectory(string? path)
     {
         if (string.IsNullOrWhiteSpace(path)) return;
-        string? parent = Path.GetDirectoryName(ProtectedPathCatalog.CanonicalizePath(path));
-        if (!string.IsNullOrEmpty(parent))
+        string? parent = CandidateRowViewModel.GetSafeParentDirectory(ProtectedPathCatalog.CanonicalizePath(path));
+        if (string.IsNullOrEmpty(parent) || CandidateRowViewModel.IsDriveRootString(parent))
         {
-            ExcludePath(parent);
+            StatusMessage = "根目录不可作为整盘排除项。";
+            return;
         }
+        ExcludePath(parent);
     }
 
     public void RemoveExclusion(string? path)
@@ -2433,7 +2518,7 @@ public sealed class MainViewModel : ObservableObject
         _lastReadOnlyPlan = plan;
         RecalculateSelectedSummary();
 
-        if (!plan.IsValid)
+        if (!plan.IsValid && !plan.HasRecycleAndEmptyConflict)
         {
             NotifyErrorCallback?.Invoke("计划已被安全拦截", plan.RejectionMessage ?? "无法生成有效清理计划。");
             StatusMessage = plan.RejectionMessage ?? "计划无效。";
@@ -2447,7 +2532,9 @@ public sealed class MainViewModel : ObservableObject
             VolumeLabel = SelectedDrive.VolumeLabel,
             ScanTimestampUtc = capturedReport.TimestampUtc,
             SelectedCount = snapshotSelected.Length,
-            EstimatedReclaimBytes = plan.ExecutableUniqueBytes,
+            EstimatedReclaimBytes = plan.HasRecycleAndEmptyConflict
+                ? snapshotSelected.Sum(c => Math.Max(0L, c.EstimatedBytes))
+                : plan.ExecutableUniqueBytes,
             HighRiskItems = snapshotSelected.Where(c => c.RequiresExplicitSelection || c.SpecialHandler != SpecialHandlerKind.None).ToArray(),
             ElevationRequiredItems = snapshotSelected.Where(c => c.RequiresElevation).ToArray(),
             IsProcessElevated = IsElevated,
@@ -2457,7 +2544,10 @@ public sealed class MainViewModel : ObservableObject
             Plan = plan,
             PreviewPolicyPlan = CreatePolicyPreviewCallback(plan, snapshotSelected),
             L1DeletionMode = DeletionMode.MoveToRecycleBin,
-            L2DeletionMode = DeletionMode.MoveToRecycleBin
+            L2DeletionMode = DeletionMode.MoveToRecycleBin,
+            HasMixBatchConflict = plan.HasRecycleAndEmptyConflict,
+            SelectedItemsSnapshot = snapshotSelected,
+            ExportReadOnlyReportAction = ExportClientReport
         };
 
         ConfirmationDialogModel? res = ConfirmCleanupCallback?.Invoke(reviewModel);
@@ -2593,7 +2683,7 @@ public sealed class MainViewModel : ObservableObject
             }
         }
 
-        if (!frozenBasePlan.IsValid)
+        if (!frozenBasePlan.IsValid && !frozenBasePlan.HasRecycleAndEmptyConflict)
         {
             NotifyErrorCallback?.Invoke("执行被拒绝", frozenBasePlan.RejectionMessage ?? "计划无效。");
             return;
@@ -2605,7 +2695,9 @@ public sealed class MainViewModel : ObservableObject
             VolumeLabel = SelectedDrive.VolumeLabel,
             ScanTimestampUtc = capturedReport.TimestampUtc,
             SelectedCount = boundSelected.Count,
-            EstimatedReclaimBytes = frozenBasePlan.ExecutableUniqueBytes,
+            EstimatedReclaimBytes = frozenBasePlan.HasRecycleAndEmptyConflict
+                ? boundSelected.Sum(c => Math.Max(0L, c.EstimatedBytes))
+                : frozenBasePlan.ExecutableUniqueBytes,
             HighRiskItems = boundSelected.Where(c => c.RequiresExplicitSelection || c.SpecialHandler != SpecialHandlerKind.None).ToArray(),
             ElevationRequiredItems = boundSelected.Where(c => c.RequiresElevation).ToArray(),
             IsProcessElevated = IsElevated,
@@ -2617,7 +2709,9 @@ public sealed class MainViewModel : ObservableObject
             L1DeletionMode = DeletionMode.MoveToRecycleBin,
             L2DeletionMode = DeletionMode.MoveToRecycleBin,
             AllowPermanentFallbackForLongPaths = false,
-            ExplicitHighRiskConfirmed = false
+            ExplicitHighRiskConfirmed = false,
+            HasMixBatchConflict = frozenBasePlan.HasRecycleAndEmptyConflict,
+            SelectedItemsSnapshot = boundSelected
         };
 
         if (ConfirmCleanupCallback == null) return;
@@ -2638,16 +2732,56 @@ public sealed class MainViewModel : ObservableObject
             return;
         }
 
-        // B01 + B02 + Risk 2: Apply confirmed policy & LATEST exclusions ONLY to frozen manifest (NEVER re-expands directories!)
+        // M3: Centered batch-split partitioning — execute ONLY chosen batch cleanly through CleanupPlanBuilder
         ScanEnvironmentContext latestEnv = GetEffectiveScanEnvironment()!;
         bool permVerifiedOnly = confirmed.ExplicitPermanentVerifiedCacheConfirmed;
         DeletionMode effectiveL1 = permVerifiedOnly ? DeletionMode.PermanentDelete : confirmed.L1DeletionMode;
         DeletionMode effectiveL2 = confirmed.L2DeletionMode;
 
+        IReadOnlyList<ScanCandidateItem> executionItems = boundSelected;
+        ScanCandidateItem[] deferredItems = [];
+        CleanupPlan basePlanForPolicy = frozenBasePlan;
+
+        if (confirmed.ChosenBatchSplit != BatchSplitChoice.None)
+        {
+            if (confirmed.ChosenBatchSplit == BatchSplitChoice.OrdinaryOnly)
+            {
+                executionItems = boundSelected.Where(c => c.SpecialHandler == SpecialHandlerKind.None).ToArray();
+                deferredItems = boundSelected.Where(c => c.SpecialHandler != SpecialHandlerKind.None).ToArray();
+            }
+            else
+            {
+                executionItems = boundSelected.Where(c => c.SpecialHandler != SpecialHandlerKind.None).ToArray();
+                deferredItems = boundSelected.Where(c => c.SpecialHandler == SpecialHandlerKind.None).ToArray();
+                permVerifiedOnly = false;
+                effectiveL1 = DeletionMode.MoveToRecycleBin;
+            }
+
+            if (executionItems.Count == 0)
+            {
+                StatusMessage = "所选批次为空，未执行任何操作。";
+                return;
+            }
+
+            basePlanForPolicy = _planBuilder.BuildPlan(
+                env: latestEnv,
+                selectedItems: executionItems,
+                installedApps: capturedReport.InstalledSoftware,
+                l1DeletionMode: DeletionMode.MoveToRecycleBin,
+                l2DeletionMode: DeletionMode.MoveToRecycleBin,
+                explicitHighRiskConfirmed: false,
+                session: capturedReport.Session,
+                activeTargetDriveRoot: capturedDriveRoot,
+                activeVolumeId: capturedVolumeId,
+                duplicateGroups: capturedReport.DuplicateGroups,
+                retainedCopyOverrides: boundRetained,
+                selectionRevision: boundRev);
+        }
+
         CleanupPlan finalApprovedPlan = _planBuilder.ApplyConfirmedPolicyToFrozenPlan(
-            frozenPlan: frozenBasePlan,
+            frozenPlan: basePlanForPolicy,
             latestEnv: latestEnv,
-            selectedItems: boundSelected,
+            selectedItems: executionItems,
             installedApps: capturedReport.InstalledSoftware,
             l1Mode: effectiveL1,
             l2Mode: effectiveL2,
@@ -2676,7 +2810,7 @@ public sealed class MainViewModel : ObservableObject
         {
             var execRequest = new CleanupExecutionRequest(
                 Environment: latestEnv,
-                SelectedItems: boundSelected,
+                SelectedItems: executionItems,
                 InstalledSoftware: capturedReport.InstalledSoftware,
                 L1DeletionMode: effectiveL1,
                 L2DeletionMode: effectiveL2,
@@ -2701,6 +2835,30 @@ public sealed class MainViewModel : ObservableObject
 
             CleanupAuditReport audit = await Task.Run(() => _cleanupExecutor.ExecuteAsync(execRequest, progress, ct), ct);
             ApplyAuditReport(audit);
+            if (deferredItems.Length > 0)
+            {
+                var execIds = executionItems.Select(i => i.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                foreach (CandidateRowViewModel row in GetAllKnownCandidateRows())
+                {
+                    if (execIds.Contains(row.Item.Id))
+                    {
+                        row.SetSelectedDirect(false);
+                        _selectionStore.TrySetSelected(row.Item, false, out _);
+                    }
+                }
+                BumpSelectionRevision(invalidatePlan: true);
+                HasRemainingDeferredBatch = true;
+                RemainingDeferredBatchCount = deferredItems.Length;
+                RemainingDeferredBatchSummary =
+                    $"待处理下一批（{deferredItems.Length} 项）：{string.Join("、", deferredItems.Select(i => $"{i.DisplayName} ({AuditReportWriter.FormatBytes(i.EstimatedBytes)})"))}";
+                RecalculateSelectedSummary();
+            }
+            else if (confirmed.ChosenBatchSplit != BatchSplitChoice.None)
+            {
+                HasRemainingDeferredBatch = false;
+                RemainingDeferredBatchCount = 0;
+                RemainingDeferredBatchSummary = string.Empty;
+            }
             RefreshDrives();
             ProgressPercent = 100;
             StatusMessage = audit.AuditPersistenceFailed
@@ -3150,6 +3308,7 @@ public sealed class MainViewModel : ObservableObject
         CopyPathCommand.RaiseCanExecuteChanged();
         ExcludeItemCommand.RaiseCanExecuteChanged();
         ExcludeParentDirCommand.RaiseCanExecuteChanged();
+        ContinueNextBatchCommand?.RaiseCanExecuteChanged();
         SaveTechnicianProfileCommand.RaiseCanExecuteChanged();
         ResetTechnicianProfileCommand.RaiseCanExecuteChanged();
         ReturnToHomeCommand?.RaiseCanExecuteChanged();

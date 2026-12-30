@@ -1,4 +1,5 @@
 using System.Windows;
+using System.Windows.Controls;
 using SpaceSnifferCleaner.App.Themes;
 using SpaceSnifferCleaner.App.ViewModels;
 using SpaceSnifferCleaner.Core.Execution;
@@ -8,11 +9,21 @@ namespace SpaceSnifferCleaner.App;
 
 public partial class ConfirmationDialog : Window
 {
+    private sealed record SummaryItemRow(
+        string Name,
+        string Detail,
+        string FullPath,
+        string SizeText,
+        string ActionLabel,
+        string ChipTone);
+
     private readonly ConfirmationDialogModel _model;
     private readonly bool _hasSpecialMaintenance;
     private readonly bool _isSpecialMaintenanceOnly;
     private readonly bool _isGuidedOnly;
     private readonly bool _hasActionableWork;
+    private readonly bool _isRecycleBinOnly;
+    private readonly string _driveLetter;
     private CleanupPlan? _currentPreviewPlan;
     private long _verifiedRebuildableCacheBytes;
     private bool _isInitializing;
@@ -24,9 +35,15 @@ public partial class ConfirmationDialog : Window
         InitializeComponent();
         _model = model ?? throw new ArgumentNullException(nameof(model));
 
-        var allItems = _model.HighRiskItems.ToList();
+        var allItems = _model.SelectedItemsSnapshot.Count > 0
+            ? _model.SelectedItemsSnapshot.ToList()
+            : _model.HighRiskItems.ToList();
         CleanupPlan? plan = _model.Plan;
         _currentPreviewPlan = plan;
+
+        _driveLetter = !string.IsNullOrWhiteSpace(_model.TargetDriveRoot) && char.IsLetter(_model.TargetDriveRoot[0])
+            ? char.ToUpperInvariant(_model.TargetDriveRoot[0]).ToString()
+            : "目标";
 
         bool hasRecycleBinEmpty = allItems.Any(i => i.SpecialHandler == SpecialHandlerKind.RecycleBin) ||
                                   (plan?.Items.Any(p => p.SpecialHandler == SpecialHandlerKind.RecycleBin || p.Category.Equals("RecycleBin", StringComparison.OrdinalIgnoreCase)) ?? false);
@@ -42,14 +59,18 @@ public partial class ConfirmationDialog : Window
                               (plan?.Items.Any(p => p.SpecialHandler == SpecialHandlerKind.DeliveryOptimization) ?? false);
 
         _hasSpecialMaintenance = hasRecycleBinEmpty || hasVss || hasWindowsOld || hasDism || hasWuDownload || hasDeliveryOpt;
-        bool hasOrdinaryNonMaintenanceFiles = plan?.Items.Any(p => p.SpecialHandler == SpecialHandlerKind.None && p.ExpandedFiles.Count > 0) ?? false;
+        bool hasOrdinaryNonMaintenanceFiles =
+            (plan?.Items.Any(p => p.SpecialHandler == SpecialHandlerKind.None && p.ExpandedFiles.Count > 0) ?? false) ||
+            (_model.HasMixBatchConflict && _model.SelectedItemsSnapshot.Any(i => i.SpecialHandler == SpecialHandlerKind.None));
         _isSpecialMaintenanceOnly = _hasSpecialMaintenance && !hasOrdinaryNonMaintenanceFiles;
         _isGuidedOnly = hasWindowsOld && !hasRecycleBinEmpty && !hasVss && !hasDism && !hasWuDownload && !hasDeliveryOpt && !hasOrdinaryNonMaintenanceFiles;
-        _hasActionableWork = plan == null
+        _isRecycleBinOnly = hasRecycleBinEmpty && !hasVss && !hasWindowsOld && !hasDism && !hasWuDownload && !hasDeliveryOpt && !hasOrdinaryNonMaintenanceFiles;
+
+        _hasActionableWork = _model.HasMixBatchConflict || (plan == null
             ? (_model.EstimatedReclaimBytes > 0 || _model.HasHighRiskItems)
             : (hasOrdinaryNonMaintenanceFiles ||
                plan.Items.Any(p => p.Disposition is PlannedItemDisposition.ReadyToExecute or PlannedItemDisposition.PendingConfirmation &&
-                                   (p.ExpandedFiles.Count > 0 || p.SpecialHandler != SpecialHandlerKind.None)));
+                                   (p.ExpandedFiles.Count > 0 || p.SpecialHandler != SpecialHandlerKind.None))));
 
         TargetDriveText.Text = string.IsNullOrWhiteSpace(_model.VolumeLabel)
             ? _model.TargetDriveRoot
@@ -59,17 +80,22 @@ public partial class ConfirmationDialog : Window
         Loaded += (_, _) => CancelButton.Focus();
 
         ScanMetaText.Text = _model.ScanTimestampUtc.HasValue
-            ? $"扫描时间：{_model.ScanTimestampUtc.Value.ToLocalTime():yyyy-MM-dd HH:mm:ss} · 原始勾选 {_model.SelectedCount} 项"
-            : $"原始勾选 {_model.SelectedCount} 项";
+            ? $"扫描时间：{_model.ScanTimestampUtc.Value.ToLocalTime():yyyy-MM-dd HH:mm:ss} · 已选 {_model.SelectedCount} 项"
+            : $"已选 {_model.SelectedCount} 项";
 
         if (_model.HasElevationRequiredWithoutAdmin)
         {
             ElevationWarningBanner.Visibility = Visibility.Visible;
             ElevationWarningText.Text =
-                $"提示：所选项目中有 {_model.ElevationRequiredItems.Count} 项需要管理员权限；当前为标准用户模式，这些项目将被安全跳过。";
+                $"{_model.ElevationRequiredItems.Count} 项需管理员权限，当前为标准用户模式，这些项目将被安全跳过。";
         }
 
-        if (_model.HasHighRiskItems)
+        if (_model.HasMixBatchConflict)
+        {
+            MixedBatchHintBanner.Visibility = Visibility.Visible;
+        }
+
+        if (_model.HasHighRiskItems && !_model.HasMixBatchConflict)
         {
             IReadOnlyList<ScanCandidateItem> displayedHighRisk = plan != null
                 ? _model.HighRiskItems
@@ -90,14 +116,21 @@ public partial class ConfirmationDialog : Window
 
         if (_model.IsReadOnlyReview)
         {
-            // P1-05: Read-only review has NO toggle to switch into live execution!
             Title = "只读核对计划 — SpaceMaster";
-            DialogHeadingText.Text = "只读核对计划（不会修改任何文件）";
+            DialogHeadingText.Text = "核对计划";
+            CancelButton.Content = "关闭";
             ExecutionOptionsPanel.Visibility = Visibility.Collapsed;
+            HighRiskCheckRow.Visibility = Visibility.Collapsed;
             HighRiskConfirmCheck.Visibility = Visibility.Collapsed;
+            ReadOnlyFooterBadge.Visibility = _model.IsReadOnlyDiagnosticBuild ? Visibility.Visible : Visibility.Collapsed;
+            ReadOnlyExportButton.Visibility = (_model.IsReadOnlyDiagnosticBuild && _model.ExportReadOnlyReportAction != null)
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+
+            ApplyStepPillVisuals(isConfirmStep: false);
             ConfirmButton.Content = _model.IsReadOnlyDiagnosticBuild
                 ? "只读诊断版（不可执行）"
-                : _hasActionableWork ? "进入独立执行确认..." : "无可处理文件";
+                : _hasActionableWork ? "继续执行确认" : "无可处理文件";
             ConfirmButton.IsEnabled = !_model.IsReadOnlyDiagnosticBuild && _hasActionableWork;
             ApplyButtonStyle("FluentPrimaryButton");
         }
@@ -105,33 +138,65 @@ public partial class ConfirmationDialog : Window
         {
             Title = _isSpecialMaintenanceOnly ? "独立系统维护确认 — SpaceMaster" : "执行确认 — SpaceMaster";
             DialogHeadingText.Text = _isGuidedOnly
-                ? "引导系统工具确认（不会直接删除文件）"
+                ? "引导系统工具"
                 : _isSpecialMaintenanceOnly
-                    ? "不可逆系统维护确认（不经过回收站）"
-                    : "最终执行确认（普通文件默认移至回收站）";
+                    ? "不可逆维护确认"
+                    : "执行确认";
+            CancelButton.Content = "返回";
+            ApplyStepPillVisuals(isConfirmStep: true);
 
-            // Hide irrelevant ordinary-file options when confirming special maintenance only!
             ExecutionOptionsPanel.Visibility = _isSpecialMaintenanceOnly ? Visibility.Collapsed : Visibility.Visible;
-            HighRiskConfirmCheck.Visibility = _model.HasHighRiskItems ? Visibility.Visible : Visibility.Collapsed;
+            bool showHighRiskBox = _model.HasHighRiskItems && !_model.HasMixBatchConflict;
+            HighRiskCheckRow.Visibility = showHighRiskBox ? Visibility.Visible : Visibility.Collapsed;
+            HighRiskConfirmCheck.Visibility = showHighRiskBox ? Visibility.Visible : Visibility.Collapsed;
         }
 
         RefreshFromCurrentPolicy();
         _isInitializing = false;
     }
 
-    private static string DescribeConsequence(ScanCandidateItem h)
+    private void ApplyStepPillVisuals(bool isConfirmStep)
+    {
+        if (isConfirmStep)
+        {
+            Step1Pill.SetResourceReference(Border.BackgroundProperty, "Brush.OkBg");
+            Step1Pill.SetResourceReference(Border.BorderBrushProperty, "Brush.OkBorder");
+            Step1PillText.SetResourceReference(TextBlock.ForegroundProperty, "Brush.OkText");
+
+            Step2Pill.SetResourceReference(Border.BackgroundProperty, "Brush.AccentSubtle");
+            Step2Pill.SetResourceReference(Border.BorderBrushProperty, "Brush.AccentBorder");
+            Step2PillText.SetResourceReference(TextBlock.ForegroundProperty, "Brush.Accent");
+            Step2PillText.FontWeight = FontWeights.SemiBold;
+        }
+        else
+        {
+            Step1Pill.SetResourceReference(Border.BackgroundProperty, "Brush.AccentSubtle");
+            Step1Pill.SetResourceReference(Border.BorderBrushProperty, "Brush.AccentBorder");
+            Step1PillText.SetResourceReference(TextBlock.ForegroundProperty, "Brush.Accent");
+
+            Step2Pill.SetResourceReference(Border.BackgroundProperty, "Brush.BadgeBg");
+            Step2Pill.BorderBrush = System.Windows.Media.Brushes.Transparent;
+            Step2PillText.SetResourceReference(TextBlock.ForegroundProperty, "Brush.BadgeText");
+            Step2PillText.FontWeight = FontWeights.Medium;
+        }
+    }
+
+    private string DescribeConsequence(ScanCandidateItem h)
     {
         string action = h.SpecialHandler switch
         {
-            SpecialHandlerKind.RecycleBin => "【不可逆清空目标盘回收站】",
-            SpecialHandlerKind.VssShadowStorage => "【不可逆删除最旧还原点 /oldest】",
-            SpecialHandlerKind.WindowsOld => "【仅引导打开系统磁盘清理】",
-            SpecialHandlerKind.DismComponentStore => "【不可逆系统组件维护 /StartComponentCleanup】",
-            SpecialHandlerKind.WindowsUpdateDownload => "【不可逆清理 Windows 更新下载缓存（需确认 wuauserv 已停止）】",
-            SpecialHandlerKind.DeliveryOptimization => "【不可逆系统 API 清理传递优化缓存】",
-            _ => "【需人工核实】"
+            SpecialHandlerKind.RecycleBin => $"清空 {_driveLetter} 盘回收站（不可恢复）",
+            SpecialHandlerKind.VssShadowStorage => $"删除 {_driveLetter} 盘最旧还原点（不可恢复）",
+            SpecialHandlerKind.WindowsOld => "仅引导打开系统磁盘清理工具",
+            SpecialHandlerKind.DismComponentStore => "系统组件维护 /StartComponentCleanup（不可恢复）",
+            SpecialHandlerKind.WindowsUpdateDownload => "清理 Windows 更新下载缓存（确认 wuauserv 停止后删除，不可恢复）",
+            SpecialHandlerKind.DeliveryOptimization => "清理传递优化缓存（系统 API，不可恢复）",
+            _ => "需人工核实"
         };
-        return $"{action} [{h.OwnerApp ?? h.Category}] {h.DisplayName} ({AuditReportWriter.FormatBytes(h.EstimatedBytes)}) — {h.TargetPath}";
+        string pathLabel = h.SpecialHandler == SpecialHandlerKind.RecycleBin
+            ? $"{_driveLetter} 盘回收站"
+            : h.TargetPath;
+        return $"{action} · {h.DisplayName}（{AuditReportWriter.FormatBytes(h.EstimatedBytes)}）— {pathLabel}";
     }
 
     private void PolicyOptionChanged(object sender, RoutedEventArgs e)
@@ -150,40 +215,93 @@ public partial class ConfirmationDialog : Window
             : _model.Plan;
 
         CleanupPlan? plan = _currentPreviewPlan;
-        long execBytes = plan?.ExecutableUniqueBytes ?? _model.EstimatedReclaimBytes;
-        long allocBytes = plan?.Items
-            .Where(p => p.Disposition == PlannedItemDisposition.ReadyToExecute)
-            .SelectMany(p => p.ExpandedFiles)
-            .Sum(f => Math.Max(0L, f.AllocatedBytes)) ?? execBytes;
-        long recycleBytes = plan?.PlannedRecycleBytes ?? (_isSpecialMaintenanceOnly ? 0L : execBytes);
-        long immediateBytes = plan?.PlannedImmediateReleaseBytes ?? 0L;
+        long maintEstBytes = _model.HasMixBatchConflict
+            ? _model.SelectedItemsSnapshot.Where(i => i.SpecialHandler != SpecialHandlerKind.None).Sum(i => Math.Max(0L, i.EstimatedBytes))
+            : (plan?.Items.Where(p => p.SpecialHandler != SpecialHandlerKind.None).Sum(p => Math.Max(0L, p.RawBytes))
+               ?? _model.HighRiskItems.Where(i => i.SpecialHandler != SpecialHandlerKind.None).Sum(i => Math.Max(0L, i.EstimatedBytes)));
 
-        _verifiedRebuildableCacheBytes = plan?.Items
-            .Where(p => p.Disposition == PlannedItemDisposition.ReadyToExecute)
-            .SelectMany(p => p.ExpandedFiles)
-            .Where(f => f.IsVerifiedRebuildableCache)
-            .Sum(f => Math.Max(0L, f.AllocatedBytes)) ?? 0L;
+        long execBytes = _model.HasMixBatchConflict
+            ? _model.SelectedItemsSnapshot.Sum(i => Math.Max(0L, i.EstimatedBytes))
+            : (_isSpecialMaintenanceOnly && (plan?.ExecutableUniqueBytes ?? 0L) == 0 && maintEstBytes > 0)
+                ? maintEstBytes
+                : (plan?.ExecutableUniqueBytes ?? _model.EstimatedReclaimBytes);
+
+        long allocBytes = _model.HasMixBatchConflict
+            ? _model.SelectedItemsSnapshot.Sum(i => Math.Max(0L, i.AllocatedBytes ?? i.EstimatedBytes))
+            : (plan?.Items
+                .Where(p => p.Disposition == PlannedItemDisposition.ReadyToExecute)
+                .SelectMany(p => p.ExpandedFiles)
+                .Sum(f => Math.Max(0L, f.AllocatedBytes)) ?? execBytes);
+
+        long recycleBytes = _model.HasMixBatchConflict
+            ? (perm ? 0L : _model.SelectedItemsSnapshot.Where(i => i.SpecialHandler == SpecialHandlerKind.None).Sum(i => Math.Max(0L, i.EstimatedBytes)))
+            : (plan?.PlannedRecycleBytes ?? (_isSpecialMaintenanceOnly ? 0L : execBytes));
+
+        long immediateBytes = _model.HasMixBatchConflict
+            ? (perm
+                ? _model.SelectedItemsSnapshot.Where(i => i.SpecialHandler == SpecialHandlerKind.None && i.IsRebuildable).Sum(i => Math.Max(0L, i.EstimatedBytes)) + maintEstBytes
+                : maintEstBytes)
+            : (plan?.PlannedImmediateReleaseBytes ?? (_isSpecialMaintenanceOnly ? maintEstBytes : 0L));
+
+        _verifiedRebuildableCacheBytes = _model.HasMixBatchConflict
+            ? _model.SelectedItemsSnapshot
+                .Where(i => i.SpecialHandler == SpecialHandlerKind.None && i.IsRebuildable)
+                .Sum(i => Math.Max(0L, i.AllocatedBytes ?? i.EstimatedBytes))
+            : (plan?.Items
+                .Where(p => p.Disposition == PlannedItemDisposition.ReadyToExecute)
+                .SelectMany(p => p.ExpandedFiles)
+                .Where(f => f.IsVerifiedRebuildableCache)
+                .Sum(f => Math.Max(0L, f.AllocatedBytes)) ?? 0L);
 
         ExecutableSizeText.Text = AuditReportWriter.FormatBytes(execBytes);
-        AllocatedSizeText.Text = AuditReportWriter.FormatBytes(allocBytes);
-        RecycleSizeText.Text = AuditReportWriter.FormatBytes(recycleBytes);
         ImmediateSizeText.Text = AuditReportWriter.FormatBytes(immediateBytes);
+        RecycleSizeText.Text = AuditReportWriter.FormatBytes(recycleBytes);
 
+        // Zero-filler metric card visibility & color tone
+        if (_isSpecialMaintenanceOnly)
+        {
+            ExecutableLabelText.Text = "独立维护估算";
+            ExecutableMetricCard.SetResourceReference(Border.BackgroundProperty, "Brush.DangerBg");
+            ExecutableMetricCard.SetResourceReference(Border.BorderBrushProperty, "Brush.DangerBorder");
+            ExecutableSizeText.SetResourceReference(TextBlock.ForegroundProperty, "Brush.DangerText");
+            RecycleMetricCard.Visibility = Visibility.Collapsed;
+            ImmediateMetricCard.Visibility = Visibility.Collapsed;
+            MaintenanceModeCard.Visibility = Visibility.Visible;
+            MaintenanceModeValueText.Text = _isGuidedOnly ? "仅引导系统工具" : "不经回收站 · 不可恢复";
+            AllocatedSubText.Visibility = Visibility.Collapsed;
+        }
+        else
+        {
+            ExecutableLabelText.Text = "准备处理（逻辑）";
+            ExecutableMetricCard.SetResourceReference(Border.BackgroundProperty, "Brush.ElevatedBg");
+            ExecutableMetricCard.SetResourceReference(Border.BorderBrushProperty, "Brush.StrokeDivider");
+            ExecutableSizeText.SetResourceReference(TextBlock.ForegroundProperty, "Brush.TextPrimary");
+            AllocatedSubText.Text = allocBytes > 0 ? $"分配 {AuditReportWriter.FormatBytes(allocBytes)}" : string.Empty;
+            AllocatedSubText.Visibility = allocBytes > 0 ? Visibility.Visible : Visibility.Collapsed;
+
+            RecycleMetricCard.Visibility = recycleBytes > 0 ? Visibility.Visible : Visibility.Collapsed;
+            ImmediateMetricCard.Visibility = Visibility.Visible;
+            ImmediateMetricCard.SetResourceReference(Border.BackgroundProperty, immediateBytes > 0 ? "Brush.DangerBg" : "Brush.ElevatedBg");
+            ImmediateMetricCard.SetResourceReference(Border.BorderBrushProperty, immediateBytes > 0 ? "Brush.DangerBorder" : "Brush.StrokeDivider");
+            ImmediateSizeText.SetResourceReference(TextBlock.ForegroundProperty, immediateBytes > 0 ? "Brush.DangerText" : "Brush.TextPrimary");
+            MaintenanceModeCard.Visibility = Visibility.Collapsed;
+        }
+
+        // Plain-language selected summary rows (live badge switches to red 永久删除 when perm opt-in is checked!)
+        PopulateSummaryRows(plan, perm);
+
+        // Action manifest & bucket summary
         if (plan != null)
         {
             string extraEmptyNote = !_hasActionableWork
-                ? "\n• 当前计划无可处理文件（所选内容均受保护、为指定保留副本或已跳过），已阻止提交。"
+                ? "\n• 当前计划无可处理文件（所选内容均受保护、为保留副本或已跳过），已阻止提交。"
                 : string.Empty;
             int maintenanceTaskCount = plan.Items.Count(p => p.SpecialHandler != SpecialHandlerKind.None);
             int expandedFileCount = plan.Items.Sum(p => p.ExpandedFiles.Count);
             PlanBucketText.Text =
-                $"• 原始选中唯一量：{AuditReportWriter.FormatBytes(plan.RawSelectedUniqueBytes)}\n" +
-                $"• 维护任务数：{maintenanceTaskCount} 项 · 展开文件数：{expandedFileCount} 个\n" +
-                $"• 当前可执行逻辑量：{AuditReportWriter.FormatBytes(plan.ExecutableUniqueBytes)}（磁盘分配量：{AuditReportWriter.FormatBytes(allocBytes)}）\n" +
-                $"• 待本人确认：{plan.PendingConfirmationCount} 项 ({AuditReportWriter.FormatBytes(plan.PendingConfirmationBytes)})\n" +
-                $"• 需管理员权限：{plan.ElevationRequiredCount} 项 ({AuditReportWriter.FormatBytes(plan.ElevationRequiredBytes)})\n" +
-                $"• 安全拦截：{plan.BlockedCount} 项 ({AuditReportWriter.FormatBytes(plan.BlockedBytes)})\n" +
-                $"• 已剪枝受保护/保留子项：{plan.TotalPrunedProtectedFiles} · 保留期内：{plan.TotalSkippedRecentFiles} · 超长路径跳过：{plan.TotalSkippedLongPathFiles} · 核对期锁定跳过：{plan.TotalSkippedInaccessibleFiles}" +
+                $"维护任务 {maintenanceTaskCount} 项 · 展开文件 {expandedFileCount} 个 · " +
+                $"受保护剪枝 {plan.TotalPrunedProtectedFiles} · 保留期跳过 {plan.TotalSkippedRecentFiles} · " +
+                $"超长路径跳过 {plan.TotalSkippedLongPathFiles} · 锁定跳过 {plan.TotalSkippedInaccessibleFiles}" +
                 extraEmptyNote;
 
             var manifestLines = new List<string>();
@@ -200,16 +318,15 @@ public partial class ConfirmationDialog : Window
 
             foreach (PlannedItemSummary p in plan.Items)
             {
-                // Explicitly disclose every SpecialHandler item (scope limits, recoverability, elevation status, estimate basis)
                 if (p.SpecialHandler != SpecialHandlerKind.None)
                 {
                     string scopeNote = p.SpecialHandler switch
                     {
-                        SpecialHandlerKind.WindowsUpdateDownload => "不可恢复 · 确认 wuauserv 停止后按下方冻结清单删除",
-                        SpecialHandlerKind.DeliveryOptimization => "不可恢复 · 调用 Delete-DeliveryOptimizationCache -Force（系统 API，无法逐文件展开）",
-                        SpecialHandlerKind.RecycleBin => "不可恢复 · 仅清空目标盘回收站（系统 API，无法逐文件展开）",
-                        SpecialHandlerKind.VssShadowStorage => "不可恢复 · 仅删除最旧还原点 /oldest（系统 API，无法逐文件展开）",
-                        SpecialHandlerKind.DismComponentStore => "不可恢复 · 执行 /StartComponentCleanup，绝不使用 /ResetBase（系统 API，无法逐文件展开）",
+                        SpecialHandlerKind.WindowsUpdateDownload => "不可恢复 · 确认 wuauserv 停止后按冻结清单删除",
+                        SpecialHandlerKind.DeliveryOptimization => "不可恢复 · 系统 API 清理传递优化缓存",
+                        SpecialHandlerKind.RecycleBin => $"不可恢复 · 仅清空 {_driveLetter} 盘回收站",
+                        SpecialHandlerKind.VssShadowStorage => $"不可恢复 · 仅删除 {_driveLetter} 盘最旧还原点",
+                        SpecialHandlerKind.DismComponentStore => "不可恢复 · 执行 /StartComponentCleanup，绝不使用 /ResetBase",
                         SpecialHandlerKind.WindowsOld => "仅引导启动 cleanmgr.exe，不直接删除",
                         _ => "特殊系统维护"
                     };
@@ -256,25 +373,32 @@ public partial class ConfirmationDialog : Window
             }
 
             FileManifestListBox.ItemsSource = manifestLines;
-            FileManifestExpander.Header = $"展开逐文件最终动作清单与保留副本（共 {manifestLines.Count} 条）";
+            FileManifestExpander.Header = expandedFileCount > 0
+                ? $"动作清单（{expandedFileCount:N0} 个文件 · 共 {manifestLines.Count} 条）"
+                : $"动作清单（共 {manifestLines.Count} 条）";
         }
         else
         {
-            PlanBucketText.Text = $"已选 {_model.SelectedCount} 项，预估 {AuditReportWriter.FormatBytes(_model.EstimatedReclaimBytes)}。";
+            PlanBucketText.Text = $"已选 {_model.SelectedCount} 项，估算 {AuditReportWriter.FormatBytes(_model.EstimatedReclaimBytes)}。";
             FileManifestListBox.ItemsSource = Array.Empty<string>();
         }
 
+        // Zero-jump in-place highlight for PermanentVerifiedCacheCheck row
         if (!_model.IsReadOnlyReview)
         {
             PermanentVerifiedCacheCheck.IsEnabled = _verifiedRebuildableCacheBytes > 0;
-            PermanentVerifiedCacheCheck.Content = _verifiedRebuildableCacheBytes > 0
-                ? $"仅永久删除已核实可重建缓存（{AuditReportWriter.FormatBytes(_verifiedRebuildableCacheBytes)}，不可恢复）"
-                : "仅永久删除已核实可重建缓存（当前无符合项）";
-            PermanentImpactText.Visibility = perm ? Visibility.Visible : Visibility.Collapsed;
-            if (perm)
-            {
-                PermanentImpactText.Text = $"仅对已核实可重建缓存（分配量 {AuditReportWriter.FormatBytes(_verifiedRebuildableCacheBytes)}）绕过回收站直接移除；其余需确认/L2 文件仍移入回收站。";
-            }
+            PermanentVerifiedCacheLabel.Text = _verifiedRebuildableCacheBytes > 0
+                ? $"永久删除已核实可重建缓存（{AuditReportWriter.FormatBytes(_verifiedRebuildableCacheBytes)}）"
+                : "永久删除已核实可重建缓存（当前无符合项）";
+
+            bool activePerm = perm && _verifiedRebuildableCacheBytes > 0;
+            ExecutionOptionsPanel.SetResourceReference(Border.BackgroundProperty, activePerm ? "Brush.DangerBg" : "Brush.LayerBg");
+            ExecutionOptionsPanel.SetResourceReference(Border.BorderBrushProperty, activePerm ? "Brush.DangerBorder" : "Brush.StrokeDivider");
+            PermanentVerifiedCacheLabel.SetResourceReference(TextBlock.ForegroundProperty, activePerm ? "Brush.DangerText" : "Brush.TextPrimary");
+            PermCacheTagBorder.SetResourceReference(Border.BackgroundProperty, activePerm ? "Brush.DangerBg" : "Brush.TagNeutralBg");
+            PermCacheTagBorder.SetResourceReference(Border.BorderBrushProperty, activePerm ? "Brush.DangerBorder" : "Brush.TagNeutralBorder");
+            PermCacheTagText.SetResourceReference(TextBlock.ForegroundProperty, activePerm ? "Brush.DangerText" : "Brush.TagNeutralText");
+            PermCacheTagText.Text = activePerm ? "不可恢复" : "可选";
 
             UpdateExecutionButtonVisual();
         }
@@ -283,14 +407,68 @@ public partial class ConfirmationDialog : Window
             ConfirmButton.IsEnabled = !_model.IsReadOnlyDiagnosticBuild && _hasActionableWork;
             ConfirmButton.Content = _model.IsReadOnlyDiagnosticBuild
                 ? "只读诊断版（不可执行）"
-                : _hasActionableWork ? "进入独立执行确认..." : "无可处理文件";
+                : _hasActionableWork ? "继续执行确认" : "无可处理文件";
         }
+    }
+
+    private void PopulateSummaryRows(CleanupPlan? plan, bool permOptIn)
+    {
+        var rows = new List<SummaryItemRow>();
+        if (_model.SelectedItemsSnapshot.Count > 0)
+        {
+            foreach (ScanCandidateItem it in _model.SelectedItemsSnapshot)
+            {
+                bool willPerm = !_model.IsReadOnlyReview && permOptIn && it.SpecialHandler == SpecialHandlerKind.None && it.IsRebuildable;
+                bool isIrrev = it.SpecialHandler is SpecialHandlerKind.RecycleBin
+                    or SpecialHandlerKind.VssShadowStorage
+                    or SpecialHandlerKind.DismComponentStore
+                    or SpecialHandlerKind.WindowsUpdateDownload
+                    or SpecialHandlerKind.DeliveryOptimization;
+                string detail = it.SpecialHandler == SpecialHandlerKind.RecycleBin
+                    ? $"清空 {_driveLetter} 盘回收站"
+                    : it.SpecialHandler == SpecialHandlerKind.VssShadowStorage
+                        ? $"删除 {_driveLetter} 盘最旧还原点"
+                        : MainViewModel.MiddleEllipsis(it.TargetPath, 54);
+                string label = willPerm
+                    ? "永久删除"
+                    : isIrrev
+                        ? "不可恢复"
+                        : it.SpecialHandler == SpecialHandlerKind.WindowsOld
+                            ? "引导工具"
+                            : "移入回收站";
+                string tone = (isIrrev || willPerm) ? "Danger" : it.SpecialHandler == SpecialHandlerKind.WindowsOld ? "Warn" : "Ok";
+                rows.Add(new SummaryItemRow(it.DisplayName, detail, it.TargetPath, AuditReportWriter.FormatBytes(it.EstimatedBytes), label, tone));
+            }
+        }
+        else if (plan != null)
+        {
+            foreach (PlannedItemSummary p in plan.Items)
+            {
+                bool hasPerm = p.EffectiveMode == DeletionMode.PermanentDelete || p.ExpandedFiles.Any(f => f.EffectiveMode == DeletionMode.PermanentDelete);
+                bool isIrrev = p.SpecialHandler is SpecialHandlerKind.RecycleBin
+                    or SpecialHandlerKind.VssShadowStorage
+                    or SpecialHandlerKind.DismComponentStore
+                    or SpecialHandlerKind.WindowsUpdateDownload
+                    or SpecialHandlerKind.DeliveryOptimization;
+                string detail = p.SpecialHandler == SpecialHandlerKind.RecycleBin
+                    ? $"清空 {_driveLetter} 盘回收站"
+                    : p.SpecialHandler == SpecialHandlerKind.VssShadowStorage
+                        ? $"删除 {_driveLetter} 盘最旧还原点"
+                        : MainViewModel.MiddleEllipsis(p.TargetPath, 54);
+                string label = (isIrrev || hasPerm) ? "不可恢复" : "移入回收站";
+                string tone = (isIrrev || hasPerm) ? "Danger" : "Ok";
+                rows.Add(new SummaryItemRow(p.DisplayName, detail, p.TargetPath, AuditReportWriter.FormatBytes(p.RawBytes), label, tone));
+            }
+        }
+
+        SelectedSummaryItemsControl.ItemsSource = rows;
+        SelectedSummaryListBorder.Visibility = rows.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
     }
 
     private void UpdateExecutionButtonVisual()
     {
         if (_model.IsReadOnlyReview) return;
-        bool perm = PermanentVerifiedCacheCheck.IsChecked == true;
+        bool perm = PermanentVerifiedCacheCheck.IsChecked == true && _verifiedRebuildableCacheBytes > 0;
         CleanupPlan? plan = _currentPreviewPlan;
         bool hasAnyPermanentAction =
             perm ||
@@ -316,11 +494,24 @@ public partial class ConfirmationDialog : Window
             return;
         }
 
+        if (_model.HasMixBatchConflict)
+        {
+            ConfirmButton.IsEnabled = true;
+            ConfirmButton.Content = "确认执行…";
+            ApplyButtonStyle("FluentPrimaryButton");
+            return;
+        }
+
         ConfirmButton.IsEnabled = true;
         if (_isGuidedOnly)
         {
             ConfirmButton.Content = "启动系统磁盘清理（仅引导）";
             ApplyButtonStyle("FluentPrimaryButton");
+        }
+        else if (_isRecycleBinOnly)
+        {
+            ConfirmButton.Content = $"清空 {_driveLetter} 盘回收站";
+            ApplyButtonStyle("FluentDangerButton");
         }
         else if (_isSpecialMaintenanceOnly)
         {
@@ -347,6 +538,11 @@ public partial class ConfirmationDialog : Window
         }
     }
 
+    private void ReadOnlyExportButton_Click(object sender, RoutedEventArgs e)
+    {
+        _model.ExportReadOnlyReportAction?.Invoke();
+    }
+
     private void ConfirmButton_Click(object sender, RoutedEventArgs e)
     {
         if (_model.IsReadOnlyReview)
@@ -358,12 +554,46 @@ public partial class ConfirmationDialog : Window
             return;
         }
 
+        if (_model.HasMixBatchConflict)
+        {
+            var ordinaryItems = _model.SelectedItemsSnapshot.Where(i => i.SpecialHandler == SpecialHandlerKind.None).ToArray();
+            var maintItems = _model.SelectedItemsSnapshot.Where(i => i.SpecialHandler != SpecialHandlerKind.None).ToArray();
+            bool ordPerm = PermanentVerifiedCacheCheck.IsChecked == true && _verifiedRebuildableCacheBytes > 0;
+
+            var splitDlg = new BatchSplitDialog(
+                _driveLetter,
+                ordinaryItems,
+                maintItems,
+                ordinaryIncludesPermanent: ordPerm,
+                preAckIrreversible: HighRiskConfirmCheck.IsChecked == true)
+            {
+                Owner = this
+            };
+            if (splitDlg.ShowDialog() != true)
+            {
+                return;
+            }
+
+            _model.ChosenBatchSplit = splitDlg.ChosenBatch;
+            _model.ExplicitHighRiskConfirmed = splitDlg.ChosenBatch == BatchSplitChoice.MaintenanceOnly
+                ? splitDlg.IrreversibleConfirmed
+                : false;
+            _model.ExplicitPermanentVerifiedCacheConfirmed = splitDlg.ChosenBatch == BatchSplitChoice.OrdinaryOnly && ordPerm;
+            _model.L1DeletionMode = DeletionMode.MoveToRecycleBin;
+            _model.L2DeletionMode = DeletionMode.MoveToRecycleBin;
+            _model.AllowPermanentFallbackForLongPaths = false;
+            _model.IsDryRun = false;
+            DialogResult = true;
+            Close();
+            return;
+        }
+
         bool highRiskConfirmed = HighRiskConfirmCheck.IsChecked == true;
         if (_model.HasHighRiskItems && !highRiskConfirmed)
         {
             MessageBox.Show(
                 this,
-                "已选中需人工确认的项目，请先勾选“我已逐项核实以上项目，确认允许纳入执行”。",
+                "已选中需人工确认的项目，请先勾选复选框方框本身进行确认。",
                 "需要确认",
                 MessageBoxButton.OK,
                 MessageBoxImage.Warning);
@@ -372,10 +602,8 @@ public partial class ConfirmationDialog : Window
 
         _model.ExplicitHighRiskConfirmed = highRiskConfirmed;
         _model.ExplicitPermanentVerifiedCacheConfirmed = PermanentVerifiedCacheCheck.IsChecked == true;
-        // L1/L2 stay MoveToRecycleBin; permanent deletion is strictly gated per-file via ExplicitPermanentVerifiedCacheConfirmed
         _model.L1DeletionMode = DeletionMode.MoveToRecycleBin;
         _model.L2DeletionMode = DeletionMode.MoveToRecycleBin;
-        // Long-path silent permanent fallback is always OFF from UI
         _model.AllowPermanentFallbackForLongPaths = false;
         _model.IsDryRun = false;
 

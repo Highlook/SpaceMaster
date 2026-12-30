@@ -275,7 +275,96 @@ public sealed class CandidateRowViewModel : ObservableObject
         }
     }
 
+    public string ActionChipTone
+    {
+        get
+        {
+            if (_isExcluded || _isRetainedDuplicateCopy || !Item.IsDeletable || Item.Tier is RiskTier.L0_ReadOnly or RiskTier.L3_Forbidden)
+                return "Neutral";
+            if (Item.SpecialHandler is SpecialHandlerKind.RecycleBin
+                or SpecialHandlerKind.DismComponentStore
+                or SpecialHandlerKind.VssShadowStorage
+                or SpecialHandlerKind.WindowsUpdateDownload
+                or SpecialHandlerKind.DeliveryOptimization)
+                return "Danger";
+            if (Item.SpecialHandler == SpecialHandlerKind.WindowsOld || Item.RequiresElevation || Item.Tier == RiskTier.L2_SystemOrConfirm)
+                return "Warn";
+            return "Ok";
+        }
+    }
+
+    public string ActionShortLabel
+    {
+        get
+        {
+            if (_isExcluded) return "已排除";
+            if (_isRetainedDuplicateCopy) return "保留副本";
+            if (!Item.IsDeletable || Item.Tier is RiskTier.L0_ReadOnly or RiskTier.L3_Forbidden) return "仅定位查看";
+            return Item.SpecialHandler switch
+            {
+                SpecialHandlerKind.WindowsOld => "引导系统工具",
+                SpecialHandlerKind.RecycleBin => "清空 · 不可恢复",
+                SpecialHandlerKind.DismComponentStore => "组件维护 · 不可恢复",
+                SpecialHandlerKind.VssShadowStorage => "删最旧 · 不可恢复",
+                SpecialHandlerKind.WindowsUpdateDownload => "需管理员 · 不可恢复",
+                SpecialHandlerKind.DeliveryOptimization => "传递优化 · 不可恢复",
+                _ when Item.RequiresElevation => "需管理员",
+                _ when Item.Tier == RiskTier.L2_SystemOrConfirm => "移入回收站 · 需核实",
+                _ => "移入回收站"
+            };
+        }
+    }
+
+    public bool IsMaintenanceItem => Item.SpecialHandler != SpecialHandlerKind.None;
+
+    public bool CanExcludeThisItem => !IsMaintenanceItem && !string.IsNullOrWhiteSpace(Item.TargetPath);
+
+    public bool CanExcludeParentFolder => !IsMaintenanceItem && GetSafeParentDirectory(Item.TargetPath) != null;
+
     public string FormattedSize => AuditReportWriter.FormatBytes(Item.EstimatedBytes);
+
+    public string FormattedAllocatedSize => Item.AllocatedBytes.HasValue
+        ? AuditReportWriter.FormatBytes(Item.AllocatedBytes.Value)
+        : FormattedSize;
+
+    public string FriendlyPathDisplay
+    {
+        get
+        {
+            if (Item.SpecialHandler == SpecialHandlerKind.RecycleBin && !string.IsNullOrWhiteSpace(Item.TargetPath))
+            {
+                string drive = Item.TargetPath.Length >= 1 && char.IsLetter(Item.TargetPath[0])
+                    ? $"{char.ToUpperInvariant(Item.TargetPath[0])}"
+                    : "目标";
+                return $"{drive} 盘回收站";
+            }
+            if (Item.SpecialHandler == SpecialHandlerKind.VssShadowStorage && !string.IsNullOrWhiteSpace(Item.TargetPath))
+            {
+                string drive = Item.TargetPath.Length >= 1 && char.IsLetter(Item.TargetPath[0])
+                    ? $"{char.ToUpperInvariant(Item.TargetPath[0])}"
+                    : "目标";
+                return $"{drive} 盘最旧系统还原点";
+            }
+            return Item.TargetPath;
+        }
+    }
+
+    public static string? GetSafeParentDirectory(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return null;
+        string trimmed = path.Trim().TrimEnd('\\', '/');
+        int idx = trimmed.LastIndexOf('\\');
+        if (idx <= 0) return null;
+        string parent = trimmed[..idx];
+        return IsDriveRootString(parent) ? null : parent;
+    }
+
+    public static bool IsDriveRootString(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return false;
+        string trimmed = path.Trim().TrimEnd('\\', '/');
+        return trimmed.Length == 2 && char.IsLetter(trimmed[0]) && trimmed[1] == ':';
+    }
     public string SourceBadge => Item.DataSource switch
     {
         "BuiltInInventory" => "内置索引",
@@ -749,6 +838,13 @@ public sealed class AuditHistoryEntry
         $"{TimestampUtc.ToLocalTime():HH:mm:ss} · {TargetDriveRoot} · {(IsDryRun ? "只读预览" : "执行")}{(WasCancelled ? "(已取消)" : string.Empty)}";
 }
 
+public enum BatchSplitChoice
+{
+    None,
+    OrdinaryOnly,
+    MaintenanceOnly
+}
+
 public sealed class ConfirmationDialogModel
 {
     public required string TargetDriveRoot { get; init; }
@@ -765,6 +861,12 @@ public sealed class ConfirmationDialogModel
     public Func<bool, bool, CleanupPlan>? PreviewPolicyPlan { get; init; }
     public string VolumeLabel { get; init; } = string.Empty;
     public DateTime? ScanTimestampUtc { get; init; }
+
+    // M3: Centered batch-split support when ordinary recycle + irreversible maintenance are mixed
+    public bool HasMixBatchConflict { get; init; }
+    public IReadOnlyList<ScanCandidateItem> SelectedItemsSnapshot { get; init; } = [];
+    public BatchSplitChoice ChosenBatchSplit { get; set; } = BatchSplitChoice.None;
+    public Action? ExportReadOnlyReportAction { get; init; }
 
     // Default safe recoverable mode (MoveToRecycleBin)
     public DeletionMode L1DeletionMode { get; set; } = DeletionMode.MoveToRecycleBin;

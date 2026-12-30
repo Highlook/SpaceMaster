@@ -1,0 +1,185 @@
+<Window x:Class="SpaceSnifferCleaner.App.BatchSplitDialog"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        Title="请选择本批执行内容 — SpaceMaster"
+        Width="510"
+        MinWidth="440"
+        SizeToContent="Height"
+        ResizeMode="NoResize"
+        WindowStartupLocation="CenterOwner"
+        ShowInTaskbar="False"
+        FontFamily="Microsoft YaHei UI, Segoe UI"
+        Background="{DynamicResource Brush.CardBg}"
+        Foreground="{DynamicResource Brush.TextPrimary}"
+        Typography.NumeralAlignment="Tabular">
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+        </Grid.RowDefinitions>
+
+        <!-- Header -->
+        <Border Grid.Row="0"
+                Background="{DynamicResource Brush.ElevatedBg}"
+                BorderBrush="{DynamicResource Brush.StrokeDivider}"
+                BorderThickness="0,0,0,1"
+                Padding="18,14,18,12">
+            <StackPanel>
+                <TextBlock Text="请选择本批执行内容"
+                           FontSize="16"
+                           FontWeight="SemiBold"
+                           Foreground="{DynamicResource Brush.TextPrimary}" />
+                <TextBlock Text="普通回收与清空回收站须分批执行"
+                           FontSize="12"
+                           Foreground="{DynamicResource Brush.TextSecondary}"
+                           Margin="0,2,0,0" />
+            </StackPanel>
+        </Border>
+
+        <!-- Body: Two Radio Option Cards + Box-Only Irreversible Acknowledgement -->
+        <StackPanel Grid.Row="1" Margin="18,16">
+            <Border x:Name="OrdinaryCardBorder"
+                    CornerRadius="6"
+                    BorderThickness="1"
+                    Padding="13,11"
+                    Margin="0,0,0,8"
+                    Background="{DynamicResource Brush.CardBg}"
+                    BorderBrush="{DynamicResource Brush.StrokeControl}"
+                    MouseLeftButtonUp="OrdinaryCard_Click"
+                    Cursor="Hand">
+                <DockPanel>
+                    <RadioButton x:Name="OrdinaryRadioButton"
+                                 GroupName="BatchChoiceGroup"
+                                 IsChecked="True"
+                                 VerticalAlignment="Top"
+                                 Margin="0,3,10,0"
+                                 Checked="BatchChoice_Changed"
+                                 AutomationProperties.AutomationId="BatchSplitOrdinaryRadio"
+                                 AutomationProperties.Name="先执行普通文件清理" />
+                    <StackPanel>
+                        <DockPanel>
+                            <Border x:Name="OrdinaryTagBorder"
+                                    DockPanel.Dock="Right"
+                                    CornerRadius="4"
+                                    BorderThickness="1"
+                                    Padding="7,1"
+                                    Background="{DynamicResource Brush.OkBg}"
+                                    BorderBrush="{DynamicResource Brush.OkBorder}">
+                                <TextBlock x:Name="OrdinaryTagText"
+                                           Text="移入回收站"
+                                           FontSize="11.5"
+                                           FontWeight="SemiBold"
+                                           Foreground="{DynamicResource Brush.OkText}" />
+                            </Border>
+                            <TextBlock x:Name="OrdinaryTitleText"
+                                       Text="普通文件清理"
+                                       FontSize="13.5"
+                                       FontWeight="SemiBold"
+                                       Foreground="{DynamicResource Brush.TextPrimary}" />
+                        </DockPanel>
+                        <TextBlock x:Name="OrdinarySummaryText"
+                                   FontSize="12"
+                                   Foreground="{DynamicResource Brush.TextSecondary}"
+                                   TextWrapping="Wrap"
+                                   Margin="0,4,0,0" />
+                    </StackPanel>
+                </DockPanel>
+            </Border>
+
+            <Border x:Name="MaintenanceCardBorder"
+                    CornerRadius="6"
+                    BorderThickness="1"
+                    Padding="13,11"
+                    Background="{DynamicResource Brush.CardBg}"
+                    BorderBrush="{DynamicResource Brush.StrokeControl}"
+                    MouseLeftButtonUp="MaintenanceCard_Click"
+                    Cursor="Hand">
+                <DockPanel>
+                    <RadioButton x:Name="MaintenanceRadioButton"
+                                 GroupName="BatchChoiceGroup"
+                                 VerticalAlignment="Top"
+                                 Margin="0,3,10,0"
+                                 Checked="BatchChoice_Changed"
+                                 AutomationProperties.AutomationId="BatchSplitMaintenanceRadio"
+                                 AutomationProperties.Name="先执行独立系统维护" />
+                    <StackPanel>
+                        <DockPanel>
+                            <Border DockPanel.Dock="Right"
+                                    CornerRadius="4"
+                                    BorderThickness="1"
+                                    Padding="7,1"
+                                    Background="{DynamicResource Brush.DangerBg}"
+                                    BorderBrush="{DynamicResource Brush.DangerBorder}">
+                                <TextBlock Text="不可恢复"
+                                           FontSize="11.5"
+                                           FontWeight="SemiBold"
+                                           Foreground="{DynamicResource Brush.DangerText}" />
+                            </Border>
+                            <TextBlock x:Name="MaintenanceTitleText"
+                                       Text="独立系统维护"
+                                       FontSize="13.5"
+                                       FontWeight="SemiBold"
+                                       Foreground="{DynamicResource Brush.TextPrimary}" />
+                        </DockPanel>
+                        <TextBlock x:Name="MaintenanceSummaryText"
+                                   FontSize="12"
+                                   Foreground="{DynamicResource Brush.TextSecondary}"
+                                   TextWrapping="Wrap"
+                                   Margin="0,4,0,0" />
+                    </StackPanel>
+                </DockPanel>
+            </Border>
+
+            <!-- Box-only irreversible checkbox (clicking text NEVER toggles!) -->
+            <Border x:Name="IrrevAckPanel"
+                    Visibility="Collapsed"
+                    Background="{DynamicResource Brush.DangerBg}"
+                    BorderBrush="{DynamicResource Brush.DangerBorder}"
+                    BorderThickness="1"
+                    CornerRadius="6"
+                    Padding="12,10"
+                    Margin="0,12,0,0">
+                <DockPanel>
+                    <CheckBox x:Name="BatchSplitIrrevCheck"
+                              Content="{x:Null}"
+                              VerticalAlignment="Top"
+                              Margin="0,2,8,0"
+                              Checked="IrrevCheck_Changed"
+                              Unchecked="IrrevCheck_Changed"
+                              AutomationProperties.AutomationId="BatchSplitIrrevCheck"
+                              AutomationProperties.LabeledBy="{Binding ElementName=BatchSplitIrrevLabel}" />
+                    <TextBlock x:Name="BatchSplitIrrevLabel"
+                               TextWrapping="Wrap"
+                               FontSize="12.5"
+                               FontWeight="SemiBold"
+                               Foreground="{DynamicResource Brush.DangerTextDeep}" />
+                </DockPanel>
+            </Border>
+        </StackPanel>
+
+        <!-- Footer -->
+        <Border Grid.Row="2"
+                Background="{DynamicResource Brush.ElevatedBg}"
+                BorderBrush="{DynamicResource Brush.StrokeDivider}"
+                BorderThickness="0,1,0,0"
+                Padding="18,12">
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
+                <Button x:Name="SplitCancelButton"
+                        Content="返回"
+                        MinWidth="88"
+                        IsCancel="True"
+                        Click="SplitCancelButton_Click"
+                        AutomationProperties.AutomationId="BatchSplitCancelButton" />
+                <Button x:Name="SplitConfirmButton"
+                        Content="确认移入回收站"
+                        MinWidth="156"
+                        Margin="8,0,0,0"
+                        IsDefault="False"
+                        Style="{DynamicResource FluentPrimaryButton}"
+                        Click="SplitConfirmButton_Click"
+                        AutomationProperties.AutomationId="BatchSplitConfirmButton" />
+            </StackPanel>
+        </Border>
+    </Grid>
+</Window>
