@@ -452,6 +452,7 @@ public sealed class DuplicateRowViewModel : ObservableObject
             {
                 OnPropertyChanged(nameof(CanSelect));
                 OnPropertyChanged(nameof(StatusBadge));
+                OnPropertyChanged(nameof(StatusChipTone));
                 OnPropertyChanged(nameof(StatusBackground));
                 OnPropertyChanged(nameof(StatusForeground));
                 if (value && _isSelected)
@@ -472,6 +473,7 @@ public sealed class DuplicateRowViewModel : ObservableObject
             {
                 OnPropertyChanged(nameof(CanSelect));
                 OnPropertyChanged(nameof(StatusBadge));
+                OnPropertyChanged(nameof(StatusChipTone));
                 OnPropertyChanged(nameof(StatusBackground));
                 OnPropertyChanged(nameof(StatusForeground));
                 if (value && _isSelected)
@@ -492,6 +494,7 @@ public sealed class DuplicateRowViewModel : ObservableObject
             {
                 OnPropertyChanged(nameof(CanSelect));
                 OnPropertyChanged(nameof(StatusBadge));
+                OnPropertyChanged(nameof(StatusChipTone));
                 OnPropertyChanged(nameof(StatusBackground));
                 OnPropertyChanged(nameof(StatusForeground));
                 if (!string.IsNullOrEmpty(value) && _isSelected)
@@ -510,6 +513,7 @@ public sealed class DuplicateRowViewModel : ObservableObject
             OnPropertyChanged(nameof(CanSelect));
             OnPropertyChanged(nameof(CanMarkRetained));
             OnPropertyChanged(nameof(StatusBadge));
+            OnPropertyChanged(nameof(StatusChipTone));
             OnPropertyChanged(nameof(StatusBackground));
             OnPropertyChanged(nameof(StatusForeground));
             if (retained && _isSelected)
@@ -563,6 +567,15 @@ public sealed class DuplicateRowViewModel : ObservableObject
         }
     }
 
+    public string StatusChipTone =>
+        Entry.IsInProtectedPersonalPath || !string.IsNullOrEmpty(_nonDeletableReason)
+            ? "Danger"
+            : _isRetained
+                ? "Ok"
+                : _isHardLinkAliasOfRetained || _isExcluded
+                    ? "Neutral"
+                    : "Warn";
+
     public string StatusBackground =>
         Entry.IsInProtectedPersonalPath || !string.IsNullOrEmpty(_nonDeletableReason)
             ? "#FEE2E2"
@@ -611,6 +624,7 @@ public sealed class DeadFileRowViewModel : ObservableObject
             {
                 OnPropertyChanged(nameof(CanSelect));
                 OnPropertyChanged(nameof(DeletableBadge));
+                OnPropertyChanged(nameof(StatusChipTone));
                 if (value && _isSelected)
                 {
                     _isSelected = false;
@@ -629,6 +643,7 @@ public sealed class DeadFileRowViewModel : ObservableObject
             {
                 OnPropertyChanged(nameof(CanSelect));
                 OnPropertyChanged(nameof(DeletableBadge));
+                OnPropertyChanged(nameof(StatusChipTone));
                 if (value && _isSelected)
                 {
                     _isSelected = false;
@@ -670,6 +685,12 @@ public sealed class DeadFileRowViewModel : ObservableObject
                 ? "正在写入/活跃（仅查看）"
                 : Candidate.IsDeletable ? "可人工核实" : "仅查看（受保护）";
 
+    public string StatusChipTone => _isRetainedDuplicateCopy
+        ? "Ok"
+        : CanSelect
+            ? "Warn"
+            : "Neutral";
+
     public void SetSelectedWithoutSync(bool selected)
     {
         bool effective = CanSelect && selected;
@@ -683,6 +704,7 @@ public sealed class ExternalToolRowViewModel
 
     public ExternalToolInfo Tool { get; }
     public string StatusText => Tool.IsInstalled ? "已安装" : "未安装";
+    public string StatusChipTone => Tool.IsInstalled ? "Ok" : "Neutral";
     public string StatusBackground => Tool.IsInstalled ? "#DCFCE7" : "#F1F5F9";
     public string StatusForeground => Tool.IsInstalled ? "#166534" : "#64748B";
     public bool CanLaunch => Tool.IsInstalled && !string.IsNullOrWhiteSpace(Tool.LaunchUriOrCommand);
@@ -729,6 +751,24 @@ public sealed class AuditItemRowViewModel
         Item.Status.Contains("Unknown", StringComparison.OrdinalIgnoreCase) ||
         Item.Status.StartsWith("Blocked", StringComparison.OrdinalIgnoreCase) ||
         Item.Status.StartsWith("CleanedAfterQuery", StringComparison.OrdinalIgnoreCase);
+
+    public string StatusChipTone
+    {
+        get
+        {
+            if (Item.Status.StartsWith("Failed", StringComparison.OrdinalIgnoreCase) ||
+                Item.Status is "RecycleFailedOrSkipped" or "PartialFailed")
+                return "Danger";
+            if (HasAlert ||
+                Item.Status.StartsWith("Blocked", StringComparison.OrdinalIgnoreCase) ||
+                Item.Status.StartsWith("Skipped", StringComparison.OrdinalIgnoreCase) ||
+                Item.Status is "Cancelled" or "PartialCancelled" or "PartialCleaned" or "PartialMixedCleaned")
+                return "Warn";
+            if (Item.Status is "Cleaned" or "Recycled" or "MixedCleaned" or "GuidedExternalLaunch")
+                return "Ok";
+            return "Neutral";
+        }
+    }
 
     public string StatusDisplay => Item.Status switch
     {
@@ -879,4 +919,105 @@ public sealed class ConfirmationDialogModel
     public bool HasHighRiskItems => HighRiskItems.Count > 0;
     public bool HasElevationRequiredWithoutAdmin => !IsProcessElevated && ElevationRequiredItems.Count > 0;
     public bool ProceedsToExecution { get; set; }
+}
+
+public sealed class AppBreakdownDisplayRow
+{
+    public AppBreakdownDisplayRow(AppSpaceBreakdown item, double percent, int colorSlot)
+    {
+        Item = item ?? throw new ArgumentNullException(nameof(item));
+        Percent = Math.Clamp(percent, 0.0, 100.0);
+        ColorSlot = Math.Clamp(colorSlot, 0, 4);
+    }
+
+    public AppSpaceBreakdown Item { get; }
+    public string AppName => Item.AppName;
+    public string SourceCategory => Item.SourceCategory;
+    public long AllocatedBytes => Item.AllocatedBytes;
+    public long LogicalBytes => Item.LogicalBytes;
+    public long SortBytes => Item.AllocatedBytes > 0 ? Item.AllocatedBytes : Item.LogicalBytes;
+    public int ItemCount => Item.ItemCount;
+    public string ItemCountDisplay => Item.ItemCount.ToString("N0");
+    public string FormattedAllocatedSize => AuditReportWriter.FormatBytes(Item.AllocatedBytes);
+    public string FormattedLogicalSize => AuditReportWriter.FormatBytes(Item.LogicalBytes);
+    public double Percent { get; }
+    public string PercentText => $"{Percent:F1}%";
+    public int ColorSlot { get; }
+}
+
+public sealed class SmallFileClusterDisplayRow
+{
+    public SmallFileClusterDisplayRow(SmallFileCluster cluster)
+    {
+        Cluster = cluster ?? throw new ArgumentNullException(nameof(cluster));
+    }
+
+    public SmallFileCluster Cluster { get; }
+    public string DisplayName => Cluster.DisplayName;
+    public int FileCount => Cluster.FileCount;
+    public string FileCountDisplay => Cluster.FileCount.ToString("N0");
+    public long SortBytes => Math.Max(0L, Cluster.LogicalBytes);
+    public string FormattedLogicalSize => AuditReportWriter.FormatBytes(Cluster.LogicalBytes);
+    public string OwnerApp => Cluster.OwnerApp;
+    public string Explanation => Cluster.Explanation;
+    public string RootPath => Cluster.RootPath;
+}
+
+public sealed class DuplicateDirectoryDisplayRow
+{
+    public DuplicateDirectoryDisplayRow(DuplicateDirectoryGroup group)
+    {
+        Group = group ?? throw new ArgumentNullException(nameof(group));
+    }
+
+    public DuplicateDirectoryGroup Group { get; }
+    public string PrimaryPath => Group.PrimaryPath;
+    public bool IsExactMatch => Group.IsExactMatch;
+    public string MatchBadgeText => Group.IsExactMatch ? "完全一致" : "部分重叠";
+    public string MatchBadgeTone => Group.IsExactMatch ? "Warn" : "Neutral";
+    public int SharedFileCount => Group.SharedFileCount;
+    public string SharedBytesText => AuditReportWriter.FormatBytes(Group.SharedBytes);
+    public string OverlapSummary => Group.OverlapSummary;
+}
+
+public sealed class StageStatusDisplayRow
+{
+    public StageStatusDisplayRow(StageStatusInfo stage)
+    {
+        Stage = stage ?? throw new ArgumentNullException(nameof(stage));
+    }
+
+    public StageStatusInfo Stage { get; }
+    public string DisplayName => Stage.DisplayName;
+    public string Message => Stage.Message;
+
+    public string StateBadgeText => Stage.State switch
+    {
+        ScanStageState.Running => "运行中",
+        ScanStageState.Completed => "已完成",
+        ScanStageState.PartialCompleted => "部分完成",
+        ScanStageState.TimedOut => "已超时",
+        ScanStageState.Failed => "失败",
+        ScanStageState.AccessDenied => "无权限",
+        ScanStageState.Cancelled => "已取消",
+        ScanStageState.NotEnabled => "未启用",
+        ScanStageState.EmptyResult => "无结果",
+        _ => Stage.State.ToString()
+    };
+
+    public string StateBadgeTone => Stage.State switch
+    {
+        ScanStageState.Completed => "Ok",
+        ScanStageState.PartialCompleted or ScanStageState.TimedOut or ScanStageState.EmptyResult or ScanStageState.AccessDenied => "Warn",
+        ScanStageState.Failed => "Danger",
+        _ => "Neutral"
+    };
+
+    public string DurationText => Stage.DurationMs switch
+    {
+        <= 0 => "—",
+        < 1000 => $"{Stage.DurationMs} ms",
+        < 60_000 => $"{Stage.DurationMs / 1000.0:F2} s",
+        _ => TimeSpan.FromMilliseconds(Stage.DurationMs).ToString(@"mm\:ss")
+    };
 }

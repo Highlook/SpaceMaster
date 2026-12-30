@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Threading;
 using SpaceSnifferCleaner.App.Themes;
@@ -117,14 +118,15 @@ public sealed class MainViewModel : ObservableObject
     private bool _isBusy;
     private bool _isProgressIndeterminate;
     private int _progressPercent;
-    private string _statusMessage = "选择目标盘符后点击「快速扫描」或「深度分析」（扫描不会删除任何文件）。";
+    private string _statusMessage = "选择目标磁盘后开始扫描（扫描严格只读，不修改文件）。";
     private string _spaceSnifferAvailabilityText = string.Empty;
+    private string _spaceSnifferStatusSummaryText = "未检测";
     private string _spaceSnifferSummaryText = "尚未运行空间分布导出。";
     private string _spaceCoverageSummaryText = string.Empty;
     private string _dismSummaryText = "尚未检测系统组件存储。";
     private string _dismRawOutput = string.Empty;
     private string _warningsText = string.Empty;
-    private string _selectedSummaryText = "已选 0 项 · 待核实 0 · 拟回收 0 B · 预计立即释放 0 B";
+    private string _selectedSummaryText = "已选 0 项";
     private string _hiddenSelectedHint = string.Empty;
     private string _auditSummaryText = string.Empty;
     private string _auditFilterStatus = "全部";
@@ -442,11 +444,17 @@ public sealed class MainViewModel : ObservableObject
     public ObservableCollection<IndexedEntryRow> PagedIndexedEntries { get; } = [];
     public ObservableCollection<SpaceSnifferEntryRow> SpaceSnifferEntries { get; } = [];
     public ObservableCollection<SmallFileCluster> SmallFileClusters { get; } = [];
+    public ObservableCollection<SmallFileClusterDisplayRow> SmallFileClusterRows { get; } = [];
     public ObservableCollection<DuplicateDirectoryGroup> DuplicateDirectories { get; } = [];
+    public ObservableCollection<DuplicateDirectoryDisplayRow> DuplicateDirectoryRows { get; } = [];
     public ObservableCollection<AppSpaceBreakdown> AppBreakdowns { get; } = [];
+    public ObservableCollection<AppBreakdownDisplayRow> AppBreakdownDisplayRows { get; } = [];
+    public ObservableCollection<AppBreakdownDisplayRow> TopAppBreakdowns { get; } = [];
     public ObservableCollection<DuplicateRowViewModel> DuplicateEntries { get; } = [];
     public ObservableCollection<DeadFileRowViewModel> DeadFileEntries { get; } = [];
     public ObservableCollection<StageStatusInfo> StageStatuses { get; } = [];
+    public ObservableCollection<StageStatusDisplayRow> StageStatusDisplayRows { get; } = [];
+    public ObservableCollection<string> LocalizedDiagnosticWarnings { get; } = [];
     public ObservableCollection<RankingItemViewModel> ImmediateRanking { get; } = [];
     public ObservableCollection<RankingItemViewModel> ReviewLargestRanking { get; } = [];
     public ObservableCollection<RankingItemViewModel> GrowthOrSmallFileRanking { get; } = [];
@@ -626,6 +634,12 @@ public sealed class MainViewModel : ObservableObject
     {
         get => _spaceSnifferAvailabilityText;
         private set => SetProperty(ref _spaceSnifferAvailabilityText, value);
+    }
+
+    public string SpaceSnifferStatusSummaryText
+    {
+        get => _spaceSnifferStatusSummaryText;
+        private set => SetProperty(ref _spaceSnifferStatusSummaryText, value);
     }
 
     public DriveOption? SelectedDrive
@@ -895,7 +909,47 @@ public sealed class MainViewModel : ObservableObject
     }
 
     public bool HasReport => _lastScanReport != null && !_hasActiveScanMismatch;
+    public bool IsNoReport => !HasReport;
     public bool HasValidReport => HasReport && !IsBusy;
+    public bool IsLastScanQuickProfile => HasReport && string.Equals(_lastScanReport?.Session?.ProfileName, "Quick", StringComparison.OrdinalIgnoreCase);
+    public bool ShowAnalysisQuickEmptyState => IsLastScanQuickProfile && _activeAnalysisTab is AnalysisSubTab.Index or AnalysisSubTab.SmallClusters or AnalysisSubTab.DuplicateDirs or AnalysisSubTab.Duplicates or AnalysisSubTab.OldFiles;
+    public bool ShowAnalysisAppsView => HasReport && IsAnalysisAppsActive;
+    public bool ShowAnalysisIndexView => HasReport && IsAnalysisIndexActive && !IsLastScanQuickProfile;
+    public bool ShowAnalysisSpaceSnifferView => HasReport && IsAnalysisSpaceSnifferActive;
+    public bool ShowAnalysisSmallClustersView => HasReport && IsAnalysisSmallClustersActive && !IsLastScanQuickProfile;
+    public bool ShowAnalysisDuplicateDirsView => HasReport && IsAnalysisDuplicateDirsActive && !IsLastScanQuickProfile;
+    public bool ShowAnalysisDuplicatesView => HasReport && IsAnalysisDuplicatesActive && !IsLastScanQuickProfile;
+    public bool ShowAnalysisOldFilesView => HasReport && IsAnalysisOldFilesActive && !IsLastScanQuickProfile;
+    public bool HasTopAppBreakdowns => TopAppBreakdowns.Count > 0;
+    public bool HasNoDuplicateRows => ShowAnalysisDuplicatesView && DuplicateEntries.Count == 0;
+    public bool HasNoDeadFileRows => ShowAnalysisOldFilesView && DeadFileEntries.Count == 0;
+    public bool HasNoSpaceSnifferRows => ShowAnalysisSpaceSnifferView && SpaceSnifferEntries.Count == 0;
+    public bool HasNoExclusions => ExcludedPathsList.Count == 0;
+    public bool HasLocalizedWarnings => LocalizedDiagnosticWarnings.Count > 0;
+    public bool HasNoStageStatuses => StageStatusDisplayRows.Count == 0;
+    public bool HasNoProtectedPaths => ProtectedPathsSummary.Count == 0;
+    public string SpaceDistributionHeaderText
+    {
+        get
+        {
+            if (_lastScanReport == null) return "空间分布汇总";
+            string letter = !string.IsNullOrWhiteSpace(_lastScanReport.TargetDriveRoot) ? _lastScanReport.TargetDriveRoot[..1] : (SelectedDrive?.DriveLetter ?? "目标");
+            return _lastScanReport.SpaceAccounting is { DriveUsedBytes: > 0 } sa
+                ? $"{letter}: 空间分布 · 已用 {AuditReportWriter.FormatBytes(sa.DriveUsedBytes)}"
+                : $"{letter}: 空间分布汇总";
+        }
+    }
+    public string SpaceDistributionCoverageBadgeText => _lastScanReport?.SpaceAccounting is { } sa
+        ? $"覆盖 {sa.CoveragePercent:F1}% · 已去重"
+        : "按应用占用排序";
+    public string AnalysisQuickEmptySubtitle
+    {
+        get
+        {
+            string letter = !string.IsNullOrWhiteSpace(_lastScanReport?.TargetDriveRoot) ? _lastScanReport.TargetDriveRoot[..1] : (SelectedDrive?.DriveLetter ?? "目标");
+            return $"切换运行深度分析后即可查看 {letter}: 的全量索引、小文件堆积、重复组与旧文件。";
+        }
+    }
     public bool ShowWorkspaceTabs => HasReport || _showWorkspaceWithoutReport;
     public bool ShowEmptyHome => !HasReport && !IsBusy && !_showWorkspaceWithoutReport;
     public bool ShowBusyScanningPlaceholder => IsBusy && !HasReport && !_showWorkspaceWithoutReport;
@@ -1348,8 +1402,20 @@ public sealed class MainViewModel : ObservableObject
         string? exe = _spaceSnifferRunner.ResolveExecutablePath();
         IsSpaceSnifferAvailable = !string.IsNullOrEmpty(exe) && File.Exists(exe);
         SpaceSnifferAvailabilityText = IsSpaceSnifferAvailable
-            ? $"SpaceSniffer 就绪: {exe}"
-            : "未检测到外部 SpaceSniffer.exe（深度分析将由内置引擎独立完成）";
+            ? $"SpaceSniffer 路径: {exe}"
+            : "未检测到外部 SpaceSniffer.exe（内置引擎可独立完成分析）";
+        if (!IsSpaceSnifferAvailable)
+        {
+            SpaceSnifferStatusSummaryText = "未检测到外部 SpaceSniffer（内置引擎独立分析）";
+        }
+        else if (!string.IsNullOrEmpty(exe) && exe.StartsWith(AppContext.BaseDirectory, StringComparison.OrdinalIgnoreCase))
+        {
+            SpaceSnifferStatusSummaryText = "已就绪（内置便携版）";
+        }
+        else
+        {
+            SpaceSnifferStatusSummaryText = "已就绪（外部已定位）";
+        }
         LaunchSpaceSnifferCommand.RaiseCanExecuteChanged();
     }
 
@@ -1843,19 +1909,36 @@ public sealed class MainViewModel : ObservableObject
                 SpaceSnifferEntries.Add(row);
             }
 
-            foreach (SmallFileCluster cluster in report.SmallFileClusters ?? [])
+            foreach (SmallFileCluster cluster in (report.SmallFileClusters ?? []).OrderByDescending(c => c.LogicalBytes))
             {
                 SmallFileClusters.Add(cluster);
+                SmallFileClusterRows.Add(new SmallFileClusterDisplayRow(cluster));
             }
 
-            foreach (DuplicateDirectoryGroup dupDir in report.DuplicateDirectories ?? [])
+            foreach (DuplicateDirectoryGroup dupDir in (report.DuplicateDirectories ?? []).OrderByDescending(d => d.SharedBytes))
             {
                 DuplicateDirectories.Add(dupDir);
+                DuplicateDirectoryRows.Add(new DuplicateDirectoryDisplayRow(dupDir));
             }
 
-            foreach (AppSpaceBreakdown bd in report.AppBreakdowns ?? [])
+            var sortedBreakdowns = (report.AppBreakdowns ?? [])
+                .OrderByDescending(b => Math.Max(b.AllocatedBytes, b.LogicalBytes))
+                .ToArray();
+            long breakdownDenom = report.SpaceAccounting is { ExplainedUniqueAllocatedBytes: > 0 } bsa
+                ? bsa.ExplainedUniqueAllocatedBytes
+                : Math.Max(1L, sortedBreakdowns.Sum(x => x.AllocatedBytes > 0 ? x.AllocatedBytes : x.LogicalBytes));
+            for (int i = 0; i < sortedBreakdowns.Length; i++)
             {
+                AppSpaceBreakdown bd = sortedBreakdowns[i];
                 AppBreakdowns.Add(bd);
+                long val = bd.AllocatedBytes > 0 ? bd.AllocatedBytes : bd.LogicalBytes;
+                double pct = Math.Clamp(val * 100.0 / breakdownDenom, 0.0, 100.0);
+                var displayRow = new AppBreakdownDisplayRow(bd, pct, Math.Min(i, 4));
+                AppBreakdownDisplayRows.Add(displayRow);
+                if (i < 5)
+                {
+                    TopAppBreakdowns.Add(displayRow);
+                }
             }
 
             foreach (DuplicateGroup grp in report.DuplicateGroups)
@@ -1889,6 +1972,7 @@ public sealed class MainViewModel : ObservableObject
             foreach (StageStatusInfo stage in report.StageStatuses ?? [])
             {
                 StageStatuses.Add(stage);
+                StageStatusDisplayRows.Add(new StageStatusDisplayRow(stage));
             }
 
             // P1-07: Include EmptyResult alongside TimedOut/Failed/PartialCompleted so user sees unfinished/empty external view honestly
@@ -1941,6 +2025,11 @@ public sealed class MainViewModel : ObservableObject
             WarningsText = report.Warnings.Count > 0
                 ? string.Join(Environment.NewLine, report.Warnings.Select(w => $"• {w}"))
                 : "无警告。";
+
+            foreach (string w in report.Warnings)
+            {
+                LocalizedDiagnosticWarnings.Add(LocalizeDiagnosticWarning(w));
+            }
 
             _currentPage = 1;
             ApplyFiltersAndPagination();
@@ -2346,6 +2435,7 @@ public sealed class MainViewModel : ObservableObject
         {
             ExcludedPathsList.Add(ex);
         }
+        OnPropertyChanged(nameof(HasNoExclusions));
     }
 
     private void ApplyFiltersAndPagination()
@@ -2408,6 +2498,9 @@ public sealed class MainViewModel : ObservableObject
 
         PrevPageCommand.RaiseCanExecuteChanged();
         NextPageCommand.RaiseCanExecuteChanged();
+        OnPropertyChanged(nameof(HasNoDuplicateRows));
+        OnPropertyChanged(nameof(HasNoDeadFileRows));
+        OnPropertyChanged(nameof(HasNoSpaceSnifferRows));
         RecalculateSelectedSummary();
     }
 
@@ -3108,11 +3201,17 @@ public sealed class MainViewModel : ObservableObject
         PagedIndexedEntries.Clear();
         SpaceSnifferEntries.Clear();
         SmallFileClusters.Clear();
+        SmallFileClusterRows.Clear();
         DuplicateDirectories.Clear();
+        DuplicateDirectoryRows.Clear();
         AppBreakdowns.Clear();
+        AppBreakdownDisplayRows.Clear();
+        TopAppBreakdowns.Clear();
         DuplicateEntries.Clear();
         DeadFileEntries.Clear();
         StageStatuses.Clear();
+        StageStatusDisplayRows.Clear();
+        LocalizedDiagnosticWarnings.Clear();
         ImmediateRanking.Clear();
         ReviewLargestRanking.Clear();
         GrowthOrSmallFileRanking.Clear();
@@ -3136,7 +3235,9 @@ public sealed class MainViewModel : ObservableObject
     private void NotifyReportStateChanged()
     {
         OnPropertyChanged(nameof(HasReport));
+        OnPropertyChanged(nameof(IsNoReport));
         OnPropertyChanged(nameof(HasValidReport));
+        OnPropertyChanged(nameof(IsLastScanQuickProfile));
         OnPropertyChanged(nameof(ShowWorkspaceTabs));
         OnPropertyChanged(nameof(ShowEmptyHome));
         OnPropertyChanged(nameof(ShowBusyScanningPlaceholder));
@@ -3144,10 +3245,25 @@ public sealed class MainViewModel : ObservableObject
         OnPropertyChanged(nameof(ShowScanningTelemetryView));
         OnPropertyChanged(nameof(ShowHomeViewOnScanTab));
         OnPropertyChanged(nameof(HeaderContextText));
-        OnPropertyChanged(nameof(ShowBackgroundScanStrip));
-        OnPropertyChanged(nameof(ShowScanningTelemetryView));
-        OnPropertyChanged(nameof(ShowHomeViewOnScanTab));
-        OnPropertyChanged(nameof(HeaderContextText));
+        OnPropertyChanged(nameof(ShowAnalysisQuickEmptyState));
+        OnPropertyChanged(nameof(ShowAnalysisAppsView));
+        OnPropertyChanged(nameof(ShowAnalysisIndexView));
+        OnPropertyChanged(nameof(ShowAnalysisSpaceSnifferView));
+        OnPropertyChanged(nameof(ShowAnalysisSmallClustersView));
+        OnPropertyChanged(nameof(ShowAnalysisDuplicateDirsView));
+        OnPropertyChanged(nameof(ShowAnalysisDuplicatesView));
+        OnPropertyChanged(nameof(ShowAnalysisOldFilesView));
+        OnPropertyChanged(nameof(HasTopAppBreakdowns));
+        OnPropertyChanged(nameof(HasNoDuplicateRows));
+        OnPropertyChanged(nameof(HasNoDeadFileRows));
+        OnPropertyChanged(nameof(HasNoSpaceSnifferRows));
+        OnPropertyChanged(nameof(HasNoExclusions));
+        OnPropertyChanged(nameof(HasLocalizedWarnings));
+        OnPropertyChanged(nameof(HasNoStageStatuses));
+        OnPropertyChanged(nameof(HasNoProtectedPaths));
+        OnPropertyChanged(nameof(SpaceDistributionHeaderText));
+        OnPropertyChanged(nameof(SpaceDistributionCoverageBadgeText));
+        OnPropertyChanged(nameof(AnalysisQuickEmptySubtitle));
         OnPropertyChanged(nameof(RecommendedCount));
         OnPropertyChanged(nameof(ReviewCount));
         OnPropertyChanged(nameof(SelectedCount));
@@ -3239,6 +3355,17 @@ public sealed class MainViewModel : ObservableObject
         OnPropertyChanged(nameof(ShowScanningTelemetryView));
         OnPropertyChanged(nameof(ShowHomeViewOnScanTab));
         OnPropertyChanged(nameof(HeaderContextText));
+        OnPropertyChanged(nameof(ShowAnalysisQuickEmptyState));
+        OnPropertyChanged(nameof(ShowAnalysisAppsView));
+        OnPropertyChanged(nameof(ShowAnalysisIndexView));
+        OnPropertyChanged(nameof(ShowAnalysisSpaceSnifferView));
+        OnPropertyChanged(nameof(ShowAnalysisSmallClustersView));
+        OnPropertyChanged(nameof(ShowAnalysisDuplicateDirsView));
+        OnPropertyChanged(nameof(ShowAnalysisDuplicatesView));
+        OnPropertyChanged(nameof(ShowAnalysisOldFilesView));
+        OnPropertyChanged(nameof(HasNoDuplicateRows));
+        OnPropertyChanged(nameof(HasNoDeadFileRows));
+        OnPropertyChanged(nameof(HasNoSpaceSnifferRows));
     }
 
     private void NotifyScanTierProperties()
@@ -3316,6 +3443,46 @@ public sealed class MainViewModel : ObservableObject
         CancelSelfCheckCommand?.RaiseCanExecuteChanged();
         ExportAiAcceptanceBundleCommand?.RaiseCanExecuteChanged();
         OpenAcceptanceBundleFolderCommand?.RaiseCanExecuteChanged();
+    }
+
+    private static string LocalizeDiagnosticWarning(string raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return string.Empty;
+        string s = raw.Trim();
+
+        Match mLocked = Regex.Match(s, @"^Skipped\s+(\d+)\s+locked or unreadable files.*", RegexOptions.IgnoreCase);
+        if (mLocked.Success)
+        {
+            return $"已跳过 {mLocked.Groups[1].Value} 个锁定或不可读文件（重复内容比对）";
+        }
+
+        Match mInacc = Regex.Match(s, @"^Skipped\s+(\d+)\s+inaccessible directories.*", RegexOptions.IgnoreCase);
+        if (mInacc.Success)
+        {
+            return $"已跳过 {mInacc.Groups[1].Value} 处无权限访问目录（长期未修改文件检查）";
+        }
+
+        Match mRestr = Regex.Match(s, @"^Skipped\s+(\d+)\s+restricted directories.*", RegexOptions.IgnoreCase);
+        if (mRestr.Success)
+        {
+            return $"已跳过 {mRestr.Groups[1].Value} 处受限系统目录（需管理员权限访问）";
+        }
+
+        if (s.Contains("DISM timed out", StringComparison.OrdinalIgnoreCase))
+        {
+            return "DISM 组件存储分析超时，已跳过";
+        }
+        if (s.Contains("DISM failed", StringComparison.OrdinalIgnoreCase))
+        {
+            return "DISM 组件存储分析未成功，可展开详细诊断记录查看";
+        }
+
+        string baseDir = AppContext.BaseDirectory.TrimEnd('\\', '/');
+        if (!string.IsNullOrEmpty(baseDir) && s.Contains(baseDir, StringComparison.OrdinalIgnoreCase))
+        {
+            s = s.Replace(baseDir, "[程序目录]", StringComparison.OrdinalIgnoreCase);
+        }
+        return s;
     }
 
     private static string MapFriendlyStageStatus(string stage, string fallback) => stage switch
@@ -4357,7 +4524,7 @@ public sealed class MainViewModel : ObservableObject
                     return;
                 }
 
-                bool approved = ConfirmManualNotesShareCallback("分享前人工备注脱敏预览确认", snapshot.PreviewMessage);
+                bool approved = ConfirmManualNotesShareCallback("分享前人工备注脱敏预览确认 — SpaceMaster", snapshot.PreviewMessage);
                 if (!approved)
                 {
                     SelfCheckStatusText = "已取消导出 AI 验收包（已保留本次自检结果与人工备注草稿，可修改后重新导出）。";

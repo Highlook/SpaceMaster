@@ -1573,6 +1573,38 @@
                                         </StackPanel>
                                     </DockPanel>
                                 </Border>
+
+                                <!-- No-Report Empty State (covers rows 1..3) -->
+                                <Border Grid.Row="1" Grid.RowSpan="3"
+                                        Background="{DynamicResource Brush.CardBg}"
+                                        Visibility="{Binding IsNoReport, Converter={StaticResource BoolToVis}}">
+                                    <Border Background="{DynamicResource Brush.LayerBg}"
+                                            BorderBrush="{DynamicResource Brush.StrokeDivider}"
+                                            BorderThickness="1"
+                                            CornerRadius="6"
+                                            Padding="28,24"
+                                            HorizontalAlignment="Center"
+                                            VerticalAlignment="Center"
+                                            MaxWidth="480">
+                                        <StackPanel HorizontalAlignment="Center">
+                                            <Border Width="44" Height="44" CornerRadius="8" Background="{DynamicResource Brush.TagNeutralBg}" HorizontalAlignment="Center" Margin="0,0,0,10">
+                                                <Path Data="M3,5 L17,5 L17,15 L3,15 Z M3,11 L17,11" Width="22" Height="22" Stretch="Uniform"
+                                                      Stroke="{DynamicResource Brush.TextSecondary}" StrokeThickness="1.5"
+                                                      HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                            </Border>
+                                            <TextBlock Text="尚未扫描磁盘" FontSize="15" FontWeight="SemiBold" Foreground="{DynamicResource Brush.TextPrimary}" TextAlignment="Center" Margin="0,0,0,4" />
+                                            <TextBlock Text="先选择一个磁盘运行快速、深度或穷举扫描。" FontSize="12.5" Foreground="{DynamicResource Brush.TextSecondary}" TextWrapping="Wrap" TextAlignment="Center" Margin="0,0,0,14" />
+                                            <Button Content="去选盘扫描"
+                                                    Command="{Binding NavigateSectionCommand}"
+                                                    CommandParameter="Scan"
+                                                    Style="{StaticResource FluentPrimaryButton}"
+                                                    Padding="16,5"
+                                                    HorizontalAlignment="Center"
+                                                    AutomationProperties.AutomationId="CleanupEmptyGoScanButton"
+                                                    AutomationProperties.Name="去选盘扫描" />
+                                        </StackPanel>
+                                    </Border>
+                                </Border>
                             </Grid>
 
                             <!-- ==================== SECTION 3: SPACE ANALYSIS ==================== -->
@@ -1580,6 +1612,7 @@
                                 <Grid.RowDefinitions>
                                     <RowDefinition Height="Auto" />
                                     <RowDefinition Height="*" />
+                                    <RowDefinition Height="Auto" />
                                 </Grid.RowDefinitions>
 
                                 <Border Grid.Row="0" Background="{DynamicResource Brush.LayerBg}" BorderBrush="{DynamicResource Brush.StrokeDivider}" BorderThickness="0,0,0,1" Padding="20,12,20,0">
@@ -1624,20 +1657,177 @@
                                 </Border>
 
                                 <Grid Grid.Row="1" Background="{DynamicResource Brush.CardBg}">
-                                    <!-- Apps -->
-                                    <DataGrid Visibility="{Binding IsAnalysisAppsActive, Converter={StaticResource BoolToVis}}"
-                                              ItemsSource="{Binding AppBreakdowns}" AutoGenerateColumns="False" IsReadOnly="True" BorderThickness="0">
-                                        <DataGrid.Columns>
-                                            <DataGridTextColumn Header="应用 / 归组" Binding="{Binding AppName}" Width="220" />
-                                            <DataGridTextColumn Header="分类" Binding="{Binding SourceCategory}" Width="120" />
-                                            <DataGridTextColumn Header="分配字节" Binding="{Binding AllocatedBytes}" Width="130" />
-                                            <DataGridTextColumn Header="逻辑字节" Binding="{Binding LogicalBytes}" Width="130" />
-                                            <DataGridTextColumn Header="项数" Binding="{Binding ItemCount}" Width="90" />
-                                        </DataGrid.Columns>
-                                    </DataGrid>
+                                    <!-- No-Report Empty State -->
+                                    <Border Visibility="{Binding IsNoReport, Converter={StaticResource BoolToVis}}"
+                                            Background="{DynamicResource Brush.CardBg}">
+                                        <Border Background="{DynamicResource Brush.LayerBg}"
+                                                BorderBrush="{DynamicResource Brush.StrokeDivider}"
+                                                BorderThickness="1"
+                                                CornerRadius="6"
+                                                Padding="28,24"
+                                                HorizontalAlignment="Center"
+                                                VerticalAlignment="Center"
+                                                MaxWidth="480">
+                                            <StackPanel HorizontalAlignment="Center">
+                                                <Border Width="44" Height="44" CornerRadius="8" Background="{DynamicResource Brush.TagNeutralBg}" HorizontalAlignment="Center" Margin="0,0,0,10">
+                                                    <Path Data="M3,16 L3,9 L6.5,9 L6.5,16 M8.25,16 L8.25,4 L11.75,4 L11.75,16 M13.5,16 L13.5,7 L17,7 L17,16" Width="22" Height="22" Stretch="Uniform"
+                                                          Stroke="{DynamicResource Brush.TextSecondary}" StrokeThickness="1.5"
+                                                          HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                                </Border>
+                                                <TextBlock Text="尚未生成空间分析数据" FontSize="15" FontWeight="SemiBold" Foreground="{DynamicResource Brush.TextPrimary}" TextAlignment="Center" Margin="0,0,0,4" />
+                                                <TextBlock Text="运行深度或穷举扫描后，可在此查看应用汇总、全量索引、小文件堆积、重复组与旧文件。" FontSize="12.5" Foreground="{DynamicResource Brush.TextSecondary}" TextWrapping="Wrap" TextAlignment="Center" Margin="0,0,0,14" />
+                                                <Button Content="去选盘扫描"
+                                                        Command="{Binding NavigateSectionCommand}"
+                                                        CommandParameter="Scan"
+                                                        Style="{StaticResource FluentPrimaryButton}"
+                                                        Padding="16,5"
+                                                        HorizontalAlignment="Center"
+                                                        AutomationProperties.AutomationId="AnalysisEmptyGoScanButton"
+                                                        AutomationProperties.Name="去选盘扫描" />
+                                            </StackPanel>
+                                        </Border>
+                                    </Border>
 
-                                    <!-- Index (with pager) -->
-                                    <DockPanel Visibility="{Binding IsAnalysisIndexActive, Converter={StaticResource BoolToVis}}">
+                                    <!-- Quick-Scan Deep-Only Empty State -->
+                                    <Border Visibility="{Binding ShowAnalysisQuickEmptyState, Converter={StaticResource BoolToVis}}"
+                                            Background="{DynamicResource Brush.CardBg}">
+                                        <Border Background="{DynamicResource Brush.LayerBg}"
+                                                BorderBrush="{DynamicResource Brush.StrokeDivider}"
+                                                BorderThickness="1"
+                                                CornerRadius="6"
+                                                Padding="28,24"
+                                                HorizontalAlignment="Center"
+                                                VerticalAlignment="Center"
+                                                MaxWidth="480">
+                                            <StackPanel HorizontalAlignment="Center">
+                                                <TextBlock Text="快速扫描未启用全盘索引" FontSize="15" FontWeight="SemiBold" Foreground="{DynamicResource Brush.TextPrimary}" TextAlignment="Center" Margin="0,0,0,4" />
+                                                <TextBlock Text="{Binding AnalysisQuickEmptySubtitle}" FontSize="12.5" Foreground="{DynamicResource Brush.TextSecondary}" TextWrapping="Wrap" TextAlignment="Center" Margin="0,0,0,14" />
+                                                <Button Content="运行深度分析"
+                                                        Command="{Binding DeepScanCommand}"
+                                                        Style="{StaticResource FluentPrimaryButton}"
+                                                        Padding="16,5"
+                                                        HorizontalAlignment="Center"
+                                                        AutomationProperties.AutomationId="AnalysisRunDeepButton"
+                                                        AutomationProperties.Name="运行深度分析" />
+                                            </StackPanel>
+                                        </Border>
+                                    </Border>
+
+                                    <!-- 3.1 Apps Breakdown + Space Distribution Bar Card -->
+                                    <Grid Visibility="{Binding ShowAnalysisAppsView, Converter={StaticResource BoolToVis}}">
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="Auto" />
+                                            <RowDefinition Height="*" />
+                                        </Grid.RowDefinitions>
+
+                                        <Border Grid.Row="0"
+                                                Visibility="{Binding HasTopAppBreakdowns, Converter={StaticResource BoolToVis}}"
+                                                Background="{DynamicResource Brush.CardBg}"
+                                                BorderBrush="{DynamicResource Brush.StrokeCard}"
+                                                BorderThickness="1"
+                                                CornerRadius="6"
+                                                Margin="18,14,18,10"
+                                                Padding="14,12">
+                                            <StackPanel>
+                                                <DockPanel Margin="0,0,0,10">
+                                                    <TextBlock DockPanel.Dock="Right" Text="{Binding SpaceDistributionCoverageBadgeText}" FontSize="12" Foreground="{DynamicResource Brush.TextSecondary}" VerticalAlignment="Center" />
+                                                    <TextBlock Text="{Binding SpaceDistributionHeaderText}" FontSize="13" FontWeight="SemiBold" Foreground="{DynamicResource Brush.TextPrimary}" VerticalAlignment="Center" />
+                                                </DockPanel>
+                                                <ItemsControl ItemsSource="{Binding TopAppBreakdowns}">
+                                                    <ItemsControl.ItemTemplate>
+                                                        <DataTemplate>
+                                                            <Grid Margin="0,3">
+                                                                <Grid.ColumnDefinitions>
+                                                                    <ColumnDefinition Width="165" />
+                                                                    <ColumnDefinition Width="*" />
+                                                                    <ColumnDefinition Width="86" />
+                                                                    <ColumnDefinition Width="58" />
+                                                                </Grid.ColumnDefinitions>
+                                                                <TextBlock Grid.Column="0" Text="{Binding AppName}" ToolTip="{Binding AppName}" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource Brush.TextPrimary}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                                                <ProgressBar Grid.Column="1" Minimum="0" Maximum="100" Value="{Binding Percent, Mode=OneWay}" Height="10" Margin="10,0" VerticalAlignment="Center">
+                                                                    <ProgressBar.Style>
+                                                                        <Style TargetType="ProgressBar">
+                                                                            <Setter Property="Foreground" Value="{DynamicResource Brush.Accent}" />
+                                                                            <Setter Property="Background" Value="{DynamicResource Brush.TrackBg}" />
+                                                                            <Setter Property="BorderThickness" Value="0" />
+                                                                            <Setter Property="Template">
+                                                                                <Setter.Value>
+                                                                                    <ControlTemplate TargetType="ProgressBar">
+                                                                                        <Border x:Name="PART_Track" Background="{TemplateBinding Background}" CornerRadius="3" ClipToBounds="True">
+                                                                                            <Border x:Name="PART_Indicator" HorizontalAlignment="Left" Background="{TemplateBinding Foreground}" CornerRadius="3" />
+                                                                                        </Border>
+                                                                                    </ControlTemplate>
+                                                                                </Setter.Value>
+                                                                            </Setter>
+                                                                            <Style.Triggers>
+                                                                                <DataTrigger Binding="{Binding ColorSlot}" Value="1"><Setter Property="Foreground" Value="{DynamicResource Brush.BarC2}" /></DataTrigger>
+                                                                                <DataTrigger Binding="{Binding ColorSlot}" Value="2"><Setter Property="Foreground" Value="{DynamicResource Brush.BarC3}" /></DataTrigger>
+                                                                                <DataTrigger Binding="{Binding ColorSlot}" Value="3"><Setter Property="Foreground" Value="{DynamicResource Brush.BarC4}" /></DataTrigger>
+                                                                                <DataTrigger Binding="{Binding ColorSlot}" Value="4"><Setter Property="Foreground" Value="{DynamicResource Brush.BarC5}" /></DataTrigger>
+                                                                            </Style.Triggers>
+                                                                        </Style>
+                                                                    </ProgressBar.Style>
+                                                                </ProgressBar>
+                                                                <TextBlock Grid.Column="2" Text="{Binding FormattedAllocatedSize}" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource Brush.TextPrimary}" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                                                <TextBlock Grid.Column="3" Text="{Binding PercentText}" FontSize="12" Foreground="{DynamicResource Brush.TextSecondary}" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                                            </Grid>
+                                                        </DataTemplate>
+                                                    </ItemsControl.ItemTemplate>
+                                                </ItemsControl>
+                                            </StackPanel>
+                                        </Border>
+
+                                        <DataGrid Grid.Row="1"
+                                                  ItemsSource="{Binding AppBreakdownDisplayRows}"
+                                                  AutoGenerateColumns="False"
+                                                  IsReadOnly="True"
+                                                  BorderThickness="0">
+                                            <DataGrid.Columns>
+                                                <DataGridTextColumn Header="应用 / 归组" Binding="{Binding AppName}" Width="1.5*" />
+                                                <DataGridTemplateColumn Header="分类" SortMemberPath="SourceCategory" Width="130">
+                                                    <DataGridTemplateColumn.CellTemplate>
+                                                        <DataTemplate>
+                                                            <Border CornerRadius="4" BorderThickness="1" Padding="7,1" HorizontalAlignment="Left" VerticalAlignment="Center"
+                                                                    Background="{DynamicResource Brush.TagNeutralBg}" BorderBrush="{DynamicResource Brush.TagNeutralBorder}">
+                                                                <TextBlock Text="{Binding SourceCategory}" FontSize="11.5" Foreground="{DynamicResource Brush.TagNeutralText}" />
+                                                            </Border>
+                                                        </DataTemplate>
+                                                    </DataGridTemplateColumn.CellTemplate>
+                                                </DataGridTemplateColumn>
+                                                <DataGridTemplateColumn Header="磁盘分配" SortMemberPath="SortBytes" Width="115">
+                                                    <DataGridTemplateColumn.CellTemplate>
+                                                        <DataTemplate>
+                                                            <TextBlock Text="{Binding FormattedAllocatedSize}" FontWeight="SemiBold" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,8,0" Foreground="{DynamicResource Brush.TextPrimary}" />
+                                                        </DataTemplate>
+                                                    </DataGridTemplateColumn.CellTemplate>
+                                                </DataGridTemplateColumn>
+                                                <DataGridTemplateColumn Header="逻辑大小" SortMemberPath="LogicalBytes" Width="115">
+                                                    <DataGridTemplateColumn.CellTemplate>
+                                                        <DataTemplate>
+                                                            <TextBlock Text="{Binding FormattedLogicalSize}" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,8,0" Foreground="{DynamicResource Brush.TextSecondary}" />
+                                                        </DataTemplate>
+                                                    </DataGridTemplateColumn.CellTemplate>
+                                                </DataGridTemplateColumn>
+                                                <DataGridTemplateColumn Header="占比" SortMemberPath="Percent" Width="80">
+                                                    <DataGridTemplateColumn.CellTemplate>
+                                                        <DataTemplate>
+                                                            <TextBlock Text="{Binding PercentText}" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,8,0" Foreground="{DynamicResource Brush.TextSecondary}" />
+                                                        </DataTemplate>
+                                                    </DataGridTemplateColumn.CellTemplate>
+                                                </DataGridTemplateColumn>
+                                                <DataGridTemplateColumn Header="项数" SortMemberPath="ItemCount" Width="90">
+                                                    <DataGridTemplateColumn.CellTemplate>
+                                                        <DataTemplate>
+                                                            <TextBlock Text="{Binding ItemCountDisplay}" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,8,0" Foreground="{DynamicResource Brush.TextPrimary}" />
+                                                        </DataTemplate>
+                                                    </DataGridTemplateColumn.CellTemplate>
+                                                </DataGridTemplateColumn>
+                                            </DataGrid.Columns>
+                                        </DataGrid>
+                                    </Grid>
+
+                                    <!-- 3.2 Index (with pager) -->
+                                    <DockPanel Visibility="{Binding ShowAnalysisIndexView, Converter={StaticResource BoolToVis}}">
                                         <Border DockPanel.Dock="Bottom" Background="{DynamicResource Brush.LayerBg}" BorderBrush="{DynamicResource Brush.StrokeDivider}" BorderThickness="0,1,0,0" Padding="14,7">
                                             <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
                                                 <Button Content="上一页" Command="{Binding PrevPageCommand}" MinHeight="26" Padding="10,2" FontSize="12" />
@@ -1647,11 +1837,38 @@
                                         </Border>
                                         <DataGrid ItemsSource="{Binding PagedIndexedEntries}" AutoGenerateColumns="False" IsReadOnly="True" BorderThickness="0">
                                             <DataGrid.Columns>
-                                                <DataGridTextColumn Header="类型" Binding="{Binding KindLabel}" Width="60" />
-                                                <DataGridTextColumn Header="逻辑大小" Binding="{Binding FormattedLogicalSize}" SortMemberPath="SortBytes" Width="105" />
-                                                <DataGridTextColumn Header="分配大小" Binding="{Binding FormattedAllocatedSize}" Width="105" />
+                                                <DataGridTemplateColumn Header="类型" SortMemberPath="KindLabel" Width="68">
+                                                    <DataGridTemplateColumn.CellTemplate>
+                                                        <DataTemplate>
+                                                            <Border CornerRadius="4" BorderThickness="1" Padding="6,1" HorizontalAlignment="Left" VerticalAlignment="Center"
+                                                                    Background="{DynamicResource Brush.TagNeutralBg}" BorderBrush="{DynamicResource Brush.TagNeutralBorder}">
+                                                                <TextBlock Text="{Binding KindLabel}" FontSize="11" Foreground="{DynamicResource Brush.TagNeutralText}" />
+                                                            </Border>
+                                                        </DataTemplate>
+                                                    </DataGridTemplateColumn.CellTemplate>
+                                                </DataGridTemplateColumn>
+                                                <DataGridTemplateColumn Header="逻辑大小" SortMemberPath="SortBytes" Width="105">
+                                                    <DataGridTemplateColumn.CellTemplate>
+                                                        <DataTemplate>
+                                                            <TextBlock Text="{Binding FormattedLogicalSize}" FontWeight="SemiBold" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,8,0" Foreground="{DynamicResource Brush.TextPrimary}" />
+                                                        </DataTemplate>
+                                                    </DataGridTemplateColumn.CellTemplate>
+                                                </DataGridTemplateColumn>
+                                                <DataGridTemplateColumn Header="分配大小" Width="105">
+                                                    <DataGridTemplateColumn.CellTemplate>
+                                                        <DataTemplate>
+                                                            <TextBlock Text="{Binding FormattedAllocatedSize}" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,8,0" Foreground="{DynamicResource Brush.TextSecondary}" />
+                                                        </DataTemplate>
+                                                    </DataGridTemplateColumn.CellTemplate>
+                                                </DataGridTemplateColumn>
                                                 <DataGridTextColumn Header="归属应用" Binding="{Binding Entry.OwnerApp}" Width="150" />
-                                                <DataGridTextColumn Header="完整路径" Binding="{Binding Entry.CanonicalPath}" Width="*" />
+                                                <DataGridTemplateColumn Header="完整路径" SortMemberPath="Entry.CanonicalPath" Width="*">
+                                                    <DataGridTemplateColumn.CellTemplate>
+                                                        <DataTemplate>
+                                                            <TextBlock Text="{Binding Entry.CanonicalPath}" ToolTip="{Binding Entry.CanonicalPath}" FontFamily="Cascadia Mono, Consolas" FontSize="12" Foreground="{DynamicResource Brush.TextSecondary}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                                        </DataTemplate>
+                                                    </DataGridTemplateColumn.CellTemplate>
+                                                </DataGridTemplateColumn>
                                                 <DataGridTemplateColumn Header="定位" Width="74">
                                                     <DataGridTemplateColumn.CellTemplate>
                                                         <DataTemplate>
@@ -1665,97 +1882,358 @@
                                         </DataGrid>
                                     </DockPanel>
 
-                                    <!-- SpaceSniffer Export -->
-                                    <DataGrid Visibility="{Binding IsAnalysisSpaceSnifferActive, Converter={StaticResource BoolToVis}}"
-                                              ItemsSource="{Binding SpaceSnifferEntries}" AutoGenerateColumns="False" IsReadOnly="True" BorderThickness="0">
+                                    <!-- 3.3 SpaceSniffer Export -->
+                                    <Grid Visibility="{Binding ShowAnalysisSpaceSnifferView, Converter={StaticResource BoolToVis}}">
+                                        <DataGrid ItemsSource="{Binding SpaceSnifferEntries}" AutoGenerateColumns="False" IsReadOnly="True" BorderThickness="0">
+                                            <DataGrid.Columns>
+                                                <DataGridTemplateColumn Header="类型" SortMemberPath="KindLabel" Width="68">
+                                                    <DataGridTemplateColumn.CellTemplate>
+                                                        <DataTemplate>
+                                                            <Border CornerRadius="4" BorderThickness="1" Padding="6,1" HorizontalAlignment="Left" VerticalAlignment="Center"
+                                                                    Background="{DynamicResource Brush.TagNeutralBg}" BorderBrush="{DynamicResource Brush.TagNeutralBorder}">
+                                                                <TextBlock Text="{Binding KindLabel}" FontSize="11" Foreground="{DynamicResource Brush.TagNeutralText}" />
+                                                            </Border>
+                                                        </DataTemplate>
+                                                    </DataGridTemplateColumn.CellTemplate>
+                                                </DataGridTemplateColumn>
+                                                <DataGridTemplateColumn Header="占用大小" SortMemberPath="SortBytes" Width="110">
+                                                    <DataGridTemplateColumn.CellTemplate>
+                                                        <DataTemplate>
+                                                            <TextBlock Text="{Binding FormattedSize}" FontWeight="SemiBold" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,8,0" Foreground="{DynamicResource Brush.TextPrimary}" />
+                                                        </DataTemplate>
+                                                    </DataGridTemplateColumn.CellTemplate>
+                                                </DataGridTemplateColumn>
+                                                <DataGridTemplateColumn Header="路径" SortMemberPath="Entry.Path" Width="*">
+                                                    <DataGridTemplateColumn.CellTemplate>
+                                                        <DataTemplate>
+                                                            <TextBlock Text="{Binding Entry.Path}" ToolTip="{Binding Entry.Path}" FontFamily="Cascadia Mono, Consolas" FontSize="12" Foreground="{DynamicResource Brush.TextSecondary}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                                        </DataTemplate>
+                                                    </DataGridTemplateColumn.CellTemplate>
+                                                </DataGridTemplateColumn>
+                                                <DataGridTemplateColumn Header="定位" Width="74">
+                                                    <DataGridTemplateColumn.CellTemplate>
+                                                        <DataTemplate>
+                                                            <Button Content="打开" MinHeight="24" Padding="6,1" FontSize="11.5"
+                                                                    Command="{Binding DataContext.OpenFolderCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                                    CommandParameter="{Binding Entry.Path}" />
+                                                        </DataTemplate>
+                                                    </DataGridTemplateColumn.CellTemplate>
+                                                </DataGridTemplateColumn>
+                                            </DataGrid.Columns>
+                                        </DataGrid>
+                                        <Border Visibility="{Binding HasNoSpaceSnifferRows, Converter={StaticResource BoolToVis}}"
+                                                Background="{DynamicResource Brush.CardBg}">
+                                            <Border Background="{DynamicResource Brush.LayerBg}" BorderBrush="{DynamicResource Brush.StrokeDivider}" BorderThickness="1" CornerRadius="6" Padding="24,20" HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="460">
+                                                <StackPanel HorizontalAlignment="Center">
+                                                    <TextBlock Text="暂无 SpaceSniffer 导出明细" FontSize="14.5" FontWeight="SemiBold" Foreground="{DynamicResource Brush.TextPrimary}" TextAlignment="Center" Margin="0,0,0,4" />
+                                                    <TextBlock Text="{Binding SpaceSnifferSummaryText}" FontSize="12" Foreground="{DynamicResource Brush.TextSecondary}" TextWrapping="Wrap" TextAlignment="Center" Margin="0,0,0,12" />
+                                                    <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
+                                                        <Button Content="仅重试空间分析" Command="{Binding RetrySpaceAnalysisCommand}" Visibility="{Binding HasUnfinishedSpaceAnalysis, Converter={StaticResource BoolToVis}}" Style="{StaticResource FluentPrimaryButton}" Padding="12,5" Margin="0,0,8,0" />
+                                                        <Button Content="打开原生 Treemap" Command="{Binding LaunchSpaceSnifferCommand}" Padding="12,5" />
+                                                    </StackPanel>
+                                                </StackPanel>
+                                            </Border>
+                                        </Border>
+                                    </Grid>
+
+                                    <!-- 3.4 Small Clusters -->
+                                    <DataGrid Visibility="{Binding ShowAnalysisSmallClustersView, Converter={StaticResource BoolToVis}}"
+                                              ItemsSource="{Binding SmallFileClusterRows}" AutoGenerateColumns="False" IsReadOnly="True" BorderThickness="0">
                                         <DataGrid.Columns>
-                                            <DataGridTextColumn Header="类型" Binding="{Binding KindLabel}" Width="65" />
-                                            <DataGridTextColumn Header="占用大小" Binding="{Binding FormattedSize}" SortMemberPath="SortBytes" Width="110" />
-                                            <DataGridTextColumn Header="路径" Binding="{Binding Entry.Path}" Width="*" />
-                                            <DataGridTemplateColumn Header="定位" Width="74">
+                                            <DataGridTextColumn Header="聚簇目录" Binding="{Binding DisplayName}" Width="200" />
+                                            <DataGridTemplateColumn Header="小文件数" SortMemberPath="FileCount" Width="90">
                                                 <DataGridTemplateColumn.CellTemplate>
                                                     <DataTemplate>
-                                                        <Button Content="打开" MinHeight="24" Padding="6,1" FontSize="11.5"
-                                                                Command="{Binding DataContext.OpenFolderCommand, RelativeSource={RelativeSource AncestorType=Window}}"
-                                                                CommandParameter="{Binding Entry.Path}" />
+                                                        <TextBlock Text="{Binding FileCountDisplay}" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,8,0" Foreground="{DynamicResource Brush.TextPrimary}" />
                                                     </DataTemplate>
                                                 </DataGridTemplateColumn.CellTemplate>
                                             </DataGridTemplateColumn>
-                                        </DataGrid.Columns>
-                                    </DataGrid>
-
-                                    <!-- Small Clusters -->
-                                    <DataGrid Visibility="{Binding IsAnalysisSmallClustersActive, Converter={StaticResource BoolToVis}}"
-                                              ItemsSource="{Binding SmallFileClusters}" AutoGenerateColumns="False" IsReadOnly="True" BorderThickness="0">
-                                        <DataGrid.Columns>
-                                            <DataGridTextColumn Header="聚簇目录" Binding="{Binding DisplayName}" Width="210" />
-                                            <DataGridTextColumn Header="文件数" Binding="{Binding FileCount}" Width="85" />
-                                            <DataGridTextColumn Header="归属应用" Binding="{Binding OwnerApp}" Width="135" />
-                                            <DataGridTextColumn Header="说明" Binding="{Binding Explanation}" Width="1.2*" />
-                                            <DataGridTextColumn Header="路径" Binding="{Binding RootPath}" Width="*" />
-                                        </DataGrid.Columns>
-                                    </DataGrid>
-
-                                    <!-- Duplicate Directories -->
-                                    <DataGrid Visibility="{Binding IsAnalysisDuplicateDirsActive, Converter={StaticResource BoolToVis}}"
-                                              ItemsSource="{Binding DuplicateDirectories}" AutoGenerateColumns="False" IsReadOnly="True" BorderThickness="0">
-                                        <DataGrid.Columns>
-                                            <DataGridTextColumn Header="主目录" Binding="{Binding PrimaryPath}" Width="*" />
-                                            <DataGridTextColumn Header="完全一致" Binding="{Binding IsExactMatch}" Width="85" />
-                                            <DataGridTextColumn Header="共有文件" Binding="{Binding SharedFileCount}" Width="85" />
-                                            <DataGridTextColumn Header="说明" Binding="{Binding OverlapSummary}" Width="1.3*" />
-                                        </DataGrid.Columns>
-                                    </DataGrid>
-
-                                    <!-- Duplicate Groups -->
-                                    <DataGrid Visibility="{Binding IsAnalysisDuplicatesActive, Converter={StaticResource BoolToVis}}"
-                                              ItemsSource="{Binding DuplicateEntries}" AutoGenerateColumns="False" CanUserAddRows="False" BorderThickness="0">
-                                        <DataGrid.Columns>
-                                            <DataGridTemplateColumn Header="选择" Width="54">
+                                            <DataGridTemplateColumn Header="合计占用" SortMemberPath="SortBytes" Width="96">
                                                 <DataGridTemplateColumn.CellTemplate>
                                                     <DataTemplate>
-                                                        <CheckBox IsChecked="{Binding IsSelected, UpdateSourceTrigger=PropertyChanged}"
-                                                                  IsEnabled="{Binding CanSelect}" HorizontalAlignment="Center" />
+                                                        <TextBlock Text="{Binding FormattedLogicalSize}" FontWeight="SemiBold" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,8,0" Foreground="{DynamicResource Brush.TextPrimary}" />
                                                     </DataTemplate>
                                                 </DataGridTemplateColumn.CellTemplate>
                                             </DataGridTemplateColumn>
-                                            <DataGridTextColumn Header="状态" Binding="{Binding StatusBadge}" Width="165" IsReadOnly="True" />
-                                            <DataGridTextColumn Header="大小" Binding="{Binding FormattedSize}" SortMemberPath="SortBytes" Width="95" IsReadOnly="True" />
-                                            <DataGridTextColumn Header="校验依据" Binding="{Binding GroupHashShort}" Width="110" IsReadOnly="True" />
-                                            <DataGridTextColumn Header="路径" Binding="{Binding Entry.FullPath}" Width="*" IsReadOnly="True" />
-                                            <DataGridTemplateColumn Header="保留设置" Width="115">
+                                            <DataGridTextColumn Header="归属应用" Binding="{Binding OwnerApp}" Width="130" />
+                                            <DataGridTemplateColumn Header="路径" SortMemberPath="RootPath" Width="1.2*">
                                                 <DataGridTemplateColumn.CellTemplate>
                                                     <DataTemplate>
-                                                        <Button Content="设为保留副本" MinHeight="24" Padding="6,1" FontSize="11.5"
-                                                                IsEnabled="{Binding CanMarkRetained}"
-                                                                Command="{Binding DataContext.SetRetainedDuplicateCopyCommand, RelativeSource={RelativeSource AncestorType=Window}}"
-                                                                CommandParameter="{Binding}" />
+                                                        <TextBlock Text="{Binding RootPath}" ToolTip="{Binding RootPath}" FontFamily="Cascadia Mono, Consolas" FontSize="12" Foreground="{DynamicResource Brush.TextSecondary}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
                                                     </DataTemplate>
                                                 </DataGridTemplateColumn.CellTemplate>
                                             </DataGridTemplateColumn>
+                                            <DataGridTextColumn Header="说明" Binding="{Binding Explanation}" Width="*" />
                                         </DataGrid.Columns>
                                     </DataGrid>
 
-                                    <!-- Old Files -->
-                                    <DataGrid Visibility="{Binding IsAnalysisOldFilesActive, Converter={StaticResource BoolToVis}}"
-                                              ItemsSource="{Binding DeadFileEntries}" AutoGenerateColumns="False" CanUserAddRows="False" BorderThickness="0">
+                                    <!-- 3.5 Duplicate Directories -->
+                                    <DataGrid Visibility="{Binding ShowAnalysisDuplicateDirsView, Converter={StaticResource BoolToVis}}"
+                                              ItemsSource="{Binding DuplicateDirectoryRows}" AutoGenerateColumns="False" IsReadOnly="True" BorderThickness="0">
                                         <DataGrid.Columns>
-                                            <DataGridTemplateColumn Header="选择" Width="54">
+                                            <DataGridTemplateColumn Header="主目录" SortMemberPath="PrimaryPath" Width="1.2*">
                                                 <DataGridTemplateColumn.CellTemplate>
                                                     <DataTemplate>
-                                                        <CheckBox IsChecked="{Binding IsSelected, UpdateSourceTrigger=PropertyChanged}"
-                                                                  IsEnabled="{Binding CanSelect}" HorizontalAlignment="Center" />
+                                                        <TextBlock Text="{Binding PrimaryPath}" ToolTip="{Binding PrimaryPath}" FontFamily="Cascadia Mono, Consolas" FontSize="12" Foreground="{DynamicResource Brush.TextPrimary}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
                                                     </DataTemplate>
                                                 </DataGridTemplateColumn.CellTemplate>
                                             </DataGridTemplateColumn>
-                                            <DataGridTextColumn Header="状态" Binding="{Binding DeletableBadge}" Width="155" IsReadOnly="True" />
-                                            <DataGridTextColumn Header="大小" Binding="{Binding FormattedSize}" SortMemberPath="SortBytes" Width="95" IsReadOnly="True" />
-                                            <DataGridTextColumn Header="修改日期" Binding="{Binding LastWriteLocal}" Width="100" IsReadOnly="True" />
-                                            <DataGridTextColumn Header="原因" Binding="{Binding Candidate.Reason}" Width="220" IsReadOnly="True" />
-                                            <DataGridTextColumn Header="路径" Binding="{Binding Candidate.FullPath}" Width="*" IsReadOnly="True" />
+                                            <DataGridTemplateColumn Header="重合度" SortMemberPath="MatchBadgeText" Width="96">
+                                                <DataGridTemplateColumn.CellTemplate>
+                                                    <DataTemplate>
+                                                        <Border CornerRadius="4" BorderThickness="1" Padding="7,1" HorizontalAlignment="Left" VerticalAlignment="Center">
+                                                            <Border.Style>
+                                                                <Style TargetType="Border">
+                                                                    <Setter Property="Background" Value="{DynamicResource Brush.TagNeutralBg}" />
+                                                                    <Setter Property="BorderBrush" Value="{DynamicResource Brush.TagNeutralBorder}" />
+                                                                    <Style.Triggers>
+                                                                        <DataTrigger Binding="{Binding MatchBadgeTone}" Value="Warn">
+                                                                            <Setter Property="Background" Value="{DynamicResource Brush.WarnBg}" />
+                                                                            <Setter Property="BorderBrush" Value="{DynamicResource Brush.WarnBorder}" />
+                                                                        </DataTrigger>
+                                                                    </Style.Triggers>
+                                                                </Style>
+                                                            </Border.Style>
+                                                            <TextBlock Text="{Binding MatchBadgeText}" FontSize="11.5" FontWeight="SemiBold">
+                                                                <TextBlock.Style>
+                                                                    <Style TargetType="TextBlock">
+                                                                        <Setter Property="Foreground" Value="{DynamicResource Brush.TagNeutralText}" />
+                                                                        <Style.Triggers>
+                                                                            <DataTrigger Binding="{Binding MatchBadgeTone}" Value="Warn">
+                                                                                <Setter Property="Foreground" Value="{DynamicResource Brush.WarnText}" />
+                                                                            </DataTrigger>
+                                                                        </Style.Triggers>
+                                                                    </Style>
+                                                                </TextBlock.Style>
+                                                            </TextBlock>
+                                                        </Border>
+                                                    </DataTemplate>
+                                                </DataGridTemplateColumn.CellTemplate>
+                                            </DataGridTemplateColumn>
+                                            <DataGridTemplateColumn Header="共有文件" SortMemberPath="SharedFileCount" Width="85">
+                                                <DataGridTemplateColumn.CellTemplate>
+                                                    <DataTemplate>
+                                                        <TextBlock Text="{Binding SharedFileCount}" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,8,0" Foreground="{DynamicResource Brush.TextPrimary}" />
+                                                    </DataTemplate>
+                                                </DataGridTemplateColumn.CellTemplate>
+                                            </DataGridTemplateColumn>
+                                            <DataGridTemplateColumn Header="共享大小" Width="95">
+                                                <DataGridTemplateColumn.CellTemplate>
+                                                    <DataTemplate>
+                                                        <TextBlock Text="{Binding SharedBytesText}" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,8,0" Foreground="{DynamicResource Brush.TextSecondary}" />
+                                                    </DataTemplate>
+                                                </DataGridTemplateColumn.CellTemplate>
+                                            </DataGridTemplateColumn>
+                                            <DataGridTextColumn Header="重叠说明" Binding="{Binding OverlapSummary}" Width="1.2*" />
                                         </DataGrid.Columns>
                                     </DataGrid>
+
+                                    <!-- 3.6 Duplicate Groups -->
+                                    <Grid Visibility="{Binding ShowAnalysisDuplicatesView, Converter={StaticResource BoolToVis}}">
+                                        <DataGrid ItemsSource="{Binding DuplicateEntries}" AutoGenerateColumns="False" CanUserAddRows="False" BorderThickness="0">
+                                            <DataGrid.Columns>
+                                                <DataGridTemplateColumn Header="选择" Width="54">
+                                                    <DataGridTemplateColumn.CellTemplate>
+                                                        <DataTemplate>
+                                                            <CheckBox IsChecked="{Binding IsSelected, UpdateSourceTrigger=PropertyChanged}"
+                                                                      IsEnabled="{Binding CanSelect}" HorizontalAlignment="Center" />
+                                                        </DataTemplate>
+                                                    </DataGridTemplateColumn.CellTemplate>
+                                                </DataGridTemplateColumn>
+                                                <DataGridTemplateColumn Header="状态" SortMemberPath="StatusBadge" Width="170">
+                                                    <DataGridTemplateColumn.CellTemplate>
+                                                        <DataTemplate>
+                                                            <Border CornerRadius="4" BorderThickness="1" Padding="7,1" HorizontalAlignment="Left" VerticalAlignment="Center">
+                                                                <Border.Style>
+                                                                    <Style TargetType="Border">
+                                                                        <Setter Property="Background" Value="{DynamicResource Brush.WarnBg}" />
+                                                                        <Setter Property="BorderBrush" Value="{DynamicResource Brush.WarnBorder}" />
+                                                                        <Style.Triggers>
+                                                                            <DataTrigger Binding="{Binding StatusChipTone}" Value="Ok">
+                                                                                <Setter Property="Background" Value="{DynamicResource Brush.OkBg}" />
+                                                                                <Setter Property="BorderBrush" Value="{DynamicResource Brush.OkBorder}" />
+                                                                            </DataTrigger>
+                                                                            <DataTrigger Binding="{Binding StatusChipTone}" Value="Danger">
+                                                                                <Setter Property="Background" Value="{DynamicResource Brush.DangerBg}" />
+                                                                                <Setter Property="BorderBrush" Value="{DynamicResource Brush.DangerBorder}" />
+                                                                            </DataTrigger>
+                                                                            <DataTrigger Binding="{Binding StatusChipTone}" Value="Neutral">
+                                                                                <Setter Property="Background" Value="{DynamicResource Brush.TagNeutralBg}" />
+                                                                                <Setter Property="BorderBrush" Value="{DynamicResource Brush.TagNeutralBorder}" />
+                                                                            </DataTrigger>
+                                                                        </Style.Triggers>
+                                                                    </Style>
+                                                                </Border.Style>
+                                                                <TextBlock Text="{Binding StatusBadge}" FontSize="11.5" FontWeight="SemiBold">
+                                                                    <TextBlock.Style>
+                                                                        <Style TargetType="TextBlock">
+                                                                            <Setter Property="Foreground" Value="{DynamicResource Brush.WarnText}" />
+                                                                            <Style.Triggers>
+                                                                                <DataTrigger Binding="{Binding StatusChipTone}" Value="Ok">
+                                                                                    <Setter Property="Foreground" Value="{DynamicResource Brush.OkText}" />
+                                                                                </DataTrigger>
+                                                                                <DataTrigger Binding="{Binding StatusChipTone}" Value="Danger">
+                                                                                    <Setter Property="Foreground" Value="{DynamicResource Brush.DangerText}" />
+                                                                                </DataTrigger>
+                                                                                <DataTrigger Binding="{Binding StatusChipTone}" Value="Neutral">
+                                                                                    <Setter Property="Foreground" Value="{DynamicResource Brush.TagNeutralText}" />
+                                                                                </DataTrigger>
+                                                                            </Style.Triggers>
+                                                                        </Style>
+                                                                    </TextBlock.Style>
+                                                                </TextBlock>
+                                                            </Border>
+                                                        </DataTemplate>
+                                                    </DataGridTemplateColumn.CellTemplate>
+                                                </DataGridTemplateColumn>
+                                                <DataGridTemplateColumn Header="大小" SortMemberPath="SortBytes" Width="95">
+                                                    <DataGridTemplateColumn.CellTemplate>
+                                                        <DataTemplate>
+                                                            <TextBlock Text="{Binding FormattedSize}" FontWeight="SemiBold" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,8,0" Foreground="{DynamicResource Brush.TextPrimary}" />
+                                                        </DataTemplate>
+                                                    </DataGridTemplateColumn.CellTemplate>
+                                                </DataGridTemplateColumn>
+                                                <DataGridTemplateColumn Header="校验依据" Width="112">
+                                                    <DataGridTemplateColumn.CellTemplate>
+                                                        <DataTemplate>
+                                                            <TextBlock Text="{Binding GroupHashShort}" FontFamily="Cascadia Mono, Consolas" FontSize="11.5" Foreground="{DynamicResource Brush.TextSecondary}" VerticalAlignment="Center" />
+                                                        </DataTemplate>
+                                                    </DataGridTemplateColumn.CellTemplate>
+                                                </DataGridTemplateColumn>
+                                                <DataGridTemplateColumn Header="路径" SortMemberPath="Entry.FullPath" Width="*">
+                                                    <DataGridTemplateColumn.CellTemplate>
+                                                        <DataTemplate>
+                                                            <TextBlock Text="{Binding Entry.FullPath}" ToolTip="{Binding Entry.FullPath}" FontFamily="Cascadia Mono, Consolas" FontSize="12" Foreground="{DynamicResource Brush.TextSecondary}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                                        </DataTemplate>
+                                                    </DataGridTemplateColumn.CellTemplate>
+                                                </DataGridTemplateColumn>
+                                                <DataGridTemplateColumn Header="保留设置" Width="118">
+                                                    <DataGridTemplateColumn.CellTemplate>
+                                                        <DataTemplate>
+                                                            <Button Content="设为保留副本" MinHeight="24" Padding="6,1" FontSize="11.5"
+                                                                    IsEnabled="{Binding CanMarkRetained}"
+                                                                    Command="{Binding DataContext.SetRetainedDuplicateCopyCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                                    CommandParameter="{Binding}" />
+                                                        </DataTemplate>
+                                                    </DataGridTemplateColumn.CellTemplate>
+                                                </DataGridTemplateColumn>
+                                            </DataGrid.Columns>
+                                        </DataGrid>
+                                        <Border Visibility="{Binding HasNoDuplicateRows, Converter={StaticResource BoolToVis}}"
+                                                Background="{DynamicResource Brush.CardBg}">
+                                            <TextBlock Text="暂无待处理重复文件" FontSize="14" FontWeight="SemiBold" Foreground="{DynamicResource Brush.TextSecondary}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        </Border>
+                                    </Grid>
+
+                                    <!-- 3.7 Old Files -->
+                                    <Grid Visibility="{Binding ShowAnalysisOldFilesView, Converter={StaticResource BoolToVis}}">
+                                        <DataGrid ItemsSource="{Binding DeadFileEntries}" AutoGenerateColumns="False" CanUserAddRows="False" BorderThickness="0">
+                                            <DataGrid.Columns>
+                                                <DataGridTemplateColumn Header="选择" Width="54">
+                                                    <DataGridTemplateColumn.CellTemplate>
+                                                        <DataTemplate>
+                                                            <CheckBox IsChecked="{Binding IsSelected, UpdateSourceTrigger=PropertyChanged}"
+                                                                      IsEnabled="{Binding CanSelect}" HorizontalAlignment="Center" />
+                                                        </DataTemplate>
+                                                    </DataGridTemplateColumn.CellTemplate>
+                                                </DataGridTemplateColumn>
+                                                <DataGridTemplateColumn Header="状态" SortMemberPath="DeletableBadge" Width="165">
+                                                    <DataGridTemplateColumn.CellTemplate>
+                                                        <DataTemplate>
+                                                            <Border CornerRadius="4" BorderThickness="1" Padding="7,1" HorizontalAlignment="Left" VerticalAlignment="Center">
+                                                                <Border.Style>
+                                                                    <Style TargetType="Border">
+                                                                        <Setter Property="Background" Value="{DynamicResource Brush.TagNeutralBg}" />
+                                                                        <Setter Property="BorderBrush" Value="{DynamicResource Brush.TagNeutralBorder}" />
+                                                                        <Style.Triggers>
+                                                                            <DataTrigger Binding="{Binding StatusChipTone}" Value="Ok">
+                                                                                <Setter Property="Background" Value="{DynamicResource Brush.OkBg}" />
+                                                                                <Setter Property="BorderBrush" Value="{DynamicResource Brush.OkBorder}" />
+                                                                            </DataTrigger>
+                                                                            <DataTrigger Binding="{Binding StatusChipTone}" Value="Warn">
+                                                                                <Setter Property="Background" Value="{DynamicResource Brush.WarnBg}" />
+                                                                                <Setter Property="BorderBrush" Value="{DynamicResource Brush.WarnBorder}" />
+                                                                            </DataTrigger>
+                                                                        </Style.Triggers>
+                                                                    </Style>
+                                                                </Border.Style>
+                                                                <TextBlock Text="{Binding DeletableBadge}" FontSize="11.5" FontWeight="SemiBold">
+                                                                    <TextBlock.Style>
+                                                                        <Style TargetType="TextBlock">
+                                                                            <Setter Property="Foreground" Value="{DynamicResource Brush.TagNeutralText}" />
+                                                                            <Style.Triggers>
+                                                                                <DataTrigger Binding="{Binding StatusChipTone}" Value="Ok">
+                                                                                    <Setter Property="Foreground" Value="{DynamicResource Brush.OkText}" />
+                                                                                </DataTrigger>
+                                                                                <DataTrigger Binding="{Binding StatusChipTone}" Value="Warn">
+                                                                                    <Setter Property="Foreground" Value="{DynamicResource Brush.WarnText}" />
+                                                                                </DataTrigger>
+                                                                            </Style.Triggers>
+                                                                        </Style>
+                                                                    </TextBlock.Style>
+                                                                </TextBlock>
+                                                            </Border>
+                                                        </DataTemplate>
+                                                    </DataGridTemplateColumn.CellTemplate>
+                                                </DataGridTemplateColumn>
+                                                <DataGridTemplateColumn Header="大小" SortMemberPath="SortBytes" Width="95">
+                                                    <DataGridTemplateColumn.CellTemplate>
+                                                        <DataTemplate>
+                                                            <TextBlock Text="{Binding FormattedSize}" FontWeight="SemiBold" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,8,0" Foreground="{DynamicResource Brush.TextPrimary}" />
+                                                        </DataTemplate>
+                                                    </DataGridTemplateColumn.CellTemplate>
+                                                </DataGridTemplateColumn>
+                                                <DataGridTextColumn Header="修改日期" Binding="{Binding LastWriteLocal}" Width="100" IsReadOnly="True" />
+                                                <DataGridTextColumn Header="原因" Binding="{Binding Candidate.Reason}" Width="210" IsReadOnly="True" />
+                                                <DataGridTemplateColumn Header="路径" SortMemberPath="Candidate.FullPath" Width="*">
+                                                    <DataGridTemplateColumn.CellTemplate>
+                                                        <DataTemplate>
+                                                            <TextBlock Text="{Binding Candidate.FullPath}" ToolTip="{Binding Candidate.FullPath}" FontFamily="Cascadia Mono, Consolas" FontSize="12" Foreground="{DynamicResource Brush.TextSecondary}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                                        </DataTemplate>
+                                                    </DataGridTemplateColumn.CellTemplate>
+                                                </DataGridTemplateColumn>
+                                            </DataGrid.Columns>
+                                        </DataGrid>
+                                        <Border Visibility="{Binding HasNoDeadFileRows, Converter={StaticResource BoolToVis}}"
+                                                Background="{DynamicResource Brush.CardBg}">
+                                            <TextBlock Text="暂无待处理旧文件" FontSize="14" FontWeight="SemiBold" Foreground="{DynamicResource Brush.TextSecondary}" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                                        </Border>
+                                    </Grid>
                                 </Grid>
+
+                                <!-- Contextual Selection Footer on Space Analysis -->
+                                <Border Grid.Row="2"
+                                        Visibility="{Binding HasAnySelected, Converter={StaticResource BoolToVis}}"
+                                        Background="{DynamicResource Brush.CardBg}"
+                                        BorderBrush="{DynamicResource Brush.StrokeDivider}"
+                                        BorderThickness="0,1,0,0"
+                                        Padding="18,9">
+                                    <DockPanel>
+                                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
+                                            <Button Content="清空勾选"
+                                                    Command="{Binding DeselectAllCommand}"
+                                                    MinHeight="28"
+                                                    Padding="12,2"
+                                                    FontSize="12"
+                                                    Margin="0,0,8,0"
+                                                    AutomationProperties.AutomationId="AnalysisClearSelectionButton"
+                                                    AutomationProperties.Name="清空勾选" />
+                                            <Button Content="{Binding ReviewPlanButtonText}"
+                                                    Command="{Binding ReviewPlanCommand}"
+                                                    Style="{StaticResource FluentPrimaryButton}"
+                                                    Padding="16,5"
+                                                    AutomationProperties.AutomationId="AnalysisReviewPlanButton"
+                                                    AutomationProperties.Name="核对计划" />
+                                        </StackPanel>
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <TextBlock Text="{Binding SelectedSummaryText}" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource Brush.TextPrimary}" VerticalAlignment="Center" />
+                                            <Border Visibility="{Binding HasMixConflictInSelection, Converter={StaticResource BoolToVis}}"
+                                                    Background="{DynamicResource Brush.WarnBg}" BorderBrush="{DynamicResource Brush.WarnBorder}" BorderThickness="1" CornerRadius="4" Padding="7,1" Margin="8,0,0,0" VerticalAlignment="Center">
+                                                <TextBlock Text="执行时将引导分批" FontSize="11.5" FontWeight="SemiBold" Foreground="{DynamicResource Brush.WarnText}" />
+                                            </Border>
+                                        </StackPanel>
+                                    </DockPanel>
+                                </Border>
                             </Grid>
 
                             <!-- ==================== SECTION 4: REPORTS & TOOLS ==================== -->
@@ -1878,13 +2356,82 @@
                                                   IsReadOnly="True"
                                                   BorderThickness="0">
                                             <DataGrid.Columns>
-                                                <DataGridTextColumn Header="状态" Binding="{Binding StatusDisplay}" Width="145" />
+                                                <DataGridTemplateColumn Header="状态" SortMemberPath="StatusDisplay" Width="150">
+                                                    <DataGridTemplateColumn.CellTemplate>
+                                                        <DataTemplate>
+                                                            <Border CornerRadius="4" BorderThickness="1" Padding="7,1" HorizontalAlignment="Left" VerticalAlignment="Center">
+                                                                <Border.Style>
+                                                                    <Style TargetType="Border">
+                                                                        <Setter Property="Background" Value="{DynamicResource Brush.TagNeutralBg}" />
+                                                                        <Setter Property="BorderBrush" Value="{DynamicResource Brush.TagNeutralBorder}" />
+                                                                        <Style.Triggers>
+                                                                            <DataTrigger Binding="{Binding StatusChipTone}" Value="Ok">
+                                                                                <Setter Property="Background" Value="{DynamicResource Brush.OkBg}" />
+                                                                                <Setter Property="BorderBrush" Value="{DynamicResource Brush.OkBorder}" />
+                                                                            </DataTrigger>
+                                                                            <DataTrigger Binding="{Binding StatusChipTone}" Value="Warn">
+                                                                                <Setter Property="Background" Value="{DynamicResource Brush.WarnBg}" />
+                                                                                <Setter Property="BorderBrush" Value="{DynamicResource Brush.WarnBorder}" />
+                                                                            </DataTrigger>
+                                                                            <DataTrigger Binding="{Binding StatusChipTone}" Value="Danger">
+                                                                                <Setter Property="Background" Value="{DynamicResource Brush.DangerBg}" />
+                                                                                <Setter Property="BorderBrush" Value="{DynamicResource Brush.DangerBorder}" />
+                                                                            </DataTrigger>
+                                                                        </Style.Triggers>
+                                                                    </Style>
+                                                                </Border.Style>
+                                                                <TextBlock Text="{Binding StatusDisplay}" FontSize="11.5" FontWeight="SemiBold">
+                                                                    <TextBlock.Style>
+                                                                        <Style TargetType="TextBlock">
+                                                                            <Setter Property="Foreground" Value="{DynamicResource Brush.TagNeutralText}" />
+                                                                            <Style.Triggers>
+                                                                                <DataTrigger Binding="{Binding StatusChipTone}" Value="Ok">
+                                                                                    <Setter Property="Foreground" Value="{DynamicResource Brush.OkText}" />
+                                                                                </DataTrigger>
+                                                                                <DataTrigger Binding="{Binding StatusChipTone}" Value="Warn">
+                                                                                    <Setter Property="Foreground" Value="{DynamicResource Brush.WarnText}" />
+                                                                                </DataTrigger>
+                                                                                <DataTrigger Binding="{Binding StatusChipTone}" Value="Danger">
+                                                                                    <Setter Property="Foreground" Value="{DynamicResource Brush.DangerText}" />
+                                                                                </DataTrigger>
+                                                                            </Style.Triggers>
+                                                                        </Style>
+                                                                    </TextBlock.Style>
+                                                                </TextBlock>
+                                                            </Border>
+                                                        </DataTemplate>
+                                                    </DataGridTemplateColumn.CellTemplate>
+                                                </DataGridTemplateColumn>
                                                 <DataGridTextColumn Header="类别" Binding="{Binding Item.Category}" Width="115" />
                                                 <DataGridTextColumn Header="动作与可恢复性" Binding="{Binding ActionSummaryDisplay}" Width="155" />
-                                                <DataGridTextColumn Header="释放/回收" Binding="{Binding ReclaimedBytesDisplay}" Width="90" />
-                                                <DataGridTextColumn Header="清理后" Binding="{Binding AfterBytesDisplay}" Width="80" />
-                                                <DataGridTextColumn Header="已处理文件" Binding="{Binding Item.DeletedFiles}" Width="80" />
-                                                <DataGridTextColumn Header="跳过/锁定" Binding="{Binding Item.SkippedLockedItems}" Width="75" />
+                                                <DataGridTemplateColumn Header="释放/回收" SortMemberPath="ReclaimedBytesDisplay" Width="90">
+                                                    <DataGridTemplateColumn.CellTemplate>
+                                                        <DataTemplate>
+                                                            <TextBlock Text="{Binding ReclaimedBytesDisplay}" FontWeight="SemiBold" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,6,0" Foreground="{DynamicResource Brush.TextPrimary}" />
+                                                        </DataTemplate>
+                                                    </DataGridTemplateColumn.CellTemplate>
+                                                </DataGridTemplateColumn>
+                                                <DataGridTemplateColumn Header="清理后" SortMemberPath="AfterBytesDisplay" Width="80">
+                                                    <DataGridTemplateColumn.CellTemplate>
+                                                        <DataTemplate>
+                                                            <TextBlock Text="{Binding AfterBytesDisplay}" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,6,0" Foreground="{DynamicResource Brush.TextSecondary}" />
+                                                        </DataTemplate>
+                                                    </DataGridTemplateColumn.CellTemplate>
+                                                </DataGridTemplateColumn>
+                                                <DataGridTemplateColumn Header="已处理文件" SortMemberPath="Item.DeletedFiles" Width="80">
+                                                    <DataGridTemplateColumn.CellTemplate>
+                                                        <DataTemplate>
+                                                            <TextBlock Text="{Binding Item.DeletedFiles}" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,6,0" Foreground="{DynamicResource Brush.TextPrimary}" />
+                                                        </DataTemplate>
+                                                    </DataGridTemplateColumn.CellTemplate>
+                                                </DataGridTemplateColumn>
+                                                <DataGridTemplateColumn Header="跳过/锁定" SortMemberPath="Item.SkippedLockedItems" Width="75">
+                                                    <DataGridTemplateColumn.CellTemplate>
+                                                        <DataTemplate>
+                                                            <TextBlock Text="{Binding Item.SkippedLockedItems}" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,6,0" Foreground="{DynamicResource Brush.TextSecondary}" />
+                                                        </DataTemplate>
+                                                    </DataGridTemplateColumn.CellTemplate>
+                                                </DataGridTemplateColumn>
                                                 <DataGridTextColumn Header="路径" Binding="{Binding Item.TargetPath}" Width="210" />
                                                 <DataGridTextColumn Header="说明" Binding="{Binding Item.Message}" Width="*" />
                                             </DataGrid.Columns>
@@ -2160,8 +2707,10 @@
                                             </UniformGrid>
 
                                             <StackPanel Orientation="Horizontal" Margin="0,14,0,0">
-                                                <Button Content="保存配置" Command="{Binding SaveTechnicianProfileCommand}" Style="{StaticResource FluentPrimaryButton}" Margin="0,0,8,0" />
-                                                <Button Content="复位参数" Command="{Binding ResetTechnicianProfileCommand}" />
+                                                <Button Content="保存配置" Command="{Binding SaveTechnicianProfileCommand}" Style="{StaticResource FluentPrimaryButton}" Margin="0,0,8,0"
+                                                        AutomationProperties.AutomationId="SettingsSaveProfileButton" AutomationProperties.Name="保存配置" />
+                                                <Button Content="复位参数" Command="{Binding ResetTechnicianProfileCommand}"
+                                                        AutomationProperties.AutomationId="SettingsResetProfileButton" AutomationProperties.Name="复位参数" />
                                             </StackPanel>
                                         </StackPanel>
                                     </ScrollViewer>
@@ -2172,27 +2721,71 @@
                                         <StackPanel Margin="22,18,22,22" MaxWidth="920">
                                             <Border Background="{DynamicResource Brush.CardBg}" BorderBrush="{DynamicResource Brush.StrokeCard}" BorderThickness="1" CornerRadius="6" Padding="16" Margin="0,0,0,12">
                                                 <DockPanel>
-                                                    <Button DockPanel.Dock="Right" Content="以管理员身份重启" Command="{Binding RelaunchAsAdminCommand}" VerticalAlignment="Center" />
+                                                    <Button DockPanel.Dock="Right" Content="以管理员身份重启" Command="{Binding RelaunchAsAdminCommand}" VerticalAlignment="Center"
+                                                            AutomationProperties.AutomationId="DiagnosticsRelaunchAdminButton" AutomationProperties.Name="以管理员身份重启" />
                                                     <StackPanel>
-                                                        <TextBlock Text="运行权限与外部引擎" FontSize="13.5" FontWeight="SemiBold" Foreground="{DynamicResource Brush.TextPrimary}" Margin="0,0,0,4" />
-                                                        <TextBlock Text="{Binding ElevationBadgeText}" FontSize="12.5" Foreground="{DynamicResource Brush.TextSecondary}" />
-                                                        <TextBlock Text="{Binding DismSummaryText}" FontSize="12" Foreground="{DynamicResource Brush.TextSecondary}" Margin="0,4,0,0" TextWrapping="Wrap" />
+                                                        <TextBlock Text="运行权限与外部引擎" FontSize="13.5" FontWeight="SemiBold" Foreground="{DynamicResource Brush.TextPrimary}" Margin="0,0,0,8" />
+                                                        <StackPanel Orientation="Horizontal" Margin="0,0,0,5">
+                                                            <TextBlock Text="当前身份：" FontSize="12.5" Foreground="{DynamicResource Brush.TextSecondary}" VerticalAlignment="Center" />
+                                                            <Border CornerRadius="4" BorderThickness="1" Padding="7,1" VerticalAlignment="Center">
+                                                                <Border.Style>
+                                                                    <Style TargetType="Border">
+                                                                        <Setter Property="Background" Value="{DynamicResource Brush.TagNeutralBg}" />
+                                                                        <Setter Property="BorderBrush" Value="{DynamicResource Brush.TagNeutralBorder}" />
+                                                                        <Style.Triggers>
+                                                                            <DataTrigger Binding="{Binding IsElevated}" Value="True">
+                                                                                <Setter Property="Background" Value="{DynamicResource Brush.OkBg}" />
+                                                                                <Setter Property="BorderBrush" Value="{DynamicResource Brush.OkBorder}" />
+                                                                            </DataTrigger>
+                                                                        </Style.Triggers>
+                                                                    </Style>
+                                                                </Border.Style>
+                                                                <TextBlock Text="{Binding ElevationBadgeText}" FontSize="11.5" FontWeight="SemiBold">
+                                                                    <TextBlock.Style>
+                                                                        <Style TargetType="TextBlock">
+                                                                            <Setter Property="Foreground" Value="{DynamicResource Brush.TagNeutralText}" />
+                                                                            <Style.Triggers>
+                                                                                <DataTrigger Binding="{Binding IsElevated}" Value="True">
+                                                                                    <Setter Property="Foreground" Value="{DynamicResource Brush.OkText}" />
+                                                                                </DataTrigger>
+                                                                            </Style.Triggers>
+                                                                        </Style>
+                                                                    </TextBlock.Style>
+                                                                </TextBlock>
+                                                            </Border>
+                                                        </StackPanel>
+                                                        <TextBlock FontSize="12.5" Foreground="{DynamicResource Brush.TextSecondary}" Margin="0,0,0,4" TextWrapping="Wrap">
+                                                            <Run Text="SpaceSniffer：" />
+                                                            <Run Text="{Binding SpaceSnifferStatusSummaryText, Mode=OneWay}" FontWeight="SemiBold" Foreground="{DynamicResource Brush.TextPrimary}" />
+                                                        </TextBlock>
+                                                        <TextBlock FontSize="12" Foreground="{DynamicResource Brush.TextSecondary}" TextWrapping="Wrap">
+                                                            <Run Text="DISM 组件存储：" />
+                                                            <Run Text="{Binding DismSummaryText, Mode=OneWay}" Foreground="{DynamicResource Brush.TextPrimary}" />
+                                                        </TextBlock>
                                                     </StackPanel>
                                                 </DockPanel>
                                             </Border>
 
                                             <Border Background="{DynamicResource Brush.CardBg}" BorderBrush="{DynamicResource Brush.StrokeCard}" BorderThickness="1" CornerRadius="6" Padding="16" Margin="0,0,0,12">
                                                 <StackPanel>
-                                                    <TextBlock Text="用户排除列表（撤销即恢复）" FontSize="13.5" FontWeight="SemiBold" Foreground="{DynamicResource Brush.TextPrimary}" Margin="0,0,0,8" />
+                                                    <DockPanel Margin="0,0,0,8">
+                                                        <TextBlock DockPanel.Dock="Right" Text="撤销即恢复可见" FontSize="11.5" Foreground="{DynamicResource Brush.TextSecondary}" VerticalAlignment="Center" />
+                                                        <TextBlock Text="用户排除列表（撤销即恢复）" FontSize="13.5" FontWeight="SemiBold" Foreground="{DynamicResource Brush.TextPrimary}" />
+                                                    </DockPanel>
+                                                    <TextBlock Text="当前无手动排除路径"
+                                                               Visibility="{Binding HasNoExclusions, Converter={StaticResource BoolToVis}}"
+                                                               FontSize="12.5" Foreground="{DynamicResource Brush.TextSecondary}" Margin="0,2" />
                                                     <ItemsControl ItemsSource="{Binding ExcludedPathsList}">
                                                         <ItemsControl.ItemTemplate>
                                                             <DataTemplate>
-                                                                <DockPanel Margin="0,2">
-                                                                    <Button DockPanel.Dock="Right" Content="撤销" MinHeight="24" Padding="8,1" FontSize="11.5"
-                                                                            Command="{Binding DataContext.RemoveExclusionCommand, RelativeSource={RelativeSource AncestorType=Window}}"
-                                                                            CommandParameter="{Binding}" />
-                                                                    <TextBlock Text="{Binding}" FontFamily="Cascadia Mono, Consolas" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
-                                                                </DockPanel>
+                                                                <Border Background="{DynamicResource Brush.ElevatedBg}" BorderBrush="{DynamicResource Brush.StrokeDivider}" BorderThickness="1" CornerRadius="4" Padding="10,6" Margin="0,0,0,5">
+                                                                    <DockPanel>
+                                                                        <Button DockPanel.Dock="Right" Content="撤销" MinHeight="24" Padding="10,1" FontSize="11.5" Margin="8,0,0,0"
+                                                                                Command="{Binding DataContext.RemoveExclusionCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                                                CommandParameter="{Binding}" />
+                                                                        <TextBlock Text="{Binding}" ToolTip="{Binding}" FontFamily="Cascadia Mono, Consolas" FontSize="12" Foreground="{DynamicResource Brush.TextPrimary}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+                                                                    </DockPanel>
+                                                                </Border>
                                                             </DataTemplate>
                                                         </ItemsControl.ItemTemplate>
                                                     </ItemsControl>
@@ -2201,18 +2794,90 @@
 
                                             <Border Background="{DynamicResource Brush.CardBg}" BorderBrush="{DynamicResource Brush.StrokeCard}" BorderThickness="1" CornerRadius="6" Padding="16">
                                                 <StackPanel>
-                                                    <TextBlock Text="扫描阶段与警告记录" FontSize="13.5" FontWeight="SemiBold" Foreground="{DynamicResource Brush.TextPrimary}" Margin="0,0,0,8" />
-                                                    <ItemsControl ItemsSource="{Binding StageStatuses}" Margin="0,0,0,8">
+                                                    <TextBlock Text="扫描阶段与诊断提醒" FontSize="13.5" FontWeight="SemiBold" Foreground="{DynamicResource Brush.TextPrimary}" Margin="0,0,0,8" />
+                                                    <TextBlock Text="尚未运行扫描，暂无阶段耗时记录"
+                                                               Visibility="{Binding HasNoStageStatuses, Converter={StaticResource BoolToVis}}"
+                                                               FontSize="12.5" Foreground="{DynamicResource Brush.TextSecondary}" Margin="0,0,0,6" />
+                                                    <ItemsControl ItemsSource="{Binding StageStatusDisplayRows}" Margin="0,0,0,6">
                                                         <ItemsControl.ItemTemplate>
                                                             <DataTemplate>
-                                                                <TextBlock Text="{Binding Message}" FontSize="12" Foreground="{DynamicResource Brush.TextSecondary}" TextWrapping="Wrap" Margin="0,2" />
+                                                                <Border Background="{DynamicResource Brush.ElevatedBg}" BorderBrush="{DynamicResource Brush.StrokeDivider}" BorderThickness="1" CornerRadius="4" Padding="10,6" Margin="0,0,0,5" ToolTip="{Binding Message}">
+                                                                    <DockPanel>
+                                                                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+                                                                            <TextBlock Text="{Binding DurationText}" FontSize="11.5" Foreground="{DynamicResource Brush.TextSecondary}" VerticalAlignment="Center" Margin="0,0,10,0" />
+                                                                            <Border CornerRadius="4" BorderThickness="1" Padding="7,1">
+                                                                                <Border.Style>
+                                                                                    <Style TargetType="Border">
+                                                                                        <Setter Property="Background" Value="{DynamicResource Brush.TagNeutralBg}" />
+                                                                                        <Setter Property="BorderBrush" Value="{DynamicResource Brush.TagNeutralBorder}" />
+                                                                                        <Style.Triggers>
+                                                                                            <DataTrigger Binding="{Binding StateBadgeTone}" Value="Ok">
+                                                                                                <Setter Property="Background" Value="{DynamicResource Brush.OkBg}" />
+                                                                                                <Setter Property="BorderBrush" Value="{DynamicResource Brush.OkBorder}" />
+                                                                                            </DataTrigger>
+                                                                                            <DataTrigger Binding="{Binding StateBadgeTone}" Value="Warn">
+                                                                                                <Setter Property="Background" Value="{DynamicResource Brush.WarnBg}" />
+                                                                                                <Setter Property="BorderBrush" Value="{DynamicResource Brush.WarnBorder}" />
+                                                                                            </DataTrigger>
+                                                                                            <DataTrigger Binding="{Binding StateBadgeTone}" Value="Danger">
+                                                                                                <Setter Property="Background" Value="{DynamicResource Brush.DangerBg}" />
+                                                                                                <Setter Property="BorderBrush" Value="{DynamicResource Brush.DangerBorder}" />
+                                                                                            </DataTrigger>
+                                                                                        </Style.Triggers>
+                                                                                    </Style>
+                                                                                </Border.Style>
+                                                                                <TextBlock Text="{Binding StateBadgeText}" FontSize="11" FontWeight="SemiBold">
+                                                                                    <TextBlock.Style>
+                                                                                        <Style TargetType="TextBlock">
+                                                                                            <Setter Property="Foreground" Value="{DynamicResource Brush.TagNeutralText}" />
+                                                                                            <Style.Triggers>
+                                                                                                <DataTrigger Binding="{Binding StateBadgeTone}" Value="Ok">
+                                                                                                    <Setter Property="Foreground" Value="{DynamicResource Brush.OkText}" />
+                                                                                                </DataTrigger>
+                                                                                                <DataTrigger Binding="{Binding StateBadgeTone}" Value="Warn">
+                                                                                                    <Setter Property="Foreground" Value="{DynamicResource Brush.WarnText}" />
+                                                                                                </DataTrigger>
+                                                                                                <DataTrigger Binding="{Binding StateBadgeTone}" Value="Danger">
+                                                                                                    <Setter Property="Foreground" Value="{DynamicResource Brush.DangerText}" />
+                                                                                                </DataTrigger>
+                                                                                            </Style.Triggers>
+                                                                                        </Style>
+                                                                                    </TextBlock.Style>
+                                                                                </TextBlock>
+                                                                            </Border>
+                                                                        </StackPanel>
+                                                                        <StackPanel>
+                                                                            <TextBlock Text="{Binding DisplayName}" FontSize="12.5" FontWeight="SemiBold" Foreground="{DynamicResource Brush.TextPrimary}" />
+                                                                            <TextBlock Text="{Binding Message}" FontSize="11.5" Foreground="{DynamicResource Brush.TextSecondary}" TextTrimming="CharacterEllipsis" />
+                                                                        </StackPanel>
+                                                                    </DockPanel>
+                                                                </Border>
                                                             </DataTemplate>
                                                         </ItemsControl.ItemTemplate>
                                                     </ItemsControl>
-                                                    <Expander Header="展开详细诊断记录">
+
+                                                    <ItemsControl ItemsSource="{Binding LocalizedDiagnosticWarnings}"
+                                                                  Visibility="{Binding HasLocalizedWarnings, Converter={StaticResource BoolToVis}}">
+                                                        <ItemsControl.ItemTemplate>
+                                                            <DataTemplate>
+                                                                <Border Background="{DynamicResource Brush.ElevatedBg}" BorderBrush="{DynamicResource Brush.StrokeDivider}" BorderThickness="1" CornerRadius="4" Padding="10,6" Margin="0,0,0,5">
+                                                                    <DockPanel>
+                                                                        <Border DockPanel.Dock="Right" CornerRadius="4" BorderThickness="1" Padding="7,1" Margin="8,0,0,0" VerticalAlignment="Center"
+                                                                                Background="{DynamicResource Brush.TagNeutralBg}" BorderBrush="{DynamicResource Brush.TagNeutralBorder}">
+                                                                            <TextBlock Text="已记录" FontSize="11" Foreground="{DynamicResource Brush.TagNeutralText}" />
+                                                                        </Border>
+                                                                        <TextBlock Text="{Binding}" FontSize="12" Foreground="{DynamicResource Brush.TextPrimary}" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                                                    </DockPanel>
+                                                                </Border>
+                                                            </DataTemplate>
+                                                        </ItemsControl.ItemTemplate>
+                                                    </ItemsControl>
+
+                                                    <Expander Header="展开详细诊断记录" Margin="0,10,0,0" Foreground="{DynamicResource Brush.TextPrimary}">
                                                         <StackPanel Margin="0,6,0,0">
                                                             <TextBlock Text="{Binding SpaceSnifferAvailabilityText}" FontSize="11.5" Foreground="{DynamicResource Brush.TextSecondary}" TextWrapping="Wrap" Margin="0,0,0,6" />
-                                                            <TextBox Text="{Binding WarningsText, Mode=OneWay}" IsReadOnly="True" TextWrapping="Wrap" MaxHeight="120" VerticalScrollBarVisibility="Auto" FontSize="11.5" />
+                                                            <TextBox Text="{Binding WarningsText, Mode=OneWay}" IsReadOnly="True" TextWrapping="Wrap" MaxHeight="120" VerticalScrollBarVisibility="Auto" FontSize="11.5" Margin="0,0,0,6" />
+                                                            <TextBox Text="{Binding DismRawOutput, Mode=OneWay}" IsReadOnly="True" TextWrapping="Wrap" MaxHeight="120" VerticalScrollBarVisibility="Auto" FontSize="11.5" FontFamily="Cascadia Mono, Consolas" />
                                                         </StackPanel>
                                                     </Expander>
                                                 </StackPanel>
@@ -2223,10 +2888,30 @@
                                     <!-- 4.5 Protected Paths -->
                                     <ScrollViewer Visibility="{Binding IsToolsProtectedPathsActive, Converter={StaticResource BoolToVis}}"
                                                   VerticalScrollBarVisibility="Auto">
-                                        <Border Background="{DynamicResource Brush.CardBg}" BorderBrush="{DynamicResource Brush.StrokeCard}" BorderThickness="1" CornerRadius="6" Padding="16" Margin="22,18,22,22">
+                                        <Border Background="{DynamicResource Brush.CardBg}" BorderBrush="{DynamicResource Brush.StrokeCard}" BorderThickness="1" CornerRadius="6" Padding="16" Margin="22,18,22,22" MaxWidth="920">
                                             <StackPanel>
-                                                <TextBlock Text="受保护路径禁区（永不进入清理队列）" FontSize="13.5" FontWeight="SemiBold" Foreground="{DynamicResource Brush.TextPrimary}" Margin="0,0,0,10" />
-                                                <ListBox ItemsSource="{Binding ProtectedPathsSummary}" BorderThickness="0" Background="Transparent" FontSize="12" />
+                                                <DockPanel Margin="0,0,0,10">
+                                                    <TextBlock DockPanel.Dock="Right" Text="永不进入清理队列" FontSize="11.5" Foreground="{DynamicResource Brush.TextSecondary}" VerticalAlignment="Center" />
+                                                    <TextBlock Text="受保护路径禁区" FontSize="13.5" FontWeight="SemiBold" Foreground="{DynamicResource Brush.TextPrimary}" />
+                                                </DockPanel>
+                                                <TextBlock Text="运行扫描后显示受保护目录清单"
+                                                           Visibility="{Binding HasNoProtectedPaths, Converter={StaticResource BoolToVis}}"
+                                                           FontSize="12.5" Foreground="{DynamicResource Brush.TextSecondary}" Margin="0,2" />
+                                                <ItemsControl ItemsSource="{Binding ProtectedPathsSummary}">
+                                                    <ItemsControl.ItemTemplate>
+                                                        <DataTemplate>
+                                                            <Border Background="{DynamicResource Brush.ElevatedBg}" BorderBrush="{DynamicResource Brush.StrokeDivider}" BorderThickness="1" CornerRadius="4" Padding="10,6" Margin="0,0,0,5">
+                                                                <DockPanel>
+                                                                    <Border DockPanel.Dock="Right" CornerRadius="4" BorderThickness="1" Padding="7,1" Margin="8,0,0,0" VerticalAlignment="Center"
+                                                                            Background="{DynamicResource Brush.OkBg}" BorderBrush="{DynamicResource Brush.OkBorder}">
+                                                                        <TextBlock Text="受保护" FontSize="11" FontWeight="SemiBold" Foreground="{DynamicResource Brush.OkText}" />
+                                                                    </Border>
+                                                                    <TextBlock Text="{Binding}" FontSize="12" Foreground="{DynamicResource Brush.TextPrimary}" TextWrapping="Wrap" VerticalAlignment="Center" />
+                                                                </DockPanel>
+                                                            </Border>
+                                                        </DataTemplate>
+                                                    </ItemsControl.ItemTemplate>
+                                                </ItemsControl>
                                             </StackPanel>
                                         </Border>
                                     </ScrollViewer>
@@ -2237,8 +2922,47 @@
                                         <DataGrid.Columns>
                                             <DataGridTextColumn Header="名称" Binding="{Binding DisplayName}" Width="220" />
                                             <DataGridTextColumn Header="版本" Binding="{Binding DisplayVersion}" Width="105" />
-                                            <DataGridCheckBoxColumn Header="核心/安全" Binding="{Binding IsSecurityOrCoreSystem, Mode=OneWay}" Width="85" />
-                                            <DataGridTextColumn Header="受保护安装目录" Binding="{Binding InstallLocation}" Width="*" />
+                                            <DataGridTemplateColumn Header="核心/安全" SortMemberPath="IsSecurityOrCoreSystem" Width="100">
+                                                <DataGridTemplateColumn.CellTemplate>
+                                                    <DataTemplate>
+                                                        <Border CornerRadius="4" BorderThickness="1" Padding="7,1" HorizontalAlignment="Left" VerticalAlignment="Center">
+                                                            <Border.Style>
+                                                                <Style TargetType="Border">
+                                                                    <Setter Property="Background" Value="{DynamicResource Brush.TagNeutralBg}" />
+                                                                    <Setter Property="BorderBrush" Value="{DynamicResource Brush.TagNeutralBorder}" />
+                                                                    <Style.Triggers>
+                                                                        <DataTrigger Binding="{Binding IsSecurityOrCoreSystem}" Value="True">
+                                                                            <Setter Property="Background" Value="{DynamicResource Brush.AccentSubtle}" />
+                                                                            <Setter Property="BorderBrush" Value="{DynamicResource Brush.AccentBorder}" />
+                                                                        </DataTrigger>
+                                                                    </Style.Triggers>
+                                                                </Style>
+                                                            </Border.Style>
+                                                            <TextBlock FontSize="11.5" FontWeight="SemiBold">
+                                                                <TextBlock.Style>
+                                                                    <Style TargetType="TextBlock">
+                                                                        <Setter Property="Text" Value="已保护" />
+                                                                        <Setter Property="Foreground" Value="{DynamicResource Brush.TagNeutralText}" />
+                                                                        <Style.Triggers>
+                                                                            <DataTrigger Binding="{Binding IsSecurityOrCoreSystem}" Value="True">
+                                                                                <Setter Property="Text" Value="核心保护" />
+                                                                                <Setter Property="Foreground" Value="{DynamicResource Brush.Accent}" />
+                                                                            </DataTrigger>
+                                                                        </Style.Triggers>
+                                                                    </Style>
+                                                                </TextBlock.Style>
+                                                            </TextBlock>
+                                                        </Border>
+                                                    </DataTemplate>
+                                                </DataGridTemplateColumn.CellTemplate>
+                                            </DataGridTemplateColumn>
+                                            <DataGridTemplateColumn Header="受保护安装目录" SortMemberPath="InstallLocation" Width="*">
+                                                <DataGridTemplateColumn.CellTemplate>
+                                                    <DataTemplate>
+                                                        <TextBlock Text="{Binding InstallLocation}" ToolTip="{Binding InstallLocation}" FontFamily="Cascadia Mono, Consolas" FontSize="12" Foreground="{DynamicResource Brush.TextSecondary}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                                    </DataTemplate>
+                                                </DataGridTemplateColumn.CellTemplate>
+                                            </DataGridTemplateColumn>
                                         </DataGrid.Columns>
                                     </DataGrid>
 
@@ -2247,7 +2971,38 @@
                                               ItemsSource="{Binding ExternalTools}" AutoGenerateColumns="False" IsReadOnly="True" BorderThickness="0">
                                         <DataGrid.Columns>
                                             <DataGridTextColumn Header="工具" Binding="{Binding Tool.Name}" Width="210" />
-                                            <DataGridTextColumn Header="状态" Binding="{Binding StatusText}" Width="85" />
+                                            <DataGridTemplateColumn Header="状态" SortMemberPath="StatusText" Width="90">
+                                                <DataGridTemplateColumn.CellTemplate>
+                                                    <DataTemplate>
+                                                        <Border CornerRadius="4" BorderThickness="1" Padding="7,1" HorizontalAlignment="Left" VerticalAlignment="Center">
+                                                            <Border.Style>
+                                                                <Style TargetType="Border">
+                                                                    <Setter Property="Background" Value="{DynamicResource Brush.TagNeutralBg}" />
+                                                                    <Setter Property="BorderBrush" Value="{DynamicResource Brush.TagNeutralBorder}" />
+                                                                    <Style.Triggers>
+                                                                        <DataTrigger Binding="{Binding StatusChipTone}" Value="Ok">
+                                                                            <Setter Property="Background" Value="{DynamicResource Brush.OkBg}" />
+                                                                            <Setter Property="BorderBrush" Value="{DynamicResource Brush.OkBorder}" />
+                                                                        </DataTrigger>
+                                                                    </Style.Triggers>
+                                                                </Style>
+                                                            </Border.Style>
+                                                            <TextBlock Text="{Binding StatusText}" FontSize="11.5" FontWeight="SemiBold">
+                                                                <TextBlock.Style>
+                                                                    <Style TargetType="TextBlock">
+                                                                        <Setter Property="Foreground" Value="{DynamicResource Brush.TagNeutralText}" />
+                                                                        <Style.Triggers>
+                                                                            <DataTrigger Binding="{Binding StatusChipTone}" Value="Ok">
+                                                                                <Setter Property="Foreground" Value="{DynamicResource Brush.OkText}" />
+                                                                            </DataTrigger>
+                                                                        </Style.Triggers>
+                                                                    </Style>
+                                                                </TextBlock.Style>
+                                                            </TextBlock>
+                                                        </Border>
+                                                    </DataTemplate>
+                                                </DataGridTemplateColumn.CellTemplate>
+                                            </DataGridTemplateColumn>
                                             <DataGridTextColumn Header="版本" Binding="{Binding Tool.Version}" Width="100" />
                                             <DataGridTextColumn Header="说明" Binding="{Binding Tool.Note}" Width="*" />
                                             <DataGridTemplateColumn Header="操作" Width="90">
