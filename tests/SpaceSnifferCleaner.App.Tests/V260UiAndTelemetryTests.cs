@@ -113,6 +113,33 @@ public sealed class V260UiAndTelemetryTests
                 Assert.NotNull(win.FindName(name));
             }
 
+            // Counted Pivot tab buttons must display full Chinese labels (guards against Button.Content StringFormat bug)
+            win.Dispatcher.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.DataBind);
+            var expectedPivotLabels = new (string AutomationId, string Prefix)[]
+            {
+                ("PivotCleanupRecommended", "推荐清理"),
+                ("PivotCleanupReview", "需核实与维护"),
+                ("PivotCleanupSelected", "已选清单"),
+                ("PivotAnalysisDuplicates", "重复组"),
+                ("PivotAnalysisOldFiles", "旧文件")
+            };
+            var allButtons = new List<Button>();
+            void CollectButtons(DependencyObject node)
+            {
+                if (node is Button b) allButtons.Add(b);
+                foreach (object child in LogicalTreeHelper.GetChildren(node))
+                {
+                    if (child is DependencyObject d) CollectButtons(d);
+                }
+            }
+            CollectButtons(win);
+            foreach (var (autoId, prefix) in expectedPivotLabels)
+            {
+                Button btn = Assert.Single(allButtons, b => AutomationProperties.GetAutomationId(b) == autoId);
+                string text = btn.Content is TextBlock tb ? tb.Text : btn.Content?.ToString() ?? string.Empty;
+                Assert.StartsWith(prefix, text, StringComparison.Ordinal);
+            }
+
             // Vector logo resource resolves as DrawingImage
             var logo = win.TryFindResource("SpaceMasterLogoImage") as DrawingImage;
             Assert.NotNull(logo);

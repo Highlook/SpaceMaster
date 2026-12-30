@@ -238,25 +238,37 @@ public partial class ConfirmationDialog : Window
                 .SelectMany(p => p.ExpandedFiles)
                 .Sum(f => Math.Max(0L, f.AllocatedBytes)) ?? execBytes);
 
+        long fallbackRebuildableLogical = _model.SelectedItemsSnapshot
+            .Where(i => i.SpecialHandler == SpecialHandlerKind.None && i.IsRebuildable)
+            .Sum(i => Math.Max(0L, i.EstimatedBytes));
+
         long recycleBytes = _model.HasMixBatchConflict
             ? (perm ? 0L : _model.SelectedItemsSnapshot.Where(i => i.SpecialHandler == SpecialHandlerKind.None).Sum(i => Math.Max(0L, i.EstimatedBytes)))
-            : (plan?.PlannedRecycleBytes ?? (_isSpecialMaintenanceOnly ? 0L : execBytes));
+            : (plan != null
+                ? plan.PlannedRecycleBytes
+                : (_isSpecialMaintenanceOnly ? 0L : (perm ? Math.Max(0L, execBytes - fallbackRebuildableLogical) : execBytes)));
 
         long immediateBytes = _model.HasMixBatchConflict
             ? (perm
-                ? _model.SelectedItemsSnapshot.Where(i => i.SpecialHandler == SpecialHandlerKind.None && i.IsRebuildable).Sum(i => Math.Max(0L, i.EstimatedBytes)) + maintEstBytes
+                ? fallbackRebuildableLogical + maintEstBytes
                 : maintEstBytes)
-            : (plan?.PlannedImmediateReleaseBytes ?? (_isSpecialMaintenanceOnly ? maintEstBytes : 0L));
+            : (plan != null
+                ? plan.PlannedImmediateReleaseBytes
+                : (_isSpecialMaintenanceOnly ? maintEstBytes : (perm ? fallbackRebuildableLogical : 0L)));
 
         _verifiedRebuildableCacheBytes = _model.HasMixBatchConflict
             ? _model.SelectedItemsSnapshot
                 .Where(i => i.SpecialHandler == SpecialHandlerKind.None && i.IsRebuildable)
                 .Sum(i => Math.Max(0L, i.AllocatedBytes ?? i.EstimatedBytes))
-            : (plan?.Items
-                .Where(p => p.Disposition == PlannedItemDisposition.ReadyToExecute)
-                .SelectMany(p => p.ExpandedFiles)
-                .Where(f => f.IsVerifiedRebuildableCache)
-                .Sum(f => Math.Max(0L, f.AllocatedBytes)) ?? 0L);
+            : (plan != null
+                ? plan.Items
+                    .Where(p => p.Disposition == PlannedItemDisposition.ReadyToExecute)
+                    .SelectMany(p => p.ExpandedFiles)
+                    .Where(f => f.IsVerifiedRebuildableCache)
+                    .Sum(f => Math.Max(0L, f.AllocatedBytes))
+                : _model.SelectedItemsSnapshot
+                    .Where(i => i.SpecialHandler == SpecialHandlerKind.None && i.IsRebuildable)
+                    .Sum(i => Math.Max(0L, i.AllocatedBytes ?? i.EstimatedBytes)));
 
         ExecutableSizeText.Text = AuditReportWriter.FormatBytes(execBytes);
         ImmediateSizeText.Text = AuditReportWriter.FormatBytes(immediateBytes);

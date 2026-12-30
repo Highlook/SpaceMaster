@@ -1153,7 +1153,7 @@
                                             </StackPanel>
                                         </DockPanel>
                                         <StackPanel Orientation="Horizontal">
-                                            <Button Content="{Binding RecommendedCount, StringFormat=推荐清理 ({0})}" Command="{Binding SelectCleanupTabCommand}" CommandParameter="Recommended"
+                                            <Button Command="{Binding SelectCleanupTabCommand}" CommandParameter="Recommended"
                                                     AutomationProperties.AutomationId="PivotCleanupRecommended" AutomationProperties.Name="推荐清理">
                                                 <Button.Style>
                                                     <Style TargetType="Button" BasedOn="{StaticResource PivotTabButtonStyle}">
@@ -1164,8 +1164,9 @@
                                                         </Style.Triggers>
                                                     </Style>
                                                 </Button.Style>
+                                                <TextBlock Text="{Binding RecommendedCount, StringFormat=推荐清理 ({0})}" />
                                             </Button>
-                                            <Button Content="{Binding ReviewCount, StringFormat=需核实与维护 ({0})}" Command="{Binding SelectCleanupTabCommand}" CommandParameter="Review"
+                                            <Button Command="{Binding SelectCleanupTabCommand}" CommandParameter="Review"
                                                     AutomationProperties.AutomationId="PivotCleanupReview" AutomationProperties.Name="需核实与维护">
                                                 <Button.Style>
                                                     <Style TargetType="Button" BasedOn="{StaticResource PivotTabButtonStyle}">
@@ -1176,8 +1177,9 @@
                                                         </Style.Triggers>
                                                     </Style>
                                                 </Button.Style>
+                                                <TextBlock Text="{Binding ReviewCount, StringFormat=需核实与维护 ({0})}" />
                                             </Button>
-                                            <Button Content="{Binding SelectedCount, StringFormat=已选清单 ({0})}" Command="{Binding SelectCleanupTabCommand}" CommandParameter="Selected"
+                                            <Button Command="{Binding SelectCleanupTabCommand}" CommandParameter="Selected"
                                                     AutomationProperties.AutomationId="PivotCleanupSelected" AutomationProperties.Name="已选清单">
                                                 <Button.Style>
                                                     <Style TargetType="Button" BasedOn="{StaticResource PivotTabButtonStyle}">
@@ -1188,6 +1190,7 @@
                                                         </Style.Triggers>
                                                     </Style>
                                                 </Button.Style>
+                                                <TextBlock Text="{Binding SelectedCount, StringFormat=已选清单 ({0})}" />
                                             </Button>
                                         </StackPanel>
                                     </StackPanel>
@@ -1201,12 +1204,32 @@
                                             <Button Content="追加推荐" Command="{Binding AppendRecommendedCommand}" MinHeight="28" Padding="10,2" FontSize="12" Margin="0,0,6,0" />
                                             <Button Content="取消全部勾选" Command="{Binding DeselectAllCommand}" MinHeight="28" Padding="10,2" FontSize="12" />
                                         </StackPanel>
-                                        <TextBox Text="{Binding SearchQuery, UpdateSourceTrigger=PropertyChanged}"
-                                                 Width="240"
-                                                 HorizontalAlignment="Left"
-                                                 ToolTip="按应用、名称或路径筛选"
-                                                 AutomationProperties.AutomationId="CleanupSearchBox"
-                                                 AutomationProperties.Name="筛选清理项" />
+                                        <Grid Width="240" HorizontalAlignment="Left">
+                                            <TextBox Text="{Binding SearchQuery, UpdateSourceTrigger=PropertyChanged}"
+                                                     ToolTip="按应用、名称或路径筛选"
+                                                     AutomationProperties.AutomationId="CleanupSearchBox"
+                                                     AutomationProperties.Name="筛选清理项" />
+                                            <TextBlock Text="按应用、名称或路径筛选…"
+                                                       Foreground="{DynamicResource Brush.TextTertiary}"
+                                                       FontSize="12"
+                                                       Margin="9,0,8,0"
+                                                       VerticalAlignment="Center"
+                                                       IsHitTestVisible="False">
+                                                <TextBlock.Style>
+                                                    <Style TargetType="TextBlock">
+                                                        <Setter Property="Visibility" Value="Collapsed" />
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding SearchQuery}" Value="">
+                                                                <Setter Property="Visibility" Value="Visible" />
+                                                            </DataTrigger>
+                                                            <DataTrigger Binding="{Binding SearchQuery}" Value="{x:Null}">
+                                                                <Setter Property="Visibility" Value="Visible" />
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </TextBlock.Style>
+                                            </TextBlock>
+                                        </Grid>
                                     </DockPanel>
                                 </Border>
 
@@ -1712,13 +1735,15 @@
                                                         AutomationProperties.AutomationId="PivotAnalysisDuplicateDirs" AutomationProperties.Name="疑似重复目录">
                                                     <Button.Style><Style TargetType="Button" BasedOn="{StaticResource PivotTabButtonStyle}"><Style.Triggers><DataTrigger Binding="{Binding IsAnalysisDuplicateDirsActive}" Value="True"><Setter Property="Tag" Value="Active" /></DataTrigger></Style.Triggers></Style></Button.Style>
                                                 </Button>
-                                                <Button Content="{Binding DuplicatesCount, StringFormat=重复组 ({0})}" Command="{Binding SelectAnalysisTabCommand}" CommandParameter="Duplicates"
+                                                <Button Command="{Binding SelectAnalysisTabCommand}" CommandParameter="Duplicates"
                                                         AutomationProperties.AutomationId="PivotAnalysisDuplicates" AutomationProperties.Name="重复组">
                                                     <Button.Style><Style TargetType="Button" BasedOn="{StaticResource PivotTabButtonStyle}"><Style.Triggers><DataTrigger Binding="{Binding IsAnalysisDuplicatesActive}" Value="True"><Setter Property="Tag" Value="Active" /></DataTrigger></Style.Triggers></Style></Button.Style>
+                                                    <TextBlock Text="{Binding DuplicatesCount, StringFormat=重复组 ({0})}" />
                                                 </Button>
-                                                <Button Content="{Binding OldFilesCount, StringFormat=旧文件 ({0})}" Command="{Binding SelectAnalysisTabCommand}" CommandParameter="OldFiles"
+                                                <Button Command="{Binding SelectAnalysisTabCommand}" CommandParameter="OldFiles"
                                                         AutomationProperties.AutomationId="PivotAnalysisOldFiles" AutomationProperties.Name="旧文件">
                                                     <Button.Style><Style TargetType="Button" BasedOn="{StaticResource PivotTabButtonStyle}"><Style.Triggers><DataTrigger Binding="{Binding IsAnalysisOldFilesActive}" Value="True"><Setter Property="Tag" Value="Active" /></DataTrigger></Style.Triggers></Style></Button.Style>
+                                                    <TextBlock Text="{Binding OldFilesCount, StringFormat=旧文件 ({0})}" />
                                                 </Button>
                                             </StackPanel>
                                         </ScrollViewer>
